@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-12-0100
+# Version: 2026-12-12-1015
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-12-0100"
+HOMEBASE_INSTALLER_VERSION="2026-12-12-1015"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -1159,11 +1159,61 @@ def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: fl
         http("DELETE", "%s/v1/chat/jobs/%s" % (base, jid), key, timeout=30)
 
 
+TASK_ID = re.compile(r"^agent_[A-Za-z0-9_-]{4,64}$")
+CARRY_MAX = 16 << 20        # the host takes 20 MB of uploaded files and text in all
+CARRY_LIST = ".carried-files.json"
+
+
+def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
+    """What a scheduled agent task starts with: the folder its chat's last agent reply left (a
+    file it keeps, such as a log, carries on from run to run, as it does when the person writes in
+    the chat), else this schedule's last run's. Returns (inherit ids, files to upload).
+
+    The host keeps a finished task's files for 48 hours, so after that, or on a laptop (which
+    deletes each task when it has its result), the copy saved here from the last run is uploaded
+    instead. Before 2026-12-12 every scheduled run started empty."""
+    tid, cid = "", s.get("chat") or ""
+    if home and cid and CHAT_ID.match(cid):
+        for m in reversed((read_json(chat_path(cid), {}) or {}).get("messages") or []):
+            a = m.get("agent") if isinstance(m, dict) else None
+            if m.get("kind") == "agent" and m.get("status") == "done" and isinstance(a, dict) and a.get("id"):
+                tid = str(a["id"])
+                break
+    tid = tid or str(s.get("last_task") or "")
+    if TASK_ID.match(tid):
+        try:
+            st, _ = http("GET", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
+        except (OSError, ValueError):
+            st = 0
+        if st == 200:
+            return [tid], []
+    runs = sorted((RESULTS / s["id"]).glob("*/" + CARRY_LIST), reverse=True)
+    for lst in runs[:1]:
+        files, total = [], 0
+        for rel in read_json(lst, []) or []:
+            f = lst.parent / str(rel)
+            if not safe_rel(str(rel)) or not f.is_file():
+                continue
+            data = f.read_bytes()
+            total += len(data)
+            if total > CARRY_MAX:
+                log("schedule %s: earlier files over %d MB, the rest left out" % (s["id"], CARRY_MAX >> 20))
+                break
+            files.append({"path": str(rel), "content": base64.b64encode(data).decode(), "encoding": "base64"})
+        return [], files
+    return [], []
+
+
 def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: float,
               out_dir: Path, keep_task: bool) -> dict:
     body = {"task": s["task"], "model": model, "session": "sched-" + s["id"], "max_minutes": 30}
     if system:
         body["system"] = system
+    inherit, files = carried_files(base, key, s, keep_task)
+    if inherit:
+        body["inherit"] = inherit
+    if files:
+        body["files"] = files
     st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body)
     if st != 202:
         raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
@@ -1195,9 +1245,12 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
                 if st2 == 200:
                     atomic_write(out_dir / rel, blob, 0o600)
                     files.append({"path": rel, "size": len(blob)})
+            # the folder as this run left it: the next run starts from it if the host no longer has it
+            atomic_write(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
             done = True
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
+            update_schedule(s["id"], last_task=tid)
             return {"answer": (res.get("answer") or "").strip(), "files": files,
                     "tools": [{"tool": t.get("tool"), "input": t.get("input"), "status": t.get("status")}
                               for t in res.get("tools") or []],
@@ -3677,7 +3730,11 @@ def selftest() -> int:
             if p == "/v1/chat/jobs/cj1/result":
                 return self.reply(200, {"choices": [{"message": {"content": " the answer "}}],
                                         "usage": {"completion_tokens": 3}})
+            if p == "/tasks/v1/agent/tasks/agent_chat0001":
+                return self.reply(200, {"status": "done"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh":
+                if "?" not in self.path and seen.get("expired"):      # the host's 48 hours are over
+                    return self.reply(404, {"error": "unknown task"})
                 return self.reply(200, {"status": "done"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
                 return self.reply(200, {"status": "done", "answer": "agent answer",
@@ -3846,6 +3903,30 @@ def selftest() -> int:
         ok((out / "out" / "report.txt").read_bytes() == b"hello" and not (out.parent / "escape.txt").exists(),
            "agent files saved, path escape refused")
         ok("/tasks/v1/agent/tasks/agent_abcdefgh" in seen["deleted"], "agent task deleted on the laptop level")
+        first = seen["tasks"][-1]
+        ok("inherit" not in first and "files" not in first, "a schedule's first run starts empty")
+        seen["expired"] = True
+        run_schedule(a["id"])
+        t2 = seen["tasks"][-1]
+        ok("inherit" not in t2 and [f["path"] for f in t2.get("files") or []] == ["out/report.txt"]
+           and base64.b64decode(t2["files"][0]["content"]) == b"hello",
+           "the next run starts with the last run's files, from the copy kept here (the host's is gone)")
+        seen["expired"] = False
+        run_schedule(a["id"])
+        ok(seen["tasks"][-1].get("inherit") == ["agent_abcdefgh"] and "files" not in seen["tasks"][-1],
+           "while the host still has the last task, its folder is inherited instead")
+        atomic_write(chat_path("conv-carry0001"), json.dumps({"id": "conv-carry0001", "messages": [
+            {"role": "assistant", "kind": "agent", "status": "done", "agent": {"id": "agent_chat0001"}},
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "kind": "agent", "status": "error", "agent": {"id": "agent_failed01"}}]}))
+        base_ = os.environ["MTPLX_BASE"]
+        ok(carried_files(base_, KEY, dict(a, chat="conv-carry0001"), True) == (["agent_chat0001"], []),
+           "on a home base, a run into a chat starts from that chat's last finished agent reply")
+        a = next(x for x in load_schedules() if x["id"] == a["id"])
+        ok(a.get("last_task") == "agent_abcdefgh"
+           and carried_files(base_, KEY, dict(a, chat="conv-carry0001"), False)[0] == ["agent_abcdefgh"],
+           "a laptop (no chats) uses the schedule's own last task")
+        chat_path("conv-carry0001").unlink()
         bad = add_schedule(new_schedule("daily 09:00", "x", model="not-allowed"))
         r = run_schedule(bad["id"])
         ok(r["status"] == "error" and "may not use" in r["error"], "unknown model reported")
