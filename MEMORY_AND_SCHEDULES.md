@@ -77,7 +77,9 @@ With a home base, add schedules in the chat page: ask in a chat with **Tools** o
 at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
 base itself (on Windows, in PowerShell: `python ~\.mtplx\bin\mtplx-assist schedule list`).
 Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it installs
-`mtplx-assist` but starts no home base. On Windows, schedules need a home base.
+`mtplx-assist` but starts no home base. On Windows, schedules need a home base. If a Mac
+with laptop schedules later uses a home base (`mtplx-assist home use <address>`), its schedules
+move to the home base and stop running on the Mac.
 
 ```sh
 ~/.mtplx/bin/mtplx-assist schedule add "weekdays 08:00" "Summarise this week's news about home batteries"
@@ -91,7 +93,7 @@ Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it instal
 |---|---|
 | `daily 08:00`, `weekdays 7:30am`, `weekends 10:00` | that time on those days |
 | `mon,thu 18:00` | those days only |
-| `monthly 5 19:00`, `monthly` | day 5 of every month at 19:00; `monthly` alone is day 1 at midnight |
+| `monthly 5 19:00`, `monthly` | day 5 of every month at 19:00; `monthly` alone is day 1 at midnight. Days 29 to 31 run on the last day of shorter months |
 | `hourly`, `hourly :15` | every hour, on the hour or at :15 |
 | `every 30m`, `every 2h` | every so often (15 minutes at least) |
 
@@ -352,6 +354,9 @@ connected to your home base. What happens:
 - A home base that does not have your key saved (rare) cannot follow by itself: the page says so
   and lets you go ahead; then run the home base installer on it again with the new key.
 - OpenCode on your other computers: run the installer again and paste the new key.
+- On the home base, the browser key and the devices that get notifications are cleared when the
+  key is replaced (someone holding the old key could have set them up): turn the browser on again
+  and ask for notifications again in the chat page.
 - If you approve key requests, your home base sends you a phone notification for each new one
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
   Key.

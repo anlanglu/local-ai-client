@@ -219,8 +219,9 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
                 if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
                     # baseURL looks like https://host.ts.net/mtplx-qwen4ou/v1 -
                     # strip the provider suffix to recover the base origin.
-                    $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), ''
-                    $Key = $k
+                    # only what was not given: -Update -Key NEW keeps NEW (audit 2026-12-11, I5)
+                    if (-not $Base) { $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), '' }
+                    if (-not $Key) { $Key = $k }
                     Ok "found base=$Base key=$($Key.Substring(0, [Math]::Min(8, $Key.Length)))... in existing config"
                     break
                 }
@@ -234,9 +235,22 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
     }
 }
 
+# The key need not be on the command line, where PowerShell keeps it in its history file
+# (audit 2026-12-11, I6): MTPLX_KEY, or asked for here, not shown as it is typed or pasted.
+if ($Base -and (-not $Key) -and $env:MTPLX_KEY) { $Key = $env:MTPLX_KEY }
+if ($Base -and (-not $Key) -and [Environment]::UserInteractive) {
+    $sec = Read-Host -AsSecureString "Your MTPLX key (mtr_..., not shown as you type or paste)"
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { $Key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
 if ((-not $Base) -or (-not $Key)) {
-    Err "both -Base and -Key are required (or use -Update after a previous setup)."
+    Err "both -Base and a key are required (-Key, MTPLX_KEY, or typed when asked; or -Update after a previous setup)."
     Get-HelpText
+    exit 2
+}
+if (-not $Key.StartsWith("mtr_")) {
+    Err "that is not an MTPLX key (it starts with mtr_)."
     exit 2
 }
 
@@ -2424,9 +2438,14 @@ function readState() {
   }
 }
 function writeState(change) {
-  const state = Object.assign(readState(), change);
-  mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  // whole file at once (temp + rename): a reader never sees it half written (audit 2026-12-11, H12)
+  updateFile(STATE_FILE, (text) => {
+    let state = {};
+    try {
+      state = JSON.parse(text || "{}") || {};
+    } catch {}
+    return JSON.stringify(Object.assign(state, change), null, 2) + "\n";
+  });
 }
 const memoryOn = () => readState().memory === true;
 const homeBase = () => {
@@ -2440,14 +2459,17 @@ const keySet = () => !KEY.includes("__MTPLX_");
 // A note file: "# Title" on the first line, a blank line, then short facts ("- ...").
 // The same format is used by the home base (mtplx-assist.py) and the chat page.
 
+// "con", "nul", ... name devices on Windows, not files: the same rule as mtplx-assist.py (audit H13)
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
 function slugify(title) {
-  const s = String(title || "")
+  let s = String(title || "")
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60)
     .replace(/-+$/, "");
+  if (process.platform === "win32" && WIN_RESERVED.test(s)) s += "-note";
   return s || "note";
 }
 function parseNote(slug, text) {
@@ -2502,6 +2524,33 @@ function atomicWrite(file, text) {
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, file);
 }
+// Read, change and write a file the home base may write at the same moment. Node cannot take its
+// file lock (flock), so: write only if the file did not change since it was read, else start over
+// (audit H12: a fact saved here and one saved from the chat page could lose one of the two).
+function updateFile(file, change) {
+  for (let i = 0; i < 8; i++) {
+    let text = "", mtime = -1;
+    try {
+      text = readFileSync(file, "utf8");
+      mtime = statSync(file).mtimeMs;
+    } catch {}
+    const next = change(text);
+    if (next === null || next === undefined) return false;
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, next, { mode: 0o600 });
+    let now = -1;
+    try {
+      now = statSync(file).mtimeMs;
+    } catch {}
+    if (now === mtime) {
+      renameSync(tmp, file);
+      return true;
+    }
+    rmSync(tmp, { force: true });
+  }
+  return false;
+}
 function listNotes() {
   let names = [];
   try {
@@ -2532,21 +2581,32 @@ const local = {
   async all() {
     return { profile: readProfile(), notes: listNotes() };
   },
+  // each change re-reads the file it writes, and retries if the home base changed it meanwhile (H12)
   async save(fact, note) {
+    let out = null;
     if (!note) {
-      const cur = readProfile();
-      if (hasFact(cur, fact)) return { ok: true, where: "your profile", already: true };
-      const next = (cur ? cur + "\n" : "") + `- ${fact}`;
-      if (next.length > PROFILE_MAX) return { ok: false, full: "profile" };
-      atomicWrite(PROFILE_FILE, next + "\n");
-      return { ok: true, where: "your profile" };
+      updateFile(PROFILE_FILE, (raw) => {
+        const cur = String(raw || "").trim();
+        if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
+        const next = (cur ? cur + "\n" : "") + `- ${fact}`;
+        if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
+        out = { ok: true, where: "your profile" };
+        return next + "\n";
+      });
+      return out || { ok: false, busy: true };
     }
-    const n = findNote(listNotes(), note) || { slug: slugify(note), title: String(note).trim(), text: "" };
-    if (hasFact(n.text, fact)) return { ok: true, where: `the note "${n.title}"`, already: true };
-    const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
-    if (text.length > NOTE_MAX) return { ok: false, full: n.title };
-    atomicWrite(path.join(NOTES_DIR, `${n.slug}.md`), noteFile({ ...n, text }));
-    return { ok: true, where: `the note "${n.title}"` };
+    const found = findNote(listNotes(), note);
+    const slug = found ? found.slug : slugify(note);
+    const file = path.join(NOTES_DIR, `${slug}.md`);
+    updateFile(file, (raw) => {
+      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).trim(), text: "" });
+      if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
+      const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
+      if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
+      out = { ok: true, where: `the note "${n.title}"` };
+      return noteFile({ ...n, text });
+    });
+    return out || { ok: false, busy: true };
   },
   async forget(match, note) {
     const m = String(match || "").trim().toLowerCase();
@@ -2558,16 +2618,24 @@ const local = {
         rmSync(file, { force: true });
         return { removed: 1, deleted: n.title };
       }
-      const keep = n.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
-      const removed = n.text.split("\n").length - keep.length;
-      if (removed) atomicWrite(file, noteFile({ ...n, text: keep.join("\n") }));
+      let removed = 0;
+      updateFile(file, (raw) => {
+        const cur = raw ? parseNote(n.slug, raw) : n;
+        const keep = cur.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
+        removed = cur.text.split("\n").length - keep.length;
+        return removed ? noteFile({ ...cur, text: keep.join("\n") }) : null;
+      });
       return { removed };
     }
     if (!m) return { removed: 0 };
-    const lines = readProfile().split("\n");
-    const keep = lines.filter((l) => !l.toLowerCase().includes(m));
-    if (keep.length !== lines.length) atomicWrite(PROFILE_FILE, keep.join("\n").trim() + "\n");
-    return { removed: lines.length - keep.length };
+    let removed = 0;
+    updateFile(PROFILE_FILE, (raw) => {
+      const lines = String(raw || "").trim().split("\n");
+      const keep = lines.filter((l) => !l.toLowerCase().includes(m));
+      removed = lines.length - keep.length;
+      return removed ? keep.join("\n").trim() + "\n" : null;
+    });
+    return { removed };
   },
 };
 
@@ -2769,8 +2837,9 @@ export default Plugin.define({
             const r = await store().save(fact, note);
             if (!r.ok) {
               return {
-                content:
-                  r.full === "profile"
+                content: r.busy
+                  ? "Not saved: memory was being changed elsewhere at the same moment. Try once more."
+                  : r.full === "profile"
                     ? `Not saved: the profile is full (${PROFILE_MAX} characters). Ask the user which old fact to drop, or save it in a project note.`
                     : `Not saved: the note "${r.full}" is full. Ask the user what to drop.`,
               };
@@ -2900,8 +2969,7 @@ models_resp = fetch_models()
 model_map = {p["prefix"]: p for p in models_resp["providers"]}
 
 
-def strip_jsonc(text):
-    """Strip // and /* */ comments and trailing commas, string-aware."""
+def _no_comments(text):
     out, i, n = [], 0, len(text)
     in_str = esc = False
     while i < n:
@@ -2931,6 +2999,31 @@ def strip_jsonc(text):
                 i += 1
             i += 2
             continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _no_trailing_commas(text):
+    out, i, n = [], 0, len(text)
+    in_str = esc = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
         if c == ",":
             j = i + 1
             while j < n and text[j] in " \t\r\n":
@@ -2943,14 +3036,27 @@ def strip_jsonc(text):
     return "".join(out)
 
 
+def strip_jsonc(text):
+    """JSONC to JSON: comments first, then trailing commas, both string-aware, and a UTF-8 BOM
+    dropped. Doing commas in the same pass kept a comma that a comment followed, so a valid
+    config failed to parse and was rewritten from nothing (audit 2026-12-11, I2)."""
+    return _no_trailing_commas(_no_comments(text.lstrip("\ufeff")))
+
+
 def load():
-    if os.path.exists(cfg_path):
-        try:
-            with open(cfg_path) as f:
-                return json.loads(strip_jsonc(f.read()))
-        except Exception:
-            return None
-    return None
+    """The existing config, or None if there is none. One that cannot be read stops the
+    installer with nothing changed: merging into {} wiped the person's other providers and
+    settings (audit I2). UTF-8 always: Windows' own code page failed on any non-ASCII text (I3)."""
+    if not os.path.exists(cfg_path):
+        return None
+    try:
+        with open(cfg_path, encoding="utf-8-sig") as f:
+            return json.loads(strip_jsonc(f.read()))
+    except Exception as e:
+        print("Could not read your OpenCode config %s (%s). Nothing was changed: fix it, or run "
+              "the installer again with %s (your config is kept as a backup)." % (cfg_path, e, "-Fresh"),
+              file=sys.stderr)
+        sys.exit(3)
 
 
 # Build provs from discovered model IDs.
@@ -3050,16 +3156,22 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # instead of loading a second model.
 PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
-if _default:
+# Only our own defaults: a default model, agents or compaction the person set for another
+# provider are left alone (audit I8; this used to replace them on every run).
+def _ours(v):
+    return not v or str(v).startswith("mtplx")
+if _default and _ours(cfg.get("model")):
     cfg["model"] = f"{_default}/{provs[_default][1]}"
 _sub = _default
-cfg["compaction"] = {"auto": True, "buffer": "25%"}
+cfg.setdefault("compaction", {"auto": True, "buffer": "25%"})
 if _sub:
     _sub_model = f"{_sub}/{provs[_sub][1]}"
-    cfg["agents"] = {
-        "general": {"mode": "subagent", "model": _sub_model},
-        "explore": {"mode": "subagent", "model": _sub_model},
-    }
+    agents = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    for _name in ("general", "explore"):
+        _cur = agents.get(_name)
+        if not isinstance(_cur, dict) or _ours(_cur.get("model")):
+            agents[_name] = {"mode": "subagent", "model": _sub_model}
+    cfg["agents"] = agents
 plugins = cfg.get("plugins", [])
 if plugin_path not in plugins:
     plugins.append(plugin_path)
@@ -3093,9 +3205,17 @@ servers["comfyui"] = {
 mcp_cfg["servers"] = servers
 cfg["mcp"] = mcp_cfg
 
-with open(cfg_path, "w") as f:
+# private (it holds the key) and whole: a temp file renamed into place (audit I3, I4)
+_tmp = cfg_path + ".tmp"
+_fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(_fd, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
+os.replace(_tmp, cfg_path)
+try:
+    os.chmod(cfg_path, 0o600)
+except OSError:
+    pass
 
 print("wrote " + cfg_path)
 for _pid, (_n, _mid, _d) in provs.items():
@@ -3130,18 +3250,25 @@ try {
     }
 } finally {
     Remove-Item $pythonScriptFile -ErrorAction SilentlyContinue
+    # the key and paths were only for the Python step: not left in this PowerShell window, where
+    # every program started later would inherit them (audit I9)
+    foreach ($n in @("MTPLX_BASE", "MTPLX_KEY", "MTPLX_PLUGIN_DIR", "MTPLX_CFG_FILE", "MTPLX_FRESH",
+                     "MTPLX_IMAGE_PLUGIN_DIR", "MTPLX_SKIP_IMG", "MTPLX_MEMORY_PLUGIN_DIR")) {
+        Remove-Item "Env:$n" -ErrorAction SilentlyContinue
+    }
 }
 
 # ---------------------------------------------------------------------------
 # Step 5/5: Log in to Tailscale
 # ---------------------------------------------------------------------------
+$script:VerifyFail = $false
 Step "5/5  Log in to Tailscale"
 
 $script:TsExe = Resolve-Tailscale
 if (-not $script:TsExe) {
     Warn "tailscale CLI not found."
     Info "Open the Tailscale app, then re-run this script — it is idempotent."
-    exit 0
+    exit 3      # not finished: never 0 (audit 2026-12-11, I14)
 }
 
 # Run tailscale.exe and return its combined output. Windows PowerShell 5.1
@@ -3171,11 +3298,16 @@ switch (Get-TailscaleState) {
         # logged out → run `tailscale up`, print the one-time URL, wait
         Info "Starting 'tailscale up' — this prints a one-time login URL."
         $tsUpLog = Join-Path $env:TEMP "mtplx-ts-up.log"
-        $proc = Start-Process -FilePath $script:TsExe -ArgumentList "up", "--hostname=$Hostname" -NoNewWindow -PassThru -RedirectStandardOutput $tsUpLog
+        $tsUpErr = Join-Path $env:TEMP "mtplx-ts-up.err.log"
+        # the login URL may come on either stream: both are read (audit 2026-12-11, I13)
+        $proc = Start-Process -FilePath $script:TsExe -ArgumentList "up", "--hostname=$Hostname" -NoNewWindow -PassThru -RedirectStandardOutput $tsUpLog -RedirectStandardError $tsUpErr
         $url = ""
         for ($i = 0; $i -lt 30; $i++) {
-            if (Test-Path $tsUpLog) {
-                $content = Get-Content $tsUpLog -Raw -ErrorAction SilentlyContinue
+            $content = ""
+            foreach ($f in @($tsUpLog, $tsUpErr)) {
+                if (Test-Path $f) { $content += [string](Get-Content $f -Raw -ErrorAction SilentlyContinue) }
+            }
+            if ($content) {
                 if ($content -match '(https://login\.tailscale\.com/[A-Za-z0-9/_-]+)') {
                     $url = $Matches[1]
                     break
@@ -3212,13 +3344,13 @@ switch (Get-TailscaleState) {
         } else {
             Warn "Not logged in yet. Complete the login, then re-run this script"
             Warn "(everything else is already installed, so it will just verify)."
-            exit 0
+            exit 3
         }
     }
     2 {
         Warn "The Tailscale daemon is not reachable yet."
         Warn "Open the Tailscale app (system-tray icon), give it a moment, then re-run."
-        exit 0
+        exit 3
     }
     default {
         Ok "Tailscale is already logged in."
@@ -3244,6 +3376,7 @@ if ($NoVerify) {
             Warn "Health endpoint returned empty response"
         }
     } catch {
+        $script:VerifyFail = $true
         Err "Cannot reach $Base/health — check Tailscale connection"
         Err "  ($($_.Exception.Message))"
     }
@@ -3263,6 +3396,7 @@ if ($NoVerify) {
             Warn "Model endpoint returned unexpected response: $models"
         }
     } catch {
+        $script:VerifyFail = $true
         Err "the router rejected the key (or the host is down)."
         Err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
     }
@@ -3365,4 +3499,8 @@ if ($NoVerify) {
     Info "If you see a 503 on the first request after a model was idle, that's normal"
     Info "(it is loading, about 54 GB for Qwen4 OpenUncensored). Later requests are fast."
     Write-Output ""
+}
+if ($script:VerifyFail) {
+    Err "Installed, but the check above failed: fix that, then run the installer again."
+    exit 4      # installed but not working: not 0 (audit I14)
 }

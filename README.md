@@ -151,10 +151,17 @@ etc.), then:
 ```bash
 cd /tmp   # or wherever you put it
 chmod +x mtplx-client-install.sh
-./mtplx-client-install.sh \
-  --base https://<host-tailnet-name>.ts.net \
-  --key mtr_XXXXXXX
+./mtplx-client-install.sh --base https://<host-tailnet-name>.ts.net
 ```
+
+It asks for your key and does not show it as you paste: that keeps it out of your shell's
+history and out of what other accounts on the computer can see (`ps`). `--key mtr_...` and
+the `MTPLX_KEY` environment variable still work. Windows: `-Key`, `MTPLX_KEY`, or typed when
+asked. The finished config and its backups (the newest five are kept) are readable by your
+account only. If it cannot read your existing `opencode.jsonc`, it stops and changes nothing.
+It exits 0 when everything is set up, 3 when it needs you to finish something first (log in to
+Tailscale, open the Tailscale app) and run it again, and 4 when it installed but the final check
+against the host failed.
 
 **What it does** (in order):
 

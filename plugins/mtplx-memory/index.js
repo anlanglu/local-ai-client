@@ -49,9 +49,14 @@ function readState() {
   }
 }
 function writeState(change) {
-  const state = Object.assign(readState(), change);
-  mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  // whole file at once (temp + rename): a reader never sees it half written (audit 2026-12-11, H12)
+  updateFile(STATE_FILE, (text) => {
+    let state = {};
+    try {
+      state = JSON.parse(text || "{}") || {};
+    } catch {}
+    return JSON.stringify(Object.assign(state, change), null, 2) + "\n";
+  });
 }
 const memoryOn = () => readState().memory === true;
 const homeBase = () => {
@@ -65,14 +70,17 @@ const keySet = () => !KEY.includes("__MTPLX_");
 // A note file: "# Title" on the first line, a blank line, then short facts ("- ...").
 // The same format is used by the home base (mtplx-assist.py) and the chat page.
 
+// "con", "nul", ... name devices on Windows, not files: the same rule as mtplx-assist.py (audit H13)
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
 function slugify(title) {
-  const s = String(title || "")
+  let s = String(title || "")
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60)
     .replace(/-+$/, "");
+  if (process.platform === "win32" && WIN_RESERVED.test(s)) s += "-note";
   return s || "note";
 }
 function parseNote(slug, text) {
@@ -127,6 +135,33 @@ function atomicWrite(file, text) {
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, file);
 }
+// Read, change and write a file the home base may write at the same moment. Node cannot take its
+// file lock (flock), so: write only if the file did not change since it was read, else start over
+// (audit H12: a fact saved here and one saved from the chat page could lose one of the two).
+function updateFile(file, change) {
+  for (let i = 0; i < 8; i++) {
+    let text = "", mtime = -1;
+    try {
+      text = readFileSync(file, "utf8");
+      mtime = statSync(file).mtimeMs;
+    } catch {}
+    const next = change(text);
+    if (next === null || next === undefined) return false;
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, next, { mode: 0o600 });
+    let now = -1;
+    try {
+      now = statSync(file).mtimeMs;
+    } catch {}
+    if (now === mtime) {
+      renameSync(tmp, file);
+      return true;
+    }
+    rmSync(tmp, { force: true });
+  }
+  return false;
+}
 function listNotes() {
   let names = [];
   try {
@@ -157,21 +192,32 @@ const local = {
   async all() {
     return { profile: readProfile(), notes: listNotes() };
   },
+  // each change re-reads the file it writes, and retries if the home base changed it meanwhile (H12)
   async save(fact, note) {
+    let out = null;
     if (!note) {
-      const cur = readProfile();
-      if (hasFact(cur, fact)) return { ok: true, where: "your profile", already: true };
-      const next = (cur ? cur + "\n" : "") + `- ${fact}`;
-      if (next.length > PROFILE_MAX) return { ok: false, full: "profile" };
-      atomicWrite(PROFILE_FILE, next + "\n");
-      return { ok: true, where: "your profile" };
+      updateFile(PROFILE_FILE, (raw) => {
+        const cur = String(raw || "").trim();
+        if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
+        const next = (cur ? cur + "\n" : "") + `- ${fact}`;
+        if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
+        out = { ok: true, where: "your profile" };
+        return next + "\n";
+      });
+      return out || { ok: false, busy: true };
     }
-    const n = findNote(listNotes(), note) || { slug: slugify(note), title: String(note).trim(), text: "" };
-    if (hasFact(n.text, fact)) return { ok: true, where: `the note "${n.title}"`, already: true };
-    const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
-    if (text.length > NOTE_MAX) return { ok: false, full: n.title };
-    atomicWrite(path.join(NOTES_DIR, `${n.slug}.md`), noteFile({ ...n, text }));
-    return { ok: true, where: `the note "${n.title}"` };
+    const found = findNote(listNotes(), note);
+    const slug = found ? found.slug : slugify(note);
+    const file = path.join(NOTES_DIR, `${slug}.md`);
+    updateFile(file, (raw) => {
+      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).trim(), text: "" });
+      if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
+      const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
+      if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
+      out = { ok: true, where: `the note "${n.title}"` };
+      return noteFile({ ...n, text });
+    });
+    return out || { ok: false, busy: true };
   },
   async forget(match, note) {
     const m = String(match || "").trim().toLowerCase();
@@ -183,16 +229,24 @@ const local = {
         rmSync(file, { force: true });
         return { removed: 1, deleted: n.title };
       }
-      const keep = n.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
-      const removed = n.text.split("\n").length - keep.length;
-      if (removed) atomicWrite(file, noteFile({ ...n, text: keep.join("\n") }));
+      let removed = 0;
+      updateFile(file, (raw) => {
+        const cur = raw ? parseNote(n.slug, raw) : n;
+        const keep = cur.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
+        removed = cur.text.split("\n").length - keep.length;
+        return removed ? noteFile({ ...cur, text: keep.join("\n") }) : null;
+      });
       return { removed };
     }
     if (!m) return { removed: 0 };
-    const lines = readProfile().split("\n");
-    const keep = lines.filter((l) => !l.toLowerCase().includes(m));
-    if (keep.length !== lines.length) atomicWrite(PROFILE_FILE, keep.join("\n").trim() + "\n");
-    return { removed: lines.length - keep.length };
+    let removed = 0;
+    updateFile(PROFILE_FILE, (raw) => {
+      const lines = String(raw || "").trim().split("\n");
+      const keep = lines.filter((l) => !l.toLowerCase().includes(m));
+      removed = lines.length - keep.length;
+      return removed ? keep.join("\n").trim() + "\n" : null;
+    });
+    return { removed };
   },
 };
 
@@ -394,8 +448,9 @@ export default Plugin.define({
             const r = await store().save(fact, note);
             if (!r.ok) {
               return {
-                content:
-                  r.full === "profile"
+                content: r.busy
+                  ? "Not saved: memory was being changed elsewhere at the same moment. Try once more."
+                  : r.full === "profile"
                     ? `Not saved: the profile is full (${PROFILE_MAX} characters). Ask the user which old fact to drop, or save it in a project note.`
                     : `Not saved: the note "${r.full}" is full. Ask the user what to drop.`,
               };

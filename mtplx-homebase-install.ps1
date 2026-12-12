@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-11-1300
+    Version: 2026-12-12-0100
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-11-1300"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-12-0100"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -97,6 +97,14 @@ try {
 } catch {}
 
 $MTPLX   = Join-Path $env:USERPROFILE ".mtplx"
+# without -Port, the port it was installed on: an uninstall or re-run after -Port 9000 must turn
+# off the serve/Funnel that points at 9000, not look for 8765 (audit 2026-12-11, I10)
+if (-not $PSBoundParameters.ContainsKey("Port")) {
+    try {
+        $hbConf = Get-Content -Raw -Path (Join-Path $MTPLX "homebase.json") -ErrorAction Stop | ConvertFrom-Json
+        if ($hbConf.port -and [int]$hbConf.port -ge 1 -and [int]$hbConf.port -le 65535) { $Port = [int]$hbConf.port }
+    } catch { }
+}
 $BIN     = Join-Path $MTPLX "bin"
 $ASSIST  = Join-Path $BIN "mtplx-assist"
 $KEYFILE = Join-Path $MTPLX "homebase.key"
@@ -1016,11 +1024,10 @@ def next_due(w: dict, after: float) -> float:
     if w["kind"] == "monthly":
         c = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         for _ in range(15):
-            try:
-                day = c.replace(day=w["day"], hour=w["hour"], minute=w["minute"])
-            except ValueError:              # a short month has no day 29-31
-                day = None
-            if day is not None and day.timestamp() > after:
+            # day 29-31 in a shorter month: its last day (it used to skip that month: audit H10)
+            last = calendar.monthrange(c.year, c.month)[1]
+            day = c.replace(day=min(w["day"], last), hour=w["hour"], minute=w["minute"])
+            if day.timestamp() > after:
                 return day.timestamp()
             c = (c + dt.timedelta(days=32)).replace(day=1)
         raise Fail("schedule has no months")
@@ -1588,6 +1595,12 @@ def run_schedule(sid: str) -> dict:
         r, status, error, model = {"answer": "", "files": [], "tools": [], "usage": {}, "kind": "chat",
                                    "task_id": ""}, "error", "could not reach the host (%s)" % e, \
             locals().get("model", "")
+    except Exception as e:  # noqa: BLE001 — a cut-off reply (IncompleteRead), a malformed answer
+        # anything else must still end the run with an error, a result and a notification, never
+        # leave it "running" (audit 2026-12-11, H6)
+        r, status, error, model = {"answer": "", "files": [], "tools": [], "usage": {}, "kind": "chat",
+                                   "task_id": ""}, "error", "the run failed (%s: %s)" % (type(e).__name__, e), \
+            locals().get("model", "")
     ended = now()
     text = ("# %s\n\nRan %s · %s · %s · %s\n\n## Task\n\n%s\n\n## Answer\n\n%s\n" % (
         s["name"], dt.datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M"), s["when"],
@@ -1595,15 +1608,20 @@ def run_schedule(sid: str) -> dict:
         r["answer"] if status == "done" else "Failed: " + error))
     if r["files"]:
         text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in r["files"]) + "\n"
-    atomic_write(out_dir / "result.md", text)
-    if home:
-        s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
-        cid = save_result_chat(s, r, status, error, model, started, ended)
-        push_schedule_done(s, status, error, cid)
-    else:
-        notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
-               else "Failed: " + error)
-    update_schedule(sid, last_status=status, last_error=error, last_result=str(out_dir / "result.md"))
+    try:
+        atomic_write(out_dir / "result.md", text)
+        if home:
+            s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
+            cid = save_result_chat(s, r, status, error, model, started, ended)
+            push_schedule_done(s, status, error, cid)
+        else:
+            notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
+                   else "Failed: " + error)
+    except Exception as e:  # noqa: BLE001 — the result could not be saved: the status still is (H6)
+        status, error = "error", (error + "; " if error else "") + "could not save the result (%s)" % e
+        log("schedule %s: could not save the result: %s" % (sid, e))
+    finally:
+        update_schedule(sid, last_status=status, last_error=error, last_result=str(out_dir / "result.md"))
     return {"status": status, "error": error, "result": str(out_dir / "result.md")}
 
 
@@ -1880,31 +1898,55 @@ def browser_sites() -> list:
 
 
 def site_allowed(url: str, sites: list) -> bool:
-    u = urllib.parse.urlsplit(str(url or ""))
+    url = str(url or "")
+    # Python and Chrome read some addresses differently: "https://evil.example\\@opentable.com/" is
+    # opentable.com to urlsplit, evil.example to Chrome. Refuse what could be read two ways
+    # (audit 2026-12-11, H8).
+    authority = url.split("://", 1)[1].split("/", 1)[0] if "://" in url else url
+    if any(c in url for c in "\\\t\r\n") or "@" in authority:
+        return False
+    u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https"):
         return False
     h = (u.hostname or "").lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in sites)
 
 
+OUTLINE_LINE_RE = re.compile(r'^(\s*)-\s+([\w-]+)(?:\s+"((?:[^"\\]|\\.)*)")?((?:\s+\[[^\]]*\])*)(?::\s*(.*))?$')
+
+
 def outline_button(outline: str, ref: str) -> str:
-    """The name the page's outline gives the element with this ref ("" if not found): its quoted
-    name, else the text of the lines under it."""
+    """What the page calls the element with this ref, for the booking check: its quoted name, its
+    own text after ":" or the text of the lines under it, plus the names of the buttons and links
+    it sits in (clicking the "Pay now" text inside a button is clicking the button). "" if the
+    ref is not found. The ref must be in the element's own attributes, not in page text that
+    merely contains "[ref=e9]" (audit 2026-12-11, H1 and H2)."""
     lines = outline.splitlines()
     for i, line in enumerate(lines):
-        if "[ref=%s]" % ref not in line:
+        m = OUTLINE_LINE_RE.match(line)
+        if not m or ("[ref=%s]" % ref) not in (m.group(4) or ""):
             continue
-        m = re.match(r'\s*-\s+[\w-]+(?:\s+"((?:[^"\\]|\\.)*)")?', line)
-        if m and m.group(1):
-            return m.group(1).replace('\\"', '"')
-        depth, parts = len(line) - len(line.lstrip()), []
-        for sub in lines[i + 1:i + 6]:
-            if len(sub) - len(sub.lstrip()) <= depth:
+        depth = len(m.group(1))
+        parts = [x for x in (m.group(3), m.group(5)) if x]
+        if not parts:
+            for sub in lines[i + 1:i + 6]:
+                if len(sub) - len(sub.lstrip()) <= depth:
+                    break
+                t = re.search(r'"((?:[^"\\]|\\.)*)"|text:\s*(.+)$|:\s+([^\[\]]+)$', sub)
+                if t:
+                    parts.append((t.group(1) or t.group(2) or t.group(3) or "").strip())
+        # the buttons and links around it
+        want = depth
+        for up in reversed(lines[:i]):
+            um = OUTLINE_LINE_RE.match(up)
+            if not um or len(um.group(1)) >= want:
+                continue
+            want = len(um.group(1))
+            if um.group(2) in ("button", "link") and (um.group(3) or um.group(5)):
+                parts.append(um.group(3) or um.group(5))
+            if want == 0:
                 break
-            t = re.search(r'"((?:[^"\\]|\\.)*)"|text:\s*(.+)$|:\s+([^\[\]]+)$', sub)
-            if t:
-                parts.append((t.group(1) or t.group(2) or t.group(3) or "").strip())
-        return " ".join(x for x in parts if x)
+        return " ".join(x.replace('\\"', '"').strip() for x in parts if x).strip()
     return ""
 
 
@@ -2096,12 +2138,14 @@ class Browser:
             m = re.search(r"```yaml\n(.*?)```", t, re.S)
             if m:
                 self.outline = m.group(1)
-            f = re.search(r"\[Snapshot\]\(([^)]+)\)", t)
+            # only Playwright's own line, and only a file in browser/out: a page title can hold
+            # "[Snapshot](...)" too (audit H2)
+            f = re.search(r"^- \[Snapshot\]\((out/[^)\s]+)\)$", t, re.M)
             if f:
                 try:
                     path = (BROWSER_DIR / f.group(1)).resolve()
-                    if str(path).startswith(str(BROWSER_DIR.resolve())):
-                        self.outline = read_text(path)
+                    path.relative_to((BROWSER_DIR / "out").resolve())
+                    self.outline = read_text(path)
                 except (OSError, ValueError):
                     pass
             u = re.search(r"^- Page URL: (\S+)", t, re.M)
@@ -2149,16 +2193,29 @@ class Browser:
                                        "target, not a selector.")
             # a button that books, pays or cancels waits for the person's OK
             button = ""
+            key = str(args.get("key") or "")
+            typed = str(args.get("text") or "")
             if name == "browser_click":
-                button = outline_button(self.outline, str(args.get("target") or ""))
+                tg = str(args.get("target") or "")
+                button = outline_button(self.outline, tg)
                 if not button:
                     self.tidy(proc.request("tools/call", {"name": "browser_snapshot", "arguments": {}}))
-                    button = outline_button(self.outline, str(args.get("target") or ""))
-                button = button if BOOK_RE.search(button) else ""
+                    button = outline_button(self.outline, tg)
+                if not button:
+                    # nothing names it: on a page with a booking or payment button, ask (audit H1)
+                    found = outline_book_buttons(self.outline)
+                    button = ("an unnamed element (%s) on a page with “%s”" % (tg, found[0])) if found else ""
+                elif not BOOK_RE.search(button):
+                    button = ""
             elif name == "browser_handle_dialog" and args.get("accept") and DIALOG_RE.search(self.dialog):
                 button = "OK: " + self.dialog[:80]
-            elif (name == "browser_press_key" and str(args.get("key") or "") in ("Enter", "NumpadEnter")) or \
-                    (name == "browser_type" and args.get("submit")):
+            elif (name == "browser_press_key" and (key.split("+")[-1].strip().lower() in
+                                                   ("enter", "numpadenter", "space", "")
+                                                   or key.endswith(" "))) or \
+                    (name == "browser_type" and (args.get("submit") or "\n" in typed or "\r" in typed)):
+                # Enter with any modifier, Space on a focused button, a line break typed: all can
+                # submit (audit H3). Always on a fresh outline: Take over clears it (H4).
+                self.tidy(proc.request("tools/call", {"name": "browser_snapshot", "arguments": {}}))
                 found = outline_book_buttons(self.outline)
                 button = found[0] if found else ""
             if button:
@@ -2177,8 +2234,11 @@ class Browser:
             return res
 
     def gate(self, button: str):
-        host = (urllib.parse.urlsplit(self.url).hostname or "").lower()
-        key = (host, button.strip().lower())
+        u = urllib.parse.urlsplit(self.url)
+        host = (u.hostname or "").lower()
+        # the page too, not just the site and button: an OK for one restaurant's "Complete
+        # reservation" is not one for another's (audit H7)
+        key = (host, u.path.rstrip("/"), button.strip().lower())
         t = now()
         if self.approved and self.approved["key"] == key and self.approved["until"] > t:
             self.approved = None                    # one OK, one click
@@ -2435,6 +2495,8 @@ class Home:
         plugins did until the 2026-12-09 update; "replaced" is a key the owner has since replaced
         (a device that has not heard yet). Both are refused, but not counted as wrong tries."""
         tok = header[7:].strip().lower() if header.lower().startswith("bearer ") else ""
+        if not tok.isascii():
+            return "wrong"            # compare_digest raises on non-ASCII text (audit H9)
         if tok.startswith("mtr_"):
             tok = home_token(header[7:].strip())
         if tok and hmac.compare_digest(tok, self.owner):
@@ -2591,6 +2653,7 @@ class Home:
             pass
         self.owner, self.legacy, self.next_owner, self.next_at = conf["owner"], host_hash(new), "", 0.0
         self.prev_owners = prev
+        revoke_old_access("the key was replaced")
         log("home base: now uses the new key (updated: %s)" % ", ".join(places))
         return {"done": True, "updated": places}
 
@@ -2812,6 +2875,12 @@ def make_handler(home: Home):
                 return self.send(400, {"error": str(e)})
             except (BrokenPipeError, ConnectionResetError):
                 return None
+            except Exception as e:  # noqa: BLE001 — always an answer, never a dropped request (H9)
+                log("home base: %s %s failed: %s: %s" % (method, u.path[:80], type(e).__name__, e))
+                try:
+                    return self.send(500, {"error": "the home base could not do that"})
+                except OSError:
+                    return None
 
         def api(self, method: str, p: list, q: dict) -> None:
             if p == ["info"] and method == "GET":
@@ -3289,9 +3358,28 @@ def tailscale_info(ts: str, port: int) -> dict:
     return {"name": name, "serve": state, "funnel": any((cfg.get("AllowFunnel") or {}).values())}
 
 
+def revoke_old_access(why: str) -> None:
+    """A new owner key: what the old key set up stops working, the browser key (which drives
+    the owner's signed-in Chrome) and the devices that get notifications. Someone holding a
+    leaked old key could have made either (audit 2026-12-11, H5); the owner sets them up again
+    in the chat page."""
+    b = browser_conf()
+    if b.get("key") or b.get("on"):
+        browser_save(key="", on=False)
+        try:
+            BROWSER.stop()
+        except Exception:  # noqa: BLE001 — not running in this process (the installer)
+            pass
+    if push_list():
+        push_save([])
+    log("home base: browser key and notification devices cleared (%s)" % why)
+
+
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     base, key = credentials()
     conf = read_json(HB_CONF, {})
+    if conf.get("owner") and conf.get("owner") not in (home_token(key), host_hash(key)):
+        revoke_old_access("set up again with a different key")
     conf.update({"owner": home_token(key), "auth": 2, "port": port, "host": base,
                  "origins": sorted(set(origins or conf.get("origins") or DEFAULT_ORIGINS)),
                  "created": conf.get("created") or now()})
@@ -3510,8 +3598,26 @@ def main(argv: list) -> int:
                 raise Fail("that home base belongs to someone else (it did not accept your key)")
             if st != 200 or v.get("app") != "mtplx-home":
                 raise Fail("%s is not an MTPLX home base (it answered %d)" % (url, st))
+            # this computer's own schedules move to the home base: left here they kept running
+            # from launchd while `schedule list` showed only the home base's (audit H11)
+            moved = []
+            if not is_home_base():
+                for sch in load_schedules():
+                    body = {k: sch[k] for k in ("when", "task", "tools", "model", "name") if k in sch}
+                    try:
+                        st2, made = http("POST", url + "/api/schedules", home_token(key), body, timeout=20)
+                    except OSError as e:
+                        raise Fail("could not move the schedule %r to the home base (%s); nothing was "
+                                   "changed for it" % (sch.get("name"), e))
+                    if st2 != 200:
+                        raise Fail("the home base refused the schedule %r (%s); run this again after "
+                                   "fixing it" % (sch.get("name"), err_text(made)))
+                    remove_schedule(sch["id"])          # and its launchd job
+                    moved.append(sch.get("name") or sch["id"])
             set_state(homeBase=url)
             print("This computer now uses the home base at %s. Restart OpenCode to apply it." % url)
+            if moved:
+                print("Moved %d schedule(s) from this computer to the home base: %s." % (len(moved), ", ".join(moved)))
             return 0
         if sub == "stop":
             home_stop()
@@ -3845,7 +3951,7 @@ def selftest() -> int:
            dt.datetime(2027, 1, 5, 19, 0).timestamp(), "monthly rolls to next month")
         ok(next_due(parse_when("monthly 31 12:00"),
                     dt.datetime(2027, 1, 31, 13, 0).timestamp()) ==
-           dt.datetime(2027, 3, 31, 12, 0).timestamp(), "monthly skips short months")
+           dt.datetime(2027, 2, 28, 12, 0).timestamp(), "monthly 31 runs on a short month's last day (audit H10)")
         ok(describe_when(parse_when("daily 7:05")) == "daily 07:05", "describe")
         pl = plistlib.loads(launchd_plist(new_schedule("mon,sun 08:00", "x"), "/x"))
         ok(pl["StartCalendarInterval"] == [{"Weekday": 1, "Hour": 8, "Minute": 0},
@@ -4125,6 +4231,21 @@ def selftest() -> int:
             ok(err and '"submit": true' not in done(), "browser: and typing with submit")
             err, t = call("browser_type", {"target": "e3", "text": "555"})
             ok(not err, "browser: typing without submit is fine")
+            err, t = call("browser_click", {"target": "e12", "element": "Pay now"})
+            ok(err and '"target": "e12"' not in done(), "browser: clicking the text inside a Pay button waits too (audit H1)")
+            err, t = call("browser_press_key", {"key": "Shift+Enter"})
+            ok(err and "Stopped" in t and "Shift+Enter" not in done(), "browser: Shift+Enter waits (audit H3)")
+            err, t = call("browser_type", {"target": "e3", "text": "555\n"})
+            ok(err and "Stopped" in t, "browser: a typed line break waits (audit H3)")
+            err, t = call("browser_press_key", {"key": "Backspace"})
+            ok(not err, "browser: other keys (Backspace) do not")
+            inj = '- paragraph [ref=e1]: see [ref=e9] here\n- button "Complete reservation" [ref=e9]\n'
+            ok(outline_button(inj, "e9") == "Complete reservation",
+               "browser: a ref quoted in page text is not the element (audit H2)")
+            ok(not site_allowed("https://evil.example\\@www.opentable.com/", ["opentable.com"])
+               and not site_allowed("https://user@www.opentable.com/", ["opentable.com"])
+               and site_allowed("https://www.opentable.com/r/x?a=b@c", ["opentable.com"]),
+               "browser: addresses Chrome would read differently are refused (audit H8)")
             pid = http("GET", hb + "/api/browser", H)[1]["pending"]["id"]
             st, b = http("POST", hb + "/api/browser/decide", H, {"id": pid, "ok": True})
             ok(st == 200 and not b["pending"], "browser: the person approves")
@@ -4381,6 +4502,8 @@ def selftest() -> int:
         c = read_json(HB_CONF, {})
         ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists()
            and c.get("prev_owners") == [H], "rekey: saved")
+        ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list(),
+           "rekey: the old key's browser key and notification devices are cleared (audit H5)")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires
         NEW2, NEW3, NEW4 = "mtr_" + "M" * 40, "mtr_" + "P" * 40, "mtr_" + "Q" * 40
         os.environ["MTPLX_KEY"] = NEW

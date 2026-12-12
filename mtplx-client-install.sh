@@ -2,7 +2,7 @@
 #
 # mtplx-client-install.sh
 #
-# Version: 2026-12-02-2040
+# Version: 2026-12-12-0100
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
@@ -91,7 +91,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-10-1500"
+INSTALLER_VERSION="2026-12-12-0100"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -140,33 +140,78 @@ with open(cfg_path) as f:
     text = f.read()
 
 # Strip // and /* */ comments (string-aware) and trailing commas (string-aware).
-def strip_jsonc(text):
+def _no_comments(text):
     out, i, n = [], 0, len(text)
     in_str = esc = False
     while i < n:
         c = text[i]
         if in_str:
             out.append(c)
-            if esc: esc = False
-            elif c == "\\": esc = True
-            elif c == '"': in_str = False
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
             i += 1
             continue
-        if c == '"': in_str = True; out.append(c); i += 1; continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
         if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n": i += 1
+            while i < n and text[i] != "\n":
+                i += 1
             continue
         if c == "/" and i + 1 < n and text[i + 1] == "*":
             i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"): i += 1
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
             i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _no_trailing_commas(text):
+    out, i, n = [], 0, len(text)
+    in_str = esc = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
             continue
         if c == ",":
             j = i + 1
-            while j < n and text[j] in " \t\r\n": j += 1
-            if j < n and text[j] in "}]": i += 1; continue
-        out.append(c); i += 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(c)
+        i += 1
     return "".join(out)
+
+
+def strip_jsonc(text):
+    """JSONC to JSON: comments first, then trailing commas, both string-aware, and a UTF-8 BOM
+    dropped. Doing commas in the same pass kept a comma that a comment followed, so a valid
+    config failed to parse and was rewritten from nothing (audit 2026-12-11, I2)."""
+    return _no_trailing_commas(_no_comments(text.lstrip("\ufeff")))
 
 try:
     cfg = json.loads(strip_jsonc(text))
@@ -184,11 +229,15 @@ for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "
             # baseURL is like https://host.ts.net/mtplx-qwen4ou/v1 — strip provider suffix
             # to get the base origin
             base_origin = re.sub(r'/mtplx(-\w+)?(/v1)?$', '', base_url)
-            print(f'BASE="{base_origin}"')
-            print(f'KEY="{api_key}"')
+            print(f'FOUND_BASE="{base_origin}"')
+            print(f'FOUND_KEY="{api_key}"')
             break
 MTPLX_READ_CFG
 )"
+    # only what was not given: --update --key NEW keeps NEW (it used to read the old key back
+    # over it: audit 2026-12-11, I5)
+    BASE="${BASE:-${FOUND_BASE:-}}"
+    KEY="${KEY:-${FOUND_KEY:-}}"
     if [ -n "$BASE" ] && [ -n "$KEY" ]; then
       ok "found base=$BASE key=${KEY:0:8}… in existing config"
     else
@@ -199,12 +248,24 @@ MTPLX_READ_CFG
   fi
 fi
 
+# The key need not be on the command line (where `ps` shows it to other accounts and the shell
+# keeps it in its history: audit 2026-12-11, I6): MTPLX_KEY, or asked for here, unechoed.
+if [ -z "$KEY" ] && [ -n "${MTPLX_KEY:-}" ]; then KEY="$MTPLX_KEY"; fi
+if [ -z "$KEY" ] && [ -n "$BASE" ] && { : < /dev/tty; } 2>/dev/null; then
+  printf "Your MTPLX key (mtr_..., not shown as you type or paste): " > /dev/tty
+  IFS= read -r -s KEY < /dev/tty || KEY=""
+  printf "\n" > /dev/tty
+fi
 if [ -z "$BASE" ] || [ -z "$KEY" ]; then
-  err "both --base and --key are required."
+  err "both --base and a key are required (--key, MTPLX_KEY, or typed when asked)."
   echo
   usage
   exit 2
 fi
+case "$KEY" in
+  mtr_*) : ;;
+  *) err "that is not an MTPLX key (it starts with mtr_)."; exit 2 ;;
+esac
 BASE="${BASE%/}"   # strip a trailing slash
 case "$BASE" in
   http*) : ;;
@@ -263,9 +324,16 @@ export PATH="$HOME/.opencode/bin:$PATH"
 # ---------------------------------------------------------------------------
 ensure_opencode_path() {
   local entry='export PATH="$HOME/.opencode/bin:$PATH"'
-  local rcfiles=("$HOME/.zprofile" "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc")
+  local rcfiles=("$HOME/.zprofile" "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile")
+  # the login shell's own file is created if missing (zsh is the macOS default); others only if
+  # they exist: a new ~/.bash_profile would stop bash reading ~/.profile (audit 2026-12-11, I12)
+  local mine="$HOME/.zprofile"
+  case "${SHELL:-}" in */bash) mine="$HOME/.bash_profile"; [ -f "$HOME/.profile" ] && [ ! -f "$mine" ] && mine="$HOME/.profile" ;; esac
   for rcfile in "${rcfiles[@]}"; do
     [ -z "$rcfile" ] && continue
+    if [ ! -f "$rcfile" ] && [ "$rcfile" != "$mine" ]; then
+      continue
+    fi
     if [ -f "$rcfile" ] && grep -qF '$HOME/.opencode/bin' "$rcfile" 2>/dev/null; then
       continue  # already present in this file
     fi
@@ -284,7 +352,8 @@ if [ "$SKIP_TS" = "1" ]; then
   info "--skip-tailscale set."
 else
   step "1/5  Install Tailscale"
-  if brew list --cask tailscale >/dev/null 2>&1; then
+  if [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ] || brew list --cask tailscale >/dev/null 2>&1; then
+    # an App Store or standalone Tailscale counts: brew would refuse to install over it (audit I7)
     ok "Tailscale already installed."
   else
     info "brew install --cask tailscale  (you may be asked for your password)"
@@ -400,6 +469,24 @@ step "3/5  Install MTPLX plugins"
 PLUGIN_DIR="$HOME/.config/opencode/plugins/mtplx-session-headers"
 IMAGE_PLUGIN_DIR="$HOME/.config/opencode/plugins/mtplx-image-generation"
 mkdir -p "$PLUGIN_DIR"
+# the plugins get the key: written private from the start, not only chmod-ed at the end
+# (audit 2026-12-11, I4; a run that stopped early left them readable by other accounts)
+MTPLX_OLD_UMASK="$(umask)"
+umask 077
+
+# Fill in __MTPLX_BASE__ and __MTPLX_KEY__: the key goes in through the environment, never on a
+# command line (sed's arguments are visible to other accounts in `ps`: audit I6).
+fill_placeholders() {
+  MTPLX_FILL_BASE="$BASE" MTPLX_FILL_KEY="$KEY" python3 - "$1" <<'MTPLX_FILL'
+import os, sys
+p = sys.argv[1]
+with open(p, encoding="utf-8") as f:
+    t = f.read()
+t = t.replace("__MTPLX_BASE__", os.environ["MTPLX_FILL_BASE"]).replace("__MTPLX_KEY__", os.environ["MTPLX_FILL_KEY"])
+with open(p, "w", encoding="utf-8") as f:
+    f.write(t)
+MTPLX_FILL
+}
 
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
@@ -659,8 +746,7 @@ export async function setupResumable(ctx, providerIDs) {
   });
 }
 MTPLX_PLUGIN_RESUMABLE
-sed -i '' "s|__MTPLX_BASE__|${BASE}|g" "$PLUGIN_DIR/resumable.js"
-sed -i '' "s|__MTPLX_KEY__|${KEY}|g" "$PLUGIN_DIR/resumable.js"
+fill_placeholders "$PLUGIN_DIR/resumable.js"
 if grep -qE '__MTPLX_(BASE|KEY)__' "$PLUGIN_DIR/resumable.js"; then
   warn "could not fill in the resumable-chat plugin placeholders; /resumable will say it is not set up."
 fi
@@ -2111,8 +2197,7 @@ MTPLX_IMG_INDEX
 MTPLX_IMG_PKG
 
   # Point the plugin at this host, with this user's key.
-  sed -i '' "s|__MTPLX_BASE__|${BASE}|g" "$IMAGE_PLUGIN_DIR/index.js"
-  sed -i '' "s|__MTPLX_KEY__|${KEY}|g" "$IMAGE_PLUGIN_DIR/index.js"
+  fill_placeholders "$IMAGE_PLUGIN_DIR/index.js"
   if grep -q '__MTPLX_' "$IMAGE_PLUGIN_DIR/index.js"; then
     err "placeholder substitution failed in the image plugin."
     exit 1
@@ -2179,9 +2264,14 @@ function readState() {
   }
 }
 function writeState(change) {
-  const state = Object.assign(readState(), change);
-  mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  // whole file at once (temp + rename): a reader never sees it half written (audit 2026-12-11, H12)
+  updateFile(STATE_FILE, (text) => {
+    let state = {};
+    try {
+      state = JSON.parse(text || "{}") || {};
+    } catch {}
+    return JSON.stringify(Object.assign(state, change), null, 2) + "\n";
+  });
 }
 const memoryOn = () => readState().memory === true;
 const homeBase = () => {
@@ -2195,14 +2285,17 @@ const keySet = () => !KEY.includes("__MTPLX_");
 // A note file: "# Title" on the first line, a blank line, then short facts ("- ...").
 // The same format is used by the home base (mtplx-assist.py) and the chat page.
 
+// "con", "nul", ... name devices on Windows, not files: the same rule as mtplx-assist.py (audit H13)
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
 function slugify(title) {
-  const s = String(title || "")
+  let s = String(title || "")
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60)
     .replace(/-+$/, "");
+  if (process.platform === "win32" && WIN_RESERVED.test(s)) s += "-note";
   return s || "note";
 }
 function parseNote(slug, text) {
@@ -2257,6 +2350,33 @@ function atomicWrite(file, text) {
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, file);
 }
+// Read, change and write a file the home base may write at the same moment. Node cannot take its
+// file lock (flock), so: write only if the file did not change since it was read, else start over
+// (audit H12: a fact saved here and one saved from the chat page could lose one of the two).
+function updateFile(file, change) {
+  for (let i = 0; i < 8; i++) {
+    let text = "", mtime = -1;
+    try {
+      text = readFileSync(file, "utf8");
+      mtime = statSync(file).mtimeMs;
+    } catch {}
+    const next = change(text);
+    if (next === null || next === undefined) return false;
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, next, { mode: 0o600 });
+    let now = -1;
+    try {
+      now = statSync(file).mtimeMs;
+    } catch {}
+    if (now === mtime) {
+      renameSync(tmp, file);
+      return true;
+    }
+    rmSync(tmp, { force: true });
+  }
+  return false;
+}
 function listNotes() {
   let names = [];
   try {
@@ -2287,21 +2407,32 @@ const local = {
   async all() {
     return { profile: readProfile(), notes: listNotes() };
   },
+  // each change re-reads the file it writes, and retries if the home base changed it meanwhile (H12)
   async save(fact, note) {
+    let out = null;
     if (!note) {
-      const cur = readProfile();
-      if (hasFact(cur, fact)) return { ok: true, where: "your profile", already: true };
-      const next = (cur ? cur + "\n" : "") + `- ${fact}`;
-      if (next.length > PROFILE_MAX) return { ok: false, full: "profile" };
-      atomicWrite(PROFILE_FILE, next + "\n");
-      return { ok: true, where: "your profile" };
+      updateFile(PROFILE_FILE, (raw) => {
+        const cur = String(raw || "").trim();
+        if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
+        const next = (cur ? cur + "\n" : "") + `- ${fact}`;
+        if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
+        out = { ok: true, where: "your profile" };
+        return next + "\n";
+      });
+      return out || { ok: false, busy: true };
     }
-    const n = findNote(listNotes(), note) || { slug: slugify(note), title: String(note).trim(), text: "" };
-    if (hasFact(n.text, fact)) return { ok: true, where: `the note "${n.title}"`, already: true };
-    const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
-    if (text.length > NOTE_MAX) return { ok: false, full: n.title };
-    atomicWrite(path.join(NOTES_DIR, `${n.slug}.md`), noteFile({ ...n, text }));
-    return { ok: true, where: `the note "${n.title}"` };
+    const found = findNote(listNotes(), note);
+    const slug = found ? found.slug : slugify(note);
+    const file = path.join(NOTES_DIR, `${slug}.md`);
+    updateFile(file, (raw) => {
+      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).trim(), text: "" });
+      if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
+      const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
+      if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
+      out = { ok: true, where: `the note "${n.title}"` };
+      return noteFile({ ...n, text });
+    });
+    return out || { ok: false, busy: true };
   },
   async forget(match, note) {
     const m = String(match || "").trim().toLowerCase();
@@ -2313,16 +2444,24 @@ const local = {
         rmSync(file, { force: true });
         return { removed: 1, deleted: n.title };
       }
-      const keep = n.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
-      const removed = n.text.split("\n").length - keep.length;
-      if (removed) atomicWrite(file, noteFile({ ...n, text: keep.join("\n") }));
+      let removed = 0;
+      updateFile(file, (raw) => {
+        const cur = raw ? parseNote(n.slug, raw) : n;
+        const keep = cur.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
+        removed = cur.text.split("\n").length - keep.length;
+        return removed ? noteFile({ ...cur, text: keep.join("\n") }) : null;
+      });
       return { removed };
     }
     if (!m) return { removed: 0 };
-    const lines = readProfile().split("\n");
-    const keep = lines.filter((l) => !l.toLowerCase().includes(m));
-    if (keep.length !== lines.length) atomicWrite(PROFILE_FILE, keep.join("\n").trim() + "\n");
-    return { removed: lines.length - keep.length };
+    let removed = 0;
+    updateFile(PROFILE_FILE, (raw) => {
+      const lines = String(raw || "").trim().split("\n");
+      const keep = lines.filter((l) => !l.toLowerCase().includes(m));
+      removed = lines.length - keep.length;
+      return removed ? keep.join("\n").trim() + "\n" : null;
+    });
+    return { removed };
   },
 };
 
@@ -2524,8 +2663,9 @@ export default Plugin.define({
             const r = await store().save(fact, note);
             if (!r.ok) {
               return {
-                content:
-                  r.full === "profile"
+                content: r.busy
+                  ? "Not saved: memory was being changed elsewhere at the same moment. Try once more."
+                  : r.full === "profile"
                     ? `Not saved: the profile is full (${PROFILE_MAX} characters). Ask the user which old fact to drop, or save it in a project note.`
                     : `Not saved: the note "${r.full}" is full. Ask the user what to drop.`,
               };
@@ -2574,7 +2714,7 @@ cat > "$MEMORY_PLUGIN_DIR/package.json" <<'MTPLX_MEM_PKG'
   }
 }
 MTPLX_MEM_PKG
-sed -i '' "s|__MTPLX_KEY__|${KEY}|g" "$MEMORY_PLUGIN_DIR/index.js"
+fill_placeholders "$MEMORY_PLUGIN_DIR/index.js"
 if grep -q '"__MTPLX_KEY__"' "$MEMORY_PLUGIN_DIR/index.js"; then
   err "placeholder substitution failed in the memory plugin."
   exit 1
@@ -2582,6 +2722,7 @@ fi
 # the plugin files that hold the key: readable by this account only
 chmod 600 "$MEMORY_PLUGIN_DIR/index.js" "$PLUGIN_DIR/resumable.js" 2>/dev/null || true
 if [ -f "$IMAGE_PLUGIN_DIR/index.js" ]; then chmod 600 "$IMAGE_PLUGIN_DIR/index.js"; fi
+umask "$MTPLX_OLD_UMASK"
 ok "memory plugin written (off until /memory on)"
 # <<< memory plugin
 
@@ -2598,12 +2739,16 @@ if [ -f "$CONFIG" ]; then
   n=1
   while [ -e "$BACKUP" ]; do BACKUP="${CONFIG}.bak-$(date +%Y%m%d-%H%M%S)-$n"; n=$((n+1)); done
   cp -p "$CONFIG" "$BACKUP"
+  # the config holds the key: its backups are private too, and only the newest five are kept
+  # (audit I4: every run added a world-readable copy)
+  chmod 600 "$BACKUP" "$CONFIG" 2>/dev/null || true
+  ls -1t "${CONFIG}".bak-* 2>/dev/null | tail -n +6 | while IFS= read -r old; do rm -f "$old"; done
   info "backed up existing config → $BACKUP"
 fi
 
 # Generate/merge the config in Python (handles JSONC comments + trailing commas).
 # Discovers model IDs from the host at install time via /router/models (no auth).
-python3 - "$BASE" "$KEY" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" "$MEMORY_PLUGIN_DIR" <<'MTPLX_CFG'
+MTPLX_INSTALL_KEY="$KEY" python3 - "$BASE" "" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" "$MEMORY_PLUGIN_DIR" <<'MTPLX_CFG'
 import json, os, sys, urllib.request, urllib.error, subprocess
 
 def http_get(url, headers=None, timeout=15):
@@ -2625,6 +2770,7 @@ def http_get(url, headers=None, timeout=15):
 
 base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]
 memory_plugin_path = sys.argv[8] if len(sys.argv) > 8 else ""
+key = os.environ.get("MTPLX_INSTALL_KEY") or key       # from the environment, not argv (I6)
 fresh = fresh_s == "1"   # argv strings are truthy in Python; parse explicitly
 base = base.rstrip("/")
 
@@ -2647,7 +2793,7 @@ model_map = {p["prefix"]: p for p in models_resp["providers"]}
 # ---------------------------------------------------------------------------
 # Strip // and /* */ comments (string-aware) and trailing commas (string-aware).
 # ---------------------------------------------------------------------------
-def strip_jsonc(text: str) -> str:
+def _no_comments(text):
     out, i, n = [], 0, len(text)
     in_str = esc = False
     while i < n:
@@ -2663,7 +2809,10 @@ def strip_jsonc(text: str) -> str:
             i += 1
             continue
         if c == '"':
-            in_str = True; out.append(c); i += 1; continue
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
         if c == "/" and i + 1 < n and text[i + 1] == "/":
             while i < n and text[i] != "\n":
                 i += 1
@@ -2674,24 +2823,63 @@ def strip_jsonc(text: str) -> str:
                 i += 1
             i += 2
             continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _no_trailing_commas(text):
+    out, i, n = [], 0, len(text)
+    in_str = esc = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
         if c == ",":
             j = i + 1
             while j < n and text[j] in " \t\r\n":
                 j += 1
             if j < n and text[j] in "}]":
-                i += 1          # drop trailing comma
+                i += 1
                 continue
-        out.append(c); i += 1
+        out.append(c)
+        i += 1
     return "".join(out)
 
+
+def strip_jsonc(text):
+    """JSONC to JSON: comments first, then trailing commas, both string-aware, and a UTF-8 BOM
+    dropped. Doing commas in the same pass kept a comma that a comment followed, so a valid
+    config failed to parse and was rewritten from nothing (audit 2026-12-11, I2)."""
+    return _no_trailing_commas(_no_comments(text.lstrip("\ufeff")))
+
 def load():
-    if os.path.exists(cfg_path):
-        try:
-            with open(cfg_path) as f:
-                return json.loads(strip_jsonc(f.read()))
-        except Exception:
-            return None
-    return None
+    """The existing config, or None if there is none. One that cannot be read stops the
+    installer with nothing changed: merging into {} wiped the person's other providers and
+    settings (audit I2). UTF-8 always: Windows' own code page failed on any non-ASCII text (I3)."""
+    if not os.path.exists(cfg_path):
+        return None
+    try:
+        with open(cfg_path, encoding="utf-8-sig") as f:
+            return json.loads(strip_jsonc(f.read()))
+    except Exception as e:
+        print("Could not read your OpenCode config %s (%s). Nothing was changed: fix it, or run "
+              "the installer again with %s (your config is kept as a backup)." % (cfg_path, e, "--fresh"),
+              file=sys.stderr)
+        sys.exit(3)
 
 # Build provs from discovered model IDs.
 provs = {}
@@ -2782,16 +2970,22 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # instead of loading a second model.
 PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-inkling"]
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
-if _default:
+# Only our own defaults: a default model, agents or compaction the person set for another
+# provider are left alone (audit I8; this used to replace them on every run).
+def _ours(v):
+    return not v or str(v).startswith("mtplx")
+if _default and _ours(cfg.get("model")):
     cfg["model"] = f"{_default}/{provs[_default][1]}"
 _sub = _default
-cfg["compaction"] = {"auto": True, "buffer": "25%"}
+cfg.setdefault("compaction", {"auto": True, "buffer": "25%"})
 if _sub:
     _sub_model = f"{_sub}/{provs[_sub][1]}"
-    cfg["agents"] = {
-        "general": {"mode": "subagent", "model": _sub_model},
-        "explore": {"mode": "subagent", "model": _sub_model},
-    }
+    agents = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    for _name in ("general", "explore"):
+        _cur = agents.get(_name)
+        if not isinstance(_cur, dict) or _ours(_cur.get("model")):
+            agents[_name] = {"mode": "subagent", "model": _sub_model}
+    cfg["agents"] = agents
 plugins = cfg.get("plugins", [])
 if plugin_path not in plugins:
     plugins.append(plugin_path)
@@ -2825,9 +3019,17 @@ servers["comfyui"] = {
 mcp_cfg["servers"] = servers
 cfg["mcp"] = mcp_cfg
 
-with open(cfg_path, "w") as f:
+# private (it holds the key) and whole: a temp file renamed into place (audit I3, I4)
+_tmp = cfg_path + ".tmp"
+_fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(_fd, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
+os.replace(_tmp, cfg_path)
+try:
+    os.chmod(cfg_path, 0o600)
+except OSError:
+    pass
 print(f"wrote {cfg_path}")
 MTPLX_CFG
 
@@ -2869,26 +3071,18 @@ if ! command -v tailscale >/dev/null 2>&1; then
     done
   fi
 
-  # 3. Broad find in common Tailscale install dirs
-  if [ "$found_ts" -eq 0 ]; then
-    for dir in /Applications/Tailscale.app/Contents/MacOS \
-               /Applications/Tailscale.app/Contents/Resources \
-               /opt/homebrew/Cellar/tailscale; do
-      if [ -d "$dir" ]; then
-        found=$(find "$dir" -maxdepth 1 -name tailscale -type f -executable 2>/dev/null | head -1)
-        if [ -n "$found" ]; then
-          export PATH="$(dirname "$found"):$PATH"
-          found_ts=1
-          break
-        fi
-      fi
-    done
+  # 3. The app's own binary (App Store or standalone app): it is the CLI when given arguments.
+  #    It is "Tailscale" with a capital T, so a function rather than PATH (case-sensitive disks).
+  #    (macOS's find has no -executable, which made this step end the script: audit I7.)
+  if [ "$found_ts" -eq 0 ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    tailscale() { /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"; }
+    found_ts=1
   fi
 
   if [ "$found_ts" -eq 0 ]; then
     warn "tailscale CLI not found on PATH."
     info "Open the Tailscale app, then re-run this script — it is idempotent."
-    exit 0
+    exit 3      # not finished: never 0 (audit I14)
   fi
   ok "Found tailscale CLI (added to PATH)"
 fi
@@ -2943,13 +3137,13 @@ case "$(ts_state)" in
     else
       warn "Not logged in yet. Complete the login, then re-run this script"
       warn "(everything else is already installed, so it will just verify)."
-      exit 0
+      exit 3      # not finished (audit I14: this used to exit 0)
     fi
     ;;
   2)
     warn "The Tailscale daemon is not reachable yet."
     warn "Open the Tailscale app (menu-bar icon), give it a moment, then re-run."
-    exit 0
+    exit 3
     ;;
   *)
     ok "Tailscale is already logged in."
@@ -2959,6 +3153,7 @@ esac
 # ---------------------------------------------------------------------------
 # 6. Verify
 # ---------------------------------------------------------------------------
+VERIFY_FAIL=0
 if [ "$NO_VERIFY" = "1" ]; then
   step "Verify (skipped)"
   info "--no-verify set."
@@ -2968,20 +3163,23 @@ else
   if health="$(curl -fsS -m 15 "$BASE/health" 2>&1)"; then
     ok "router reachable: $health"
   else
+    VERIFY_FAIL=1
     err "could not reach the router at $BASE/health"
     err "  → is the host's Mac on? did it run 'tailscale serve --bg http://127.0.0.1:8100'?"
     err "  → is this machine in the same tailnet?"
   fi
 
   say "  GET $BASE/v1/models   (with your key)"
-  if models="$(curl -fsS -m 20 -H "Authorization: Bearer $KEY" "$BASE/v1/models" 2>&1)"; then
+  # the header from stdin (printf is a shell builtin): never on curl's command line (I6)
+  if models="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -fsS -m 20 -H @- "$BASE/v1/models" 2>&1)"; then
     ok "key accepted — model list:"
     printf '%s' "$models" | python3 -c 'import sys,json
+t=sys.stdin.read()
 try:
-    d=json.load(sys.stdin)
-    for m in d.get("data",[]): print("    - "+m.get("id","?"))
-except Exception: print("    "+models[:200])'
+    for m in json.loads(t).get("data",[]): print("    - "+m.get("id","?"))
+except Exception: print("    "+t[:200])' || true     # a non-JSON answer used to end the script (audit I11)
   else
+    VERIFY_FAIL=1
     err "the router rejected the key (or the host is down)."
     err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
   fi
@@ -3019,3 +3217,7 @@ say "     firing one; the tool waits and saves the MP4 locally)."
 say ""
 info "Your API key and the host URL live in $CONFIG"
 info "Re-run this script any time to re-verify or repair the setup."
+if [ "${VERIFY_FAIL:-0}" = "1" ]; then
+  err "Installed, but the check above failed: fix that, then re-run this script."
+  exit 4      # installed but not working: not 0 (audit 2026-12-11, I14)
+fi

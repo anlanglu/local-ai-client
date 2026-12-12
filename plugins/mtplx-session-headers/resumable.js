@@ -28,7 +28,7 @@
 //
 // The MTPLX installer replaces __MTPLX_BASE__ and __MTPLX_KEY__ when it writes
 // this file. Left in place, the commands say so and the header is not sent.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -50,7 +50,10 @@ function writeResumable(on) {
   const state = readState();
   state.resumable = on;
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n");
+  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12)
+  const tmp = `${STATE_FILE}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, STATE_FILE);
 }
 
 const isOn = () => readState().resumable === true;

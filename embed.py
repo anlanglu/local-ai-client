@@ -56,7 +56,7 @@ sh_block = (
     "mkdir -p \"$MEMORY_PLUGIN_DIR\"\n"
     "cat > \"$MEMORY_PLUGIN_DIR/index.js\" <<'MTPLX_MEM_INDEX'\n" + idx + "MTPLX_MEM_INDEX\n"
     "cat > \"$MEMORY_PLUGIN_DIR/package.json\" <<'MTPLX_MEM_PKG'\n" + pkg + "MTPLX_MEM_PKG\n"
-    "sed -i '' \"s|__MTPLX_KEY__|${KEY}|g\" \"$MEMORY_PLUGIN_DIR/index.js\"\n"
+    "fill_placeholders \"$MEMORY_PLUGIN_DIR/index.js\"\n"
     "if grep -q '\"__MTPLX_KEY__\"' \"$MEMORY_PLUGIN_DIR/index.js\"; then\n"
     "  err \"placeholder substitution failed in the memory plugin.\"\n"
     "  exit 1\n"
@@ -64,12 +64,14 @@ sh_block = (
     "# the plugin files that hold the key: readable by this account only\n"
     "chmod 600 \"$MEMORY_PLUGIN_DIR/index.js\" \"$PLUGIN_DIR/resumable.js\" 2>/dev/null || true\n"
     "if [ -f \"$IMAGE_PLUGIN_DIR/index.js\" ]; then chmod 600 \"$IMAGE_PLUGIN_DIR/index.js\"; fi\n"
+    "umask \"$MTPLX_OLD_UMASK\"\n"
     "ok \"memory plugin written (off until /memory on)\"\n"
     + S1)
 sh = replace_block(sh, S0, S1, sh_block,
                    'else\n  info "--skip-image: image-generation plugin not installed."\nfi\n')
+# (the key reaches the Python step through the environment since 2026-12-12: audit I6)
 sh = once(sh, 'python3 - "$BASE" "$KEY" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" <<\'MTPLX_CFG\'',
-              'python3 - "$BASE" "$KEY" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" "$MEMORY_PLUGIN_DIR" <<\'MTPLX_CFG\'')
+              'MTPLX_INSTALL_KEY="$KEY" python3 - "$BASE" "" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" "$MEMORY_PLUGIN_DIR" <<\'MTPLX_CFG\'')
 sh = once(sh, 'base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]\n',
               'base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]\n'
               'memory_plugin_path = sys.argv[8] if len(sys.argv) > 8 else ""\n')
