@@ -427,6 +427,31 @@ Good to know:
   asleep, Everything can't answer.
 - Requests run under your mtplx key in the shared host's queue, two at a time; a third waits.
 
+## OpenCode from the chat page
+
+If OpenCode runs on your home base computer, the chat page can show and drive its sessions, from
+your phone or anywhere else the chat page reaches your home base:
+
+1. Chat page → Settings → **Home Base** → **OpenCode** → turn on **Control OpenCode From Here**.
+2. The chat list gets an **OpenCode** group under Everything: your sessions, newest first, each
+   with its project, "Working" while it runs and **Needs your OK** when it waits for you.
+3. Open one to read it. What you type goes straight into that session, as if typed in OpenCode on
+   that computer, and OpenCode there shows it too. While it works, **Stop** interrupts it, and a
+   message steers it. A command it wants to run shows above the message box with **Allow Once**,
+   **Always Allow** and **Deny**.
+
+Good to know:
+
+- Nothing new goes on the internet. The page talks only to your home base, with your key, and
+  your home base talks to OpenCode on the same computer (OpenCode's background service, through
+  the address and password it keeps in `~/.local/state/opencode/service.json`).
+- With it on, anyone with your mtplx key can drive OpenCode, which can run commands on your home
+  base computer. It is off until you turn it on, and replacing your mtplx key turns it off.
+- Sessions stay in OpenCode: the chat page shows the last 80 messages of one and saves nothing.
+  OpenCode's background service has to be running on that computer: after a restart, open
+  OpenCode there once, or run `opencode service start`.
+- New sessions are started in OpenCode itself, for now.
+
 ## Your key, and a new one
 
 Keys are made in your own browser: on the chat page, **Request one** makes a key, shows it once
@@ -451,8 +476,8 @@ connected to your home base. What happens:
 - A home base that does not have your key saved (rare) cannot follow by itself: the page says so
   and lets you go ahead; then run the home base installer on it again with the new key.
 - OpenCode on your other computers: run the installer again and paste the new key.
-- On the home base, the browser key, the Everything key and sign-ins, and the devices that get
-  notifications are cleared when the key is replaced (someone holding the old key could have set
+- On the home base, the browser key, the Everything key and sign-ins, OpenCode control, and the
+  devices that get notifications are cleared when the key is replaced (someone holding the old key could have set
   them up): turn the browser on again, make a new Everything key, sign in from claude.ai again, and
   ask for notifications again in the chat page.
 - If you approve key requests, your home base sends you a phone notification for each new one
@@ -466,6 +491,7 @@ connected to your home base. What happens:
 | Your memory | only inside a chat request, like anything you type; never stored | stored |
 | Your chats | never stored (a reply being written is kept, locked to your key, until it reaches you) | stored |
 | Your schedules | each run is one background request under your key | stored, and it runs them |
+| OpenCode sessions (from the chat page) | not involved (OpenCode calls the models as it always does) | stay in OpenCode on that computer; the page saves nothing |
 | Requests from your other agents (Everything) | each one runs under your key, like a chat | stored in the chat it was filed in; only agents with your Everything key, or apps you signed in, can send them |
 | Notifications | not involved | sends them through your browser's push service, encrypted for your device; they hold a schedule's name and whether it worked |
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
@@ -490,11 +516,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 270 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 283 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 252.
+  it skips the notification checks and runs 265.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-13-0146
+    Version: 2026-12-13-0310
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0146"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0310"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2888,6 +2888,185 @@ class EverythingMCP:
 EVERYTHING_MCP = EverythingMCP()
 
 
+# ---------------------------------------------------------------------- OpenCode (home base)
+#
+# The chat page can show and drive the OpenCode sessions on the home base computer. OpenCode 2.4
+# keeps its sessions in a background service (its terminal app and paired phones are clients of it);
+# the service writes its address and password to ~/.local/state/opencode/service.json, and the home
+# base talks to it there, on 127.0.0.1. Nothing new is put on the network: the page reaches it only
+# through the home base, with the owner's key. Off until the owner turns it on (Settings > Home Base
+# > OpenCode), because with it on the owner's key drives an agent that can run commands here.
+
+OC_SERVICE = Path(os.environ.get("MTPLX_OPENCODE_SERVICE")
+                  or (Path.home() / ".local" / "state" / "opencode" / "service.json"))
+OC_SESSIONS_MAX = 60
+OC_MESSAGES_MAX = 80
+OC_TEXT_MAX = 20000
+OC_OUTPUT_MAX = 2000                # a tool's output, as the page shows it
+OC_SID = re.compile(r"^ses[A-Za-z0-9_-]{4,80}$")
+OC_PID = re.compile(r"^per[A-Za-z0-9_-]{4,80}$")
+OC_WAIT_MAX = 25
+OC_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))     # never through a proxy
+
+
+def opencode_conf() -> dict:
+    return read_json(HB_CONF, {}).get("opencode") or {}
+
+
+def opencode_save(**change) -> dict:
+    with Locked(HB_CONF):
+        conf = read_json(HB_CONF, {})
+        conf["opencode"] = dict(conf.get("opencode") or {}, **change)
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+    return conf["opencode"]
+
+
+def oc(method: str, path: str, body=None, timeout: float = 30) -> tuple:
+    """A request to OpenCode's background service on this computer: (status, JSON or None)."""
+    s = read_json(OC_SERVICE, None)
+    if not isinstance(s, dict) or not s.get("url") or not s.get("password"):
+        raise Fail("OpenCode isn't running on your home base")
+    url = str(s["url"]).rstrip("/")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise Fail("OpenCode's service isn't on this computer")
+    auth = "Basic " + base64.b64encode(("opencode:" + str(s["password"])).encode()).decode()
+    rq = urllib.request.Request(url + path, method=method, headers={
+        "Authorization": auth, "Accept": "application/json", "Content-Type": "application/json"},
+        data=json.dumps(body).encode() if body is not None else None)
+    try:
+        with OC_LOCAL.open(rq, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw) if raw else None
+        except ValueError:
+            return e.code, {"message": raw[:300].decode("utf-8", "replace")}
+    except (OSError, ValueError) as e:
+        raise Fail("OpenCode isn't answering on your home base (%s)" % e)
+
+
+def oc_ok(st: int, v, what: str):
+    if st == 404:
+        raise Fail("OpenCode has no such %s (it may have been deleted)" % what)
+    if st == 401:
+        raise Fail("OpenCode refused the home base (it may have restarted with a new password: try again)")
+    if not 200 <= st < 300:
+        raise Fail("OpenCode answered %d: %s" % (st, one_line((v or {}).get("message") if isinstance(v, dict) else v, 200)))
+    return v
+
+
+def opencode_status() -> dict:
+    out = {"on": bool(opencode_conf().get("on")), "running": False, "version": ""}
+    try:
+        st, v = oc("GET", "/api/info", timeout=5)
+        out.update(running=st == 200, version=str((v or {}).get("version") or "") if st == 200 else "")
+        if st != 200:
+            out["error"] = "OpenCode answered %d" % st
+    except Fail as e:
+        out["error"] = str(e)
+    return out
+
+
+def oc_active() -> dict:
+    st, v = oc("GET", "/api/session/active", timeout=10)
+    return ((v or {}).get("data") or {}) if st == 200 else {}
+
+
+def oc_sessions() -> list:
+    """The top-level sessions, newest first: what the chat page lists."""
+    v = oc_ok(*oc("GET", "/api/session?limit=%d" % OC_SESSIONS_MAX), "session list")
+    active = oc_active()
+    out = []
+    for s in (v or {}).get("data") or []:
+        if not isinstance(s, dict) or s.get("parentID") or not OC_SID.match(str(s.get("id") or "")):
+            continue
+        d = str((s.get("location") or {}).get("directory") or "")
+        t = s.get("time") or {}
+        waiting = 0
+        if s["id"] in active:           # only a running session can be waiting for an OK
+            st, p = oc("GET", "/api/session/%s/permission" % s["id"], timeout=10)
+            waiting = len((p or {}).get("data") or []) if st == 200 else 0
+        out.append({"id": s["id"], "title": one_line(s.get("title"), 120) or "Untitled",
+                    "directory": d, "project": os.path.basename(d.rstrip("/")) or d,
+                    "updated": t.get("updated") or t.get("created") or 0, "busy": s["id"] in active,
+                    "waiting": waiting, "outcome": s.get("outcome") or ""})
+    return out
+
+
+def oc_tool_title(inp) -> str:
+    inp = inp if isinstance(inp, dict) else {}
+    for k in ("command", "filePath", "path", "pattern", "url", "query", "description", "prompt"):
+        if isinstance(inp.get(k), str) and inp[k].strip():
+            return one_line(inp[k], 200)
+    return ""
+
+
+def oc_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def oc_message(m: dict) -> dict:
+    """One OpenCode message, in the few shapes the chat page draws."""
+    t, tm = m.get("type"), m.get("time") or {}
+    out = {"id": str(m.get("id") or ""), "time": tm.get("created") or 0}
+    if t == "user":
+        return dict(out, role="user", text=str(m.get("text") or (m.get("payload") or {}).get("text") or ""))
+    if t == "assistant":
+        parts = []
+        for p in m.get("content") or []:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text" and p.get("text"):
+                parts.append({"type": "text", "text": p["text"]})
+            elif p.get("type") == "reasoning" and p.get("text"):
+                parts.append({"type": "reasoning", "text": p["text"][:OC_TEXT_MAX]})
+            elif p.get("type") == "tool":
+                stt = p.get("state") or {}
+                parts.append({"type": "tool", "name": str(p.get("name") or "tool"), "status": str(stt.get("status") or ""),
+                              "title": oc_tool_title(stt.get("input")), "output": oc_text(stt.get("content"))[:OC_OUTPUT_MAX]})
+        err, error = m.get("error"), ""
+        if err and m.get("finish") == "error":
+            kind = err.get("type") if isinstance(err, dict) else ""
+            if kind not in ("aborted", "interrupted"):
+                error = one_line((err.get("message") or kind) if isinstance(err, dict) else err, 300)
+        return dict(out, role="assistant", parts=parts, done=bool(tm.get("completed")), error=error,
+                    model=str((m.get("model") or {}).get("id") or ""), agent=str(m.get("agent") or ""))
+    if t == "idle":
+        return dict(out, role="status", outcome=str(m.get("outcome") or ""))
+    return dict(out, role="note", text=str(t or "event"))
+
+
+def oc_view(sid: str) -> dict:
+    """A session as the chat page shows it: its messages (oldest first), what waits for an OK, and
+    whether it is running."""
+    s = oc_ok(*oc("GET", "/api/session/%s" % sid), "session")
+    s = (s or {}).get("data") or s or {}
+    v = oc_ok(*oc("GET", "/api/session/%s/message?limit=%d" % (sid, OC_MESSAGES_MAX)), "session")
+    data = [x for x in (v or {}).get("data") or [] if isinstance(x, dict)]
+    st, p = oc("GET", "/api/session/%s/permission" % sid, timeout=10)
+    perms = [{"id": r["id"], "action": str(r.get("action") or ""),
+              "resources": [str(x) for x in r.get("resources") or []][:10],
+              "save": [str(x) for x in r.get("save") or []][:5], "message": one_line(r.get("message"), 300)}
+             for r in ((p or {}).get("data") or []) if st == 200 and isinstance(r, dict)
+             and OC_PID.match(str(r.get("id") or ""))]
+    d = str((s.get("location") or {}).get("directory") or "")
+    return {"id": sid, "title": one_line(s.get("title"), 120) or "Untitled", "directory": d,
+            "project": os.path.basename(d.rstrip("/")) or d, "busy": sid in oc_active(),
+            "messages": [oc_message(x) for x in reversed(data)],
+            "more": len(data) >= OC_MESSAGES_MAX, "permissions": perms}
+
+
+def oc_stamp(view: dict) -> str:
+    return hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------------- signing in to Everything (OAuth)
 #
 # claude.ai's connectors (and Claude Desktop's) can't send a key with each request: they sign in with
@@ -4285,7 +4464,7 @@ def make_handler(home: Home):
             if p == ["info"] and method == "GET":
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION,
                                             "features": ["memory", "chats", "schedules", "push", "sched-chat",
-                                                         "everything"]
+                                                         "everything", "opencode"]
                                             + (["browser"] if browser_installed() else []),
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
             if p[:1] == ["memory"]:
@@ -4300,6 +4479,8 @@ def make_handler(home: Home):
                 return self.browser(method, p[1:], q)
             if p[:1] == ["everything"]:
                 return self.everything(method, p[1:], q)
+            if p[:1] == ["opencode"]:
+                return self.opencode(method, p[1:], q)
             if p[:1] == ["rekey"] and method == "POST":
                 # the owner replaced their key in the chat page (see Home.rekey_*)
                 if p == ["rekey"]:
@@ -4452,6 +4633,59 @@ def make_handler(home: Home):
                     wait = 0.0
                 a = ASKS_.wait(p[1], min(wait, 25.0)) if ASK_ID.match(p[1]) else None
                 return self.send(200, ASKS_.public(a)) if a else self.send(404, {"error": "no such request"})
+            return self.send(404, {"error": "not found"})
+
+        def opencode(self, method: str, p: list, q: dict) -> None:
+            """The owner's OpenCode sessions on this computer (see "OpenCode (home base)")."""
+            if p == [] and method == "GET":
+                return self.send(200, opencode_status())
+            if p == [] and method == "PUT":
+                b = self.body()
+                if "on" in b:
+                    opencode_save(on=bool(b.get("on")))
+                    log("opencode: control from the chat page turned %s" % ("on" if b.get("on") else "off"))
+                return self.send(200, opencode_status())
+            if not opencode_conf().get("on"):
+                return self.send(403, {"error": "OpenCode control is off: turn it on in Settings > Home Base > OpenCode",
+                                       "off": True})
+            if p == ["sessions"] and method == "GET":
+                return self.send(200, {"sessions": oc_sessions()})
+            if len(p) < 2 or p[0] != "sessions" or not OC_SID.match(p[1]):
+                return self.send(404, {"error": "not found"})
+            sid = p[1]
+            if len(p) == 2 and method == "GET":
+                # long poll: answers when the session changed from what the page has (since), or at wait
+                since = (q.get("since") or [""])[0]
+                try:
+                    wait = max(0.0, min(float((q.get("wait") or ["0"])[0]), OC_WAIT_MAX))
+                except ValueError:
+                    wait = 0.0
+                end = now() + wait
+                while True:
+                    view = oc_view(sid)
+                    stamp = oc_stamp(view)
+                    if stamp != since or now() >= end:
+                        return self.send(200, dict(view, stamp=stamp))
+                    time.sleep(0.7 if view["busy"] else 1.5)
+            if p[2:] == ["prompt"] and method == "POST":
+                text = str(self.body().get("text") or "").strip()
+                if not text:
+                    raise Fail("the message is empty")
+                if len(text) > OC_TEXT_MAX:
+                    raise Fail("the message is longer than %d characters" % OC_TEXT_MAX)
+                oc_ok(*oc("POST", "/api/session/%s/prompt" % sid, {"text": text}), "session")
+                return self.send(200, {"ok": True})
+            if p[2:] == ["stop"] and method == "POST":
+                self.body()
+                oc_ok(*oc("POST", "/api/session/%s/interrupt" % sid), "session")
+                return self.send(200, {"ok": True})
+            if len(p) == 4 and p[2] == "permissions" and OC_PID.match(p[3]) and method == "POST":
+                decision = str(self.body().get("decision") or "")
+                if decision not in ("once", "always", "reject"):
+                    raise Fail("the answer is once, always or reject")
+                oc_ok(*oc("POST", "/api/session/%s/permission/%s/reply" % (sid, p[3]), {"decision": decision}),
+                      "permission request")
+                return self.send(200, {"ok": True})
             return self.send(404, {"error": "not found"})
 
         def everything_mcp(self, method: str) -> None:
@@ -5089,7 +5323,10 @@ def revoke_old_access(why: str) -> None:
         everything_save(key="", agents=False, apps=[])
     if push_list():
         push_save([])
-    log("home base: browser key, Everything key and sign-ins, and notification devices cleared (%s)" % why)
+    if opencode_conf().get("on"):
+        opencode_save(on=False)
+    log("home base: browser key, Everything key and sign-ins, OpenCode control and notification devices cleared (%s)"
+        % why)
 
 
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
@@ -5468,8 +5705,10 @@ def selftest() -> int:
     """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
+    global OC_SERVICE
     tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
     OPENCODE_CONFIG = tmp / "opencode" / "opencode.jsonc"     # never the real one
+    OC_SERVICE = tmp / "opencode-service.json"                 # nor the real OpenCode service
     HB_NEXT_KEY, KEYREQ_SEEN = tmp / "homebase.next-key", tmp / "key-requests-seen.json"
     HOME, MEM = tmp, tmp / "memory"
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
@@ -6247,6 +6486,121 @@ def selftest() -> int:
         for c in ("conv-garden01", "conv-taxes001", EVERYTHING_ID):
             http("DELETE", hb + "/api/chats/" + c, H)
 
+        # --- OpenCode: the sessions on this computer, driven from the chat page (a fake OpenCode service)
+        ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True}
+
+        class FakeOC(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def out(self, code, obj=None):
+                data = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def ok_auth(self):
+                return self.headers.get("Authorization") == "Basic " + base64.b64encode(b"opencode:oc-pass").decode()
+
+            def do_GET(self):
+                if not self.ok_auth():
+                    return self.out(401, {"_tag": "UnauthorizedError"})
+                u = urllib.parse.urlsplit(self.path).path
+                sess = {"id": "ses_garden0001", "title": "Fix the watering timer", "location": {"directory": "/Users/x/garden-app"},
+                        "time": {"created": 1, "updated": 2}}
+                if u == "/api/info":
+                    return self.out(200, {"version": "2.4.5"})
+                if u == "/api/session":
+                    return self.out(200, {"data": [sess, dict(sess, id="ses_child00001", parentID="ses_garden0001"),
+                                                   {"id": "ses_notes00001", "location": {"directory": "/Users/x/notes"},
+                                                    "time": {"created": 1, "updated": 1}}], "cursor": {}})
+                if u == "/api/session/active":
+                    return self.out(200, {"data": {"ses_garden0001": {"type": "running"}} if ocs["busy"] else {}})
+                if u == "/api/session/ses_garden0001":
+                    return self.out(200, {"data": sess})
+                if u == "/api/session/ses_garden0001/message":
+                    return self.out(200, {"data": [
+                        {"id": "msg_4", "type": "idle", "outcome": "interrupted", "time": {"created": 4}},
+                        {"id": "msg_3", "type": "assistant", "time": {"created": 3, "completed": 4}, "model": {"id": "qwen"},
+                         "content": [{"type": "text", "text": "Ran it."},
+                                     {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "ls -la"},
+                                                                                 "content": [{"type": "text", "text": "a.txt\n"}]}}]},
+                        {"id": "msg_2", "type": "user", "text": "list the files" + ("!" * len(ocs["prompts"])), "time": {"created": 2}}],
+                        "cursor": {}})
+                if u == "/api/session/ses_garden0001/permission":
+                    return self.out(200, {"data": [{"id": "per_ok000001", "sessionID": "ses_garden0001", "action": "shell",
+                                                    "resources": ["rm -rf build"], "save": ["rm *"]}] if ocs["perm"] else []})
+                return self.out(404, {"_tag": "SessionNotFoundError"})
+
+            def do_POST(self):
+                if not self.ok_auth():
+                    return self.out(401, {})
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                u = urllib.parse.urlsplit(self.path).path
+                if u == "/api/session/ses_garden0001/prompt":
+                    ocs["prompts"].append(body)
+                    return self.out(200, {"data": {"id": "msg_9"}})
+                if u == "/api/session/ses_garden0001/interrupt":
+                    ocs["interrupts"].append(1)
+                    return self.out(200, {"interrupted": True})
+                if u == "/api/session/ses_garden0001/permission/per_ok000001/reply":
+                    ocs["replies"].append(body)
+                    ocs["perm"] = False
+                    return self.out(204)
+                return self.out(404, {})
+
+        fakeoc = ThreadingHTTPServer(("127.0.0.1", 0), FakeOC)
+        threading.Thread(target=fakeoc.serve_forever, daemon=True).start()
+        st, v = http("GET", hb + "/api/opencode", H)
+        ok(st == 200 and not v["running"] and not v["on"] and "isn't running" in v["error"] and "opencode" in
+           http("GET", hb + "/api/info", H)[1]["features"], "opencode: no OpenCode service on this computer, said plainly")
+        atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "oc-pass"}))
+        ok(http("GET", hb + "/api/opencode", H)[1]["running"] and http("GET", hb + "/api/opencode/sessions", H)[0] == 403,
+           "opencode: found through its service file, and off until the owner turns it on")
+        ok(http("PUT", hb + "/api/opencode", H, {"on": True})[1]["on"], "opencode: turned on")
+        ocs["busy"] = True
+        lst = http("GET", hb + "/api/opencode/sessions", H)[1]["sessions"]
+        ok([x["id"] for x in lst] == ["ses_garden0001", "ses_notes00001"] and lst[0]["project"] == "garden-app"
+           and lst[0]["busy"] and lst[0]["waiting"] == 1 and lst[1]["title"] == "Untitled" and not lst[1]["busy"],
+           "opencode: the sessions (not subagents'), with project, running and waiting for an OK: %s" % lst)
+        st, v = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)
+        ok(st == 200 and [m["role"] for m in v["messages"]] == ["user", "assistant", "status"]
+           and v["messages"][1]["parts"][1] == {"type": "tool", "name": "shell", "status": "completed", "title": "ls -la",
+                                                 "output": "a.txt\n"}
+           and v["messages"][2]["outcome"] == "interrupted" and v["permissions"][0]["resources"] == ["rm -rf build"]
+           and v["busy"] and v["stamp"], "opencode: a session as the page draws it, oldest first")
+        t0 = now()
+        same = http("GET", hb + "/api/opencode/sessions/ses_garden0001?wait=2&since=" + v["stamp"], H)[1]
+        ok(same["stamp"] == v["stamp"] and now() - t0 >= 1.5, "opencode: a long poll waits while nothing changes")
+        threading.Timer(0.6, lambda: ocs["prompts"].append({"text": "from the terminal"})).start()
+        t0 = now()
+        moved = http("GET", hb + "/api/opencode/sessions/ses_garden0001?wait=10&since=" + v["stamp"], H)[1]
+        ok(moved["stamp"] != v["stamp"] and now() - t0 < 5, "opencode: and answers as soon as something changes")
+        ocs["prompts"].clear()
+        ok(http("POST", hb + "/api/opencode/sessions/ses_garden0001/prompt", H, {"text": " run the tests "})[0] == 200
+           and ocs["prompts"] == [{"text": "run the tests"}]
+           and http("POST", hb + "/api/opencode/sessions/ses_garden0001/prompt", H, {"text": "  "})[0] == 400,
+           "opencode: a message goes in as typed; an empty one is refused")
+        ok(http("POST", hb + "/api/opencode/sessions/ses_garden0001/stop", H, {})[0] == 200 and ocs["interrupts"],
+           "opencode: Stop interrupts it")
+        ok(http("POST", hb + "/api/opencode/sessions/ses_garden0001/permissions/per_ok000001", H, {"decision": "yes"})[0] == 400
+           and http("POST", hb + "/api/opencode/sessions/ses_garden0001/permissions/per_ok000001", H, {"decision": "once"})[0] == 200
+           and ocs["replies"] == [{"decision": "once"}], "opencode: a permission is answered once, always or reject")
+        st, v = http("GET", hb + "/api/opencode/sessions/ses_gone00001", H)
+        ok(st == 400 and "no such session" in v["error"] and http("GET", hb + "/api/opencode/sessions/../x", H)[0] == 404,
+           "opencode: an unknown session, or a made-up path, is refused")
+        atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "wrong"}))
+        st, v = http("GET", hb + "/api/opencode/sessions", H)
+        ok(st == 400 and "refused the home base" in v["error"], "opencode: a password that no longer works says so")
+        atomic_write(OC_SERVICE, json.dumps({"url": "http://192.0.2.9:4000", "password": "oc-pass"}))
+        ok(not http("GET", hb + "/api/opencode", H)[1]["running"], "opencode: only a service on this computer is used")
+        atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "oc-pass"}))
+        fakeoc.shutdown()
+
         # --- the browser: a stand-in for Playwright MCP behind the real guard
         stub, did = tmp / "browserstub.py", tmp / "browserstub.log"
         stub.write_text(BROWSER_STUB)
@@ -6598,7 +6952,7 @@ def selftest() -> int:
            and c.get("prev_owners") == [H], "rekey: saved")
         ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list()
            and not (c.get("everything") or {}).get("key") and not (c.get("everything") or {}).get("agents")
-           and not (c.get("everything") or {}).get("apps"),
+           and not (c.get("everything") or {}).get("apps") and not (c.get("opencode") or {}).get("on"),
            "rekey: the old key's browser key, Everything key and sign-ins, and notification devices are cleared "
            "(audit H5)")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires

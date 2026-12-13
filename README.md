@@ -131,6 +131,7 @@ anything that books or pays; you can watch it or take over from the chat page, e
 With a home base, the chat page also has **Everything**: one chat that knows all the others and
 files each request into the one it belongs in, and your other AI agents can ask it over MCP
 (claude.ai and Claude Desktop sign in to it; Claude Code, Codex and others use a key).
+It can also show and drive the OpenCode sessions on the home base computer, from your phone.
 How to:
 [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
 
