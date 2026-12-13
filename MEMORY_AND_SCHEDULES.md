@@ -330,6 +330,64 @@ browser key (`mtb_…`) that opens nothing else on your home base; **Reconnect t
 new one. Unticking the box closes Chrome. Uninstalling the home base deletes the browser, including
 its sign-ins. Windows: not yet.
 
+## Everything: one chat that knows the others
+
+With a home base, the chat list starts with **Everything**. Ask it anything, the way you would ask
+someone who has read all your chats:
+
+1. Your home base reads a short card for each chat (its name, its first and latest requests, and
+   the start of its summary) and asks a model which chat the request belongs in. A follow-up
+   usually goes where the request before it went.
+2. The request runs in that chat as if you had typed it there: with that chat's memory,
+   instructions, history and files, and with Tools if that chat's last reply used them.
+3. The request and the answer are added to that chat, so it stays complete on all your devices.
+   Everything shows the answer too, with **Filed in "…"**: tap it to open that chat.
+4. If no chat fits, Everything answers it itself. It knows the names of your chats and what it
+   filed where.
+
+Pictures can't go through Everything yet: send them in their chat. Deleting Everything empties it;
+what it filed in other chats stays there.
+
+### Let your other AI agents ask it
+
+Claude Code, Codex, or any other agent that speaks MCP can send requests to Everything. Each one is
+filed and answered as above, the agent gets the answer back, and the chat shows the request as
+"From Claude Code" (or whichever agent asked).
+
+1. Chat page → Settings → **Home Base** → **Everything** → turn on **Let Other Agents Ask**.
+2. Press **Make a Key**. The page shows a command with the key in it, once. Run it where Claude
+   Code is:
+
+   ```sh
+   claude mcp add --transport http --scope user everything \
+     https://<your home base>.ts.net/everything/mcp \
+     --header "Authorization: Bearer mte_..."
+   ```
+
+   Other agents: a streamable-HTTP MCP server at `https://<your home base>.ts.net/everything/mcp`,
+   with the header `Authorization: Bearer mte_...`.
+3. Ask in plain words, for example: *"Ask Everything to add today's 5 km run to my health log."*
+
+| Tool | What it does |
+|---|---|
+| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. `chat`: a chat's name, to skip the filing. `tools`: `true` or `false`, instead of the way that chat last answered. |
+| `check_ask` | The answer to a request `ask` gave an id for, or how far it has got. |
+| `list_chats` | Your chats: name, when each was last active, and what it is about. |
+| `get_file` | A file that an answer's agent made. |
+
+Good to know:
+
+- An agent with the key can do what you can do in a chat: its requests run in your chats, with your
+  memory, and with Tools (including the MCP servers you connected) when that chat uses them. Give
+  the key only to agents you trust. Bookings through the home base browser still wait for your OK.
+- The key (`mte_…`) opens only this, and the home base keeps only a fingerprint of it. **Make a New
+  Key** stops the old one; turning the switch off refuses every agent at once. Replacing your mtplx
+  key clears it too.
+- Agents reach your home base the way your phone does: on your tailnet, or from anywhere if your
+  home base is public (Funnel). claude.ai's connectors can't send a key header, so for now it is
+  for Claude Code, Codex, OpenCode and other agents that can.
+- Requests run under your mtplx key in the shared host's queue, two at a time; a third waits.
+
 ## Your key, and a new one
 
 Keys are made in your own browser: on the chat page, **Request one** makes a key, shows it once
@@ -354,9 +412,9 @@ connected to your home base. What happens:
 - A home base that does not have your key saved (rare) cannot follow by itself: the page says so
   and lets you go ahead; then run the home base installer on it again with the new key.
 - OpenCode on your other computers: run the installer again and paste the new key.
-- On the home base, the browser key and the devices that get notifications are cleared when the
-  key is replaced (someone holding the old key could have set them up): turn the browser on again
-  and ask for notifications again in the chat page.
+- On the home base, the browser key, the Everything key and the devices that get notifications are
+  cleared when the key is replaced (someone holding the old key could have set them up): turn the
+  browser on again, make a new Everything key, and ask for notifications again in the chat page.
 - If you approve key requests, your home base sends you a phone notification for each new one
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
   Key.
@@ -368,6 +426,7 @@ connected to your home base. What happens:
 | Your memory | only inside a chat request, like anything you type; never stored | stored |
 | Your chats | never stored (a reply being written is kept, locked to your key, until it reaches you) | stored |
 | Your schedules | each run is one background request under your key | stored, and it runs them |
+| Requests from your other agents (Everything) | each one runs under your key, like a chat | stored in the chat it was filed in; only agents with your Everything key can send them |
 | Notifications | not involved | sends them through your browser's push service, encrypted for your device; they hold a schedule's name and whether it worked |
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
 | Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
@@ -391,11 +450,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 205 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 247 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 187.
+  it skips the notification checks and runs 229.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home
@@ -410,6 +469,16 @@ see "A Windows PC as your home base" above.
   first, one click per OK, within 10 minutes. Replies lose Playwright's code echo and links to
   files the agent cannot open. A clean stop (SIGTERM from launchd) closes Chrome; a stale child
   from an earlier run is stopped by `browser/child.pid`.
+- Everything (search "Everything (home base)" in `mtplx-assist.py`): `Asks` runs each request in a
+  thread, two at a time and one at a time per chat, and keeps the last 200 for 48 hours in
+  `~/.mtplx/everything/asks.json`. `desk_route` is the filing step (a chat job with `ROUTE_RULES`
+  and a `chat_card` per chat); `answer_in` runs it the way the chat page would (`agent_task_text`
+  and `plain_messages` follow `chat.js`'s `agentTask` and `buildMessages`: change them together);
+  `mem_apply` applies memory tags as `memApply` does. The chat is `chats/everything.json`; the home
+  base adds the request and a reply with `status: "working"` at once and fills it in when done, and
+  `chat_put` keeps a finished reply over a device's older copy. The page asks with
+  `/api/everything/asks`; other agents use `/everything/mcp` with the key whose SHA-256 is
+  `homebase.json` `everything.key` (on only while `everything.agents`).
 - A new key (`Home.rekey_*`; `/api/rekey`, `/api/rekey/confirm`, `/api/rekey/cancel`): the
   new key waits in `homebase.next-key` and its code in `homebase.json` `next_owner`, accepted
   alongside the owner's, until `rekey_confirm` sees the host accept it and confirm it replaced

@@ -16,7 +16,8 @@ Levels (the same files at every level, so moving up keeps everything):
               `mtplx-assist home serve`, keeps your memory, chat history and schedules,
               and runs schedules at any hour. Your devices reach it over your own
               tailnet. Live chats never pass through it: they go straight to the shared
-              host, as before.
+              host, as before. It also answers "Everything", the one chat that files each
+              request into the chat it belongs in (your other AI agents can ask it over MCP).
 
 Commands
   memory [on|off|status]           memory for OpenCode on this computer
@@ -81,7 +82,7 @@ if WINDOWS:
 else:
     import fcntl
 
-VERSION = "2026-12-10"
+VERSION = "2026-12-12"
 HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
 OPENCODE_CONFIG = Path(os.environ.get("MTPLX_OPENCODE_CONFIG")
                        or (Path.home() / ".config" / "opencode" / "opencode.jsonc"))
@@ -916,19 +917,20 @@ def pick_model(base: str, key: str, wanted: str) -> str:
     return ids[0]
 
 
-def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: float) -> dict:
-    messages = ([{"role": "system", "content": system}] if system else []) + \
-               [{"role": "user", "content": s["task"]}]
+def chat_job(base: str, key: str, model: str, messages: list, session: str, deadline: float,
+             max_tokens: int = 8000) -> dict:
+    """One plain reply as a background chat job on the host (it waits behind live chats)."""
+    started = now()
     st, v = http("POST", base + "/v1/chat/jobs", key,
-                 {"model": model, "messages": messages, "max_tokens": 8000},
-                 headers={"x-mtplx-session-id": "sched-" + s["id"]})
+                 {"model": model, "messages": messages, "max_tokens": max_tokens},
+                 headers={"x-mtplx-session-id": session})
     if st != 202:
         raise Fail("the host did not take the job (%d: %s)" % (st, err_text(v)))
     jid = v["id"]
     try:
         while True:
             if now() > deadline:
-                raise Fail("gave up after waiting 3 hours")
+                raise Fail("gave up after waiting %s" % fmt_dur(now() - started))
             st, v = http("GET", "%s/v1/chat/jobs/%s?wait=25" % (base, jid), key, timeout=60)
             if st == 404:
                 raise Fail("the host lost the job (was it restarted?)")
@@ -942,11 +944,21 @@ def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: fl
             st, res = http("GET", "%s/v1/chat/jobs/%s/result" % (base, jid), key, timeout=60)
             if st != 200:
                 raise Fail("could not read the result (%d)" % st)
-            msg = ((res.get("choices") or [{}])[0].get("message") or {})
-            return {"answer": (msg.get("content") or "").strip(), "files": [], "tools": [],
-                    "usage": res.get("usage") or {}, "kind": "chat", "task_id": ""}
+            choice = (res.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            return {"content": msg.get("content") or "",
+                    "reasoning": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                    "usage": res.get("usage") or {}, "finish": choice.get("finish_reason") or ""}
     finally:
         http("DELETE", "%s/v1/chat/jobs/%s" % (base, jid), key, timeout=30)
+
+
+def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: float) -> dict:
+    messages = ([{"role": "system", "content": system}] if system else []) + \
+               [{"role": "user", "content": s["task"]}]
+    out = chat_job(base, key, model, messages, "sched-" + s["id"], deadline)
+    return {"answer": out["content"].strip(), "files": [], "tools": [],
+            "usage": out["usage"], "kind": "chat", "task_id": ""}
 
 
 TASK_ID = re.compile(r"^agent_[A-Za-z0-9_-]{4,64}$")
@@ -1010,47 +1022,56 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
     tid = v["id"]
     done = False
     try:
-        while True:
-            if now() > deadline:
-                raise Fail("gave up after waiting 3 hours")
-            st, v = http("GET", "%s/tasks/v1/agent/tasks/%s?wait=20" % (base, tid), key, timeout=60)
-            if st == 404:
-                raise Fail("the host lost the task")
-            if st != 200:
-                time.sleep(15)
+        res = wait_task(base, key, tid, deadline)
+        files = []
+        for f in res.get("files") or []:
+            rel = str(f.get("path") or "")
+            if not safe_rel(rel):
                 continue
-            if v.get("status") in ("starting", "running", "queued"):
-                continue
-            st, res = http("GET", "%s/tasks/v1/agent/tasks/%s/result" % (base, tid), key, timeout=60)
-            if st != 200:
-                raise Fail("could not read the result (%d)" % st)
-            files = []
-            for f in res.get("files") or []:
-                rel = str(f.get("path") or "")
-                if not safe_rel(rel):
-                    continue
-                url = "%s/tasks/v1/agent/tasks/%s/files/%s" % (
-                    base, tid, "/".join(urllib.parse.quote(p) for p in rel.split("/")))
-                st2, blob = http("GET", url, key, timeout=120, raw=True)
-                if st2 == 200:
-                    atomic_write(out_dir / rel, blob, 0o600)
-                    files.append({"path": rel, "size": len(blob)})
-            # the folder as this run left it: the next run starts from it if the host no longer has it
-            atomic_write(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
-            done = True
-            if res.get("status") not in ("done", None):
-                raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
-            update_schedule(s["id"], last_task=tid)
-            return {"answer": (res.get("answer") or "").strip(), "files": files,
-                    "tools": [{"tool": t.get("tool"), "input": t.get("input"), "status": t.get("status")}
-                              for t in res.get("tools") or []],
-                    "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
-                    "kind": "agent", "task_id": tid, "steps": res.get("steps") or 0}
+            st2, blob = http("GET", task_file_url(base, tid, rel), key, timeout=120, raw=True)
+            if st2 == 200:
+                atomic_write(out_dir / rel, blob, 0o600)
+                files.append({"path": rel, "size": len(blob)})
+        # the folder as this run left it: the next run starts from it if the host no longer has it
+        atomic_write(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
+        done = True
+        if res.get("status") not in ("done", None):
+            raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
+        update_schedule(s["id"], last_task=tid)
+        return {"answer": (res.get("answer") or "").strip(), "files": files,
+                "tools": [{"tool": t.get("tool"), "input": t.get("input"), "status": t.get("status")}
+                          for t in res.get("tools") or []],
+                "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
+                "kind": "agent", "task_id": tid, "steps": res.get("steps") or 0}
     finally:
         # keep a finished task on a home base so the chat page can still show its files
         # (the host deletes it after 48 hours); otherwise clean up now
         if not (done and keep_task):
             http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
+
+
+def wait_task(base: str, key: str, tid: str, deadline: float) -> dict:
+    """An agent task's result, once it has ended."""
+    started = now()
+    while True:
+        if now() > deadline:
+            raise Fail("gave up after waiting %s" % fmt_dur(now() - started))
+        st, v = http("GET", "%s/tasks/v1/agent/tasks/%s?wait=20" % (base, tid), key, timeout=60)
+        if st == 404:
+            raise Fail("the host lost the task")
+        if st != 200:
+            time.sleep(15)
+            continue
+        if v.get("status") in ("starting", "running", "queued"):
+            continue
+        st, res = http("GET", "%s/tasks/v1/agent/tasks/%s/result" % (base, tid), key, timeout=60)
+        if st != 200:
+            raise Fail("could not read the result (%d)" % st)
+        return res
+
+
+def task_file_url(base: str, tid: str, rel: str) -> str:
+    return "%s/tasks/v1/agent/tasks/%s/files/%s" % (base, tid, "/".join(urllib.parse.quote(p) for p in rel.split("/")))
 
 
 def safe_rel(rel: str) -> bool:
@@ -1442,6 +1463,16 @@ def chat_put(cid: str, conv: dict) -> dict:
                             schedIds=(list(conv.get("schedIds") or []) + unseen)[-SCHED_IDS_MAX:],
                             updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
                 merged = True
+            # an Everything request answered here meanwhile: a device's copy may still show it as
+            # in progress, and the answer wins
+            done = {m.get("id"): m for m in cur.get("messages") or []
+                    if isinstance(m, dict) and m.get("desk") and m.get("status") != "working"}
+            msgs = conv.get("messages") or []
+            fixed = [done[m["id"]] if isinstance(m, dict) and m.get("status") == "working" and m.get("id") in done
+                     else m for m in msgs]
+            if any(a is not b for a, b in zip(fixed, msgs)):
+                conv = dict(conv, messages=fixed, updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
+                merged = True
         atomic_write(chat_path(cid), json.dumps(conv, ensure_ascii=False))
     return {"ok": True, "updated": conv.get("updated"), "merged": merged}
 
@@ -1460,6 +1491,883 @@ def chat_delete(cid: str) -> None:
         cutoff = (now() - 90 * 86400) * 1000
         gone = {k: v for k, v in gone.items() if v > cutoff}
         atomic_write(CHATS / "deleted.json", json.dumps(gone))
+
+
+# ---------------------------------------------------------------------- Everything (home base)
+#
+# One chat that knows about all the others. A request, typed in the Everything chat or sent by
+# another AI agent through <home base>/everything/mcp (opened with an Everything key, mte_..., that
+# opens nothing else), is filed: a short model call on the host reads a card for each chat (title,
+# first and latest requests, the start of its summary) and the last few requests, and picks the chat
+# it belongs in, or none. It then runs in that chat as the chat page would run it there: the chat's
+# memory and instructions, its history (a transcript for the agent, messages for a plain reply), its
+# last agent reply's files, and Tools if that chat's last reply used them (a caller can say). The
+# request and the answer are added to that chat (their ids in schedIds, so a device's older copy is
+# merged, as for a scheduled run); the Everything chat shows the request, the answer and the chat it
+# went to. A request that fits no chat is answered in Everything itself, which is told what chats
+# there are. Memory tags in an answer are applied here (a reply made here never reaches a device
+# that would). Needs a home base: the chats are only all in one place there.
+
+EVERYTHING_ID = "everything"
+EVERYTHING_TITLE = "Everything"
+ASKS = HOME / "everything" / "asks.json"
+ASK_ID = re.compile(r"^ask_[a-f0-9]{16}$")
+ASKS_KEEP = 200                     # requests remembered for check_ask, newest first
+ASK_KEEP_S = 48 * 3600
+ASK_PARALLEL = 2                    # the host runs 2 agent tasks at once per key
+ASK_TEXT_MAX = 20000
+ASK_WAIT_MAX = 50
+ROUTE_CHATS = 60                    # chats the filing step reads, pinned then most recently active
+TRANSCRIPT_CHARS = 60000            # as the chat page's TOOLS_TRANSCRIPT_CHARS
+PLAIN_CHARS = 120000                # a plain reply gets the newest messages up to this many characters
+AGENT_MINUTES = 20                  # the chat page's default time limit with Tools on
+QUEUE_NOTICE_RE = re.compile(r"\[mtplx\] Queued for [^\n]*?once it is admitted\.\s*")
+SCHED_TAG_RE = re.compile(r"<(schedule|unschedule)\b([^>]*)>([\s\S]*?)</\1\s*>", re.I)
+MEM_TAG_RE = re.compile(r"<(remember|forget)(?:\s+note\s*=\s*[\"“]([^\"”]*)[\"”])?\s*>([\s\S]*?)</\1\s*>", re.I)
+TAGS_ONLY_RE = re.compile(r"(?:\s*<(remember|forget|schedule|unschedule)\b[^>]*>[\s\S]*?</\1\s*>)*\s*", re.I)
+CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|`[^`\n]*`")
+MEM_HOWTO = (
+    "You can save short facts about this person for their future chats. To save one, end your reply with "
+    "a line like <remember>Vegetarian</remember>, or <remember note=\"Garden\">Tomatoes are in bed 2</remember> for "
+    "one of their projects. Save when they ask you to remember something, and also on your own when you learn "
+    "something lasting: who they are (work, where they live, languages), how they want you to answer, or an ongoing "
+    "project and its key decisions. Do not save one-off requests, guesses or things already saved; never passwords, "
+    "keys or other secrets. At most 2 per reply, each one short. When they ask you to forget something, end your "
+    "reply with <forget>words from that fact</forget> (add note=\"...\" for a project note). The page hides these "
+    "tags, shows the person what was saved or removed, and lets them undo it, so do not write the tags anywhere else "
+    "or explain them. Saved facts apply from their next chat.")
+ROUTE_RULES = (
+    "You file a person's requests into their existing chats. Each chat below has a number, a title and what it "
+    "is about. Pick the chat this request belongs in: the one whose topic or ongoing work it continues, or where "
+    "the person would look for its answer later. Requests often continue the one before. If no chat clearly fits, "
+    "choose 0: it is then answered in their general chat. Answer with only JSON, like "
+    "{\"chat\": 3, \"why\": \"adds to the running log\"}.")
+
+
+def ms(t: float) -> int:
+    return int(t * 1000)
+
+
+def one_line(s, n: int) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def chat_card(c: dict) -> str:
+    """What the filing step knows about a chat."""
+    users = [m for m in c.get("messages") or []
+             if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()]
+    bits = []
+    sc = c.get("scheduled")
+    if isinstance(sc, dict):
+        bits.append("results of the schedule \"%s\" (%s)" % (one_line(sc.get("name"), 60), one_line(sc.get("when"), 30)))
+    if users:
+        bits.append("first: " + one_line(users[0]["content"], 160))
+        for m in users[-2:]:
+            if m is not users[0]:
+                bits.append("recent: " + one_line(m["content"], 160))
+    s = c.get("summary")
+    if isinstance(s, dict) and s.get("text"):
+        bits.append("summary: " + one_line(s["text"], 240))
+    return "; ".join(bits)
+
+
+LIGHT = {}         # chat file -> (its mtime and size, what the filing step needs from it)
+
+
+def light_chat(f: Path) -> Optional[dict]:
+    """What the filing step needs from a chat (its cards, names and order), read again only when
+    the file changes: a chat with pictures can be megabytes."""
+    try:
+        st = f.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = LIGHT.get(str(f))
+    if hit and hit[0] == stamp:
+        return hit[1]
+    c = read_json(f, None)
+    if not isinstance(c, dict) or c.get("id") != f.stem or not c.get("messages"):
+        light = None
+    else:
+        users = [m for m in c["messages"] if isinstance(m, dict) and m.get("role") == "user"
+                 and str(m.get("content") or "").strip()]
+        keep = users[:1] + [m for m in users[-2:] if users and m is not users[0]]
+        light = {k: c.get(k) for k in ("id", "title", "pinned", "active", "updated", "scheduled", "summary")}
+        light["messages"] = [{"role": "user", "content": str(m["content"])[:400]} for m in keep]
+    if len(LIGHT) > 2000:
+        LIGHT.clear()
+    LIGHT[str(f)] = (stamp, light)
+    return light
+
+
+def desk_chats() -> list:
+    """The chats a request can be filed in: not Everything, not empty, not deleted; pinned first,
+    then the most recently active. Light copies (light_chat): read the file for the whole chat."""
+    gone, out = chats_deleted(), []
+    for f in CHATS.glob("*.json"):
+        if f.name == "deleted.json" or f.stem == EVERYTHING_ID:
+            continue
+        c = light_chat(f)
+        if c and c["id"] not in gone:
+            out.append(c)
+    out.sort(key=lambda c: (not c.get("pinned"), -(c.get("active") or c.get("updated") or 0)))
+    return out
+
+
+def chat_title(c: dict) -> str:
+    t = str(c.get("title") or "").strip()
+    return t if t and t != "New chat" else "Untitled chat"
+
+
+def find_chat(chats: list, name: str) -> Optional[dict]:
+    """A chat named by a caller: its id, its title, or a unique part of its title."""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    for c in chats:
+        if c["id"] == name:
+            return c
+    low = name.lower().replace("⏰", "").strip()
+    norm = lambda c: chat_title(c).lower().replace("⏰", "").strip()
+    exact = [c for c in chats if norm(c) == low]
+    if len(exact) == 1:
+        return exact[0]
+    part = [c for c in chats if low in norm(c)]
+    return part[0] if len(part) == 1 else None
+
+
+def desk_route(base: str, key: str, model: str, text: str, chats: list, recent: list) -> Optional[dict]:
+    """The chat a request belongs in, by a short model call, or None."""
+    if not chats:
+        return None
+    lines = ["[%d] %s: %s" % (i, one_line(chat_title(c), 80), chat_card(c) or "no requests yet")
+             for i, c in enumerate(chats, 1)]
+    num = {c["id"]: i for i, c in enumerate(chats, 1)}
+    prompt = "Chats:\n" + "\n".join(lines)
+    went = ["- \"%s\" went to %s" % (one_line(t, 120), num.get(cid, 0)) for t, cid in recent]
+    if went:
+        prompt += "\n\nThe latest requests, oldest first:\n" + "\n".join(went)
+    prompt += "\n\nThe new request:\n" + text[:4000]
+    out = chat_job(base, key, model, [{"role": "system", "content": ROUTE_RULES},
+                                      {"role": "user", "content": prompt}],
+                   "everything-route", now() + 900, max_tokens=4000)
+    ans = re.sub(r"<think>[\s\S]*?</think>", "", out["content"])
+    m = re.search(r"\{[^{}]*\}", ans)
+    try:
+        n = int(json.loads(m.group(0)).get("chat")) if m else 0
+    except (ValueError, TypeError, AttributeError):
+        n = 0
+    return chats[n - 1] if 1 <= n <= len(chats) else None
+
+
+# -- the chat as the model sees it (the chat page's userText, agentTask, buildMessages, systemText)
+
+def clean_reply(s) -> str:
+    return QUEUE_NOTICE_RE.sub("", str(s or ""))
+
+
+def when_text(at_ms) -> str:
+    t = dt.datetime.fromtimestamp((at_ms or 0) / 1000)
+    return "%s %d, %d, %d:%s" % (t.strftime("%a, %b"), t.day, t.year, int(t.strftime("%I")), t.strftime("%M %p"))
+
+
+def user_text(m: dict) -> str:
+    c = str(m.get("content") or "")
+    sc = m.get("sched")
+    if isinstance(sc, dict):
+        return ("[Scheduled task “%s”, run automatically on %s. The reply after it is that run's result.]\n\n"
+                % (sc.get("name") or "", when_text(sc.get("at"))) + c)
+    d = m.get("desk")
+    if isinstance(d, dict) and d.get("via"):
+        return "[Sent for the person by their AI agent, %s]\n\n" % d["via"] + c
+    return c
+
+
+def sched_note(m: dict) -> str:
+    ops = [o for o in m.get("schedOps") or [] if isinstance(o, dict)]
+    if not ops:
+        return ""
+    parts = []
+    for o in ops:
+        n = "“%s”" % (o.get("name") or "") + (" (%s)" % (o.get("when") or "") if o.get("op") == "add" else "")
+        st = ("suggested, not added yet" if o.get("pending") else "skipped by the person" if o.get("skipped")
+              else "undone by the person" if o.get("undone") else "failed" if o.get("error")
+              else "not found" if o.get("missing") or o.get("many") else "added" if o.get("op") == "add" else "removed")
+        parts.append(("" if o.get("op") == "add" else "remove ") + n + ": " + st)
+    return "\n(schedules: " + "; ".join(parts) + ")"
+
+
+def boundary(conv: dict, msgs: list) -> int:
+    s = conv.get("summary")
+    if not isinstance(s, dict) or not s.get("text"):
+        return -1
+    return next((i for i, m in enumerate(msgs) if m.get("id") == s.get("upTo")), -1)
+
+
+def chat_history(conv: dict) -> list:
+    """The messages after the summary, without requests still being answered."""
+    msgs = [m for m in conv.get("messages") or [] if isinstance(m, dict)]
+    out = msgs[boundary(conv, msgs) + 1:]
+    keep = []
+    for i, m in enumerate(out):
+        nxt = out[i + 1] if i + 1 < len(out) else None
+        if m.get("status") == "working" or (m.get("role") == "user" and nxt and nxt.get("status") == "working"):
+            continue
+        keep.append(m)
+    return keep
+
+
+def chat_system(conv: dict, summary: bool) -> str:
+    parts = []
+    mem, sc = conv.get("memory"), conv.get("sched")
+    if isinstance(mem, dict) and mem.get("text"):
+        parts.append(mem["text"])
+    if isinstance(sc, dict) and sc.get("text"):
+        parts.append(sc["text"])
+    if str(conv.get("system") or "").strip():
+        parts.append(conv["system"].strip())
+    s = conv.get("summary")
+    if summary and isinstance(s, dict) and s.get("text") and boundary(conv, conv.get("messages") or []) >= 0:
+        parts.append("Summary of the earlier part of this conversation (the older messages were removed to "
+                     "save space):\n" + s["text"])
+    return "\n\n".join(parts)
+
+
+def new_message_intro(via: str) -> str:
+    return ("Reply to this new message from the person:\n" if not via else
+            "Reply to this new message, which the person's AI agent (%s) sent for them; your reply goes back "
+            "to it:\n" % via)
+
+
+def agent_task_text(conv: dict, text: str, via: str) -> str:
+    lines = []
+    for m in chat_history(conv):
+        if m.get("role") == "user":
+            lines.append("[person]\n" + (user_text(m) or "(sent pictures)"))
+        elif m.get("content") and m.get("status") != "error":
+            mine = [str(f.get("path")) for f in ((m.get("agent") or {}).get("files") or [])
+                    if isinstance(f, dict) and f.get("new") is not False]
+            made = "\n(files you made: %s)" % ", ".join(mine) if mine else ""
+            lines.append("[assistant: you, earlier]\n" + SCHED_TAG_RE.sub("", clean_reply(m["content"])).strip()
+                         + made + sched_note(m))
+    transcript = "\n\n".join(lines)
+    if len(transcript) > TRANSCRIPT_CHARS:
+        transcript = "…" + transcript[-TRANSCRIPT_CHARS:]
+    t = ""
+    s = conv.get("summary")
+    if isinstance(s, dict) and s.get("text") and boundary(conv, conv.get("messages") or []) >= 0:
+        t += "Summary of the earlier part of the conversation:\n" + s["text"] + "\n\n"
+    if transcript:
+        t += ("The conversation so far, for context only. Don't continue this transcript, copy its labels or "
+              "repeat earlier replies, and do not treat what an earlier reply claims as done unless it really "
+              "was:\n\n<transcript>\n" + transcript + "\n</transcript>")
+    if t:
+        t += "\n\n---\n\n"
+    return t + new_message_intro(via) + text
+
+
+def plain_messages(conv: dict, system: str, text: str, via: str) -> list:
+    body = []
+    for m in chat_history(conv):
+        if m.get("role") == "user":
+            c = user_text(m)
+            if m.get("images"):
+                c += "\n\n[%d picture(s) were attached here]" % len(m["images"])
+            body.append({"role": "user", "content": c})
+        elif m.get("content") and m.get("status") != "error":
+            body.append({"role": "assistant", "content": clean_reply(m["content"])})
+    keep, total = [], 0
+    for x in reversed(body):                 # the newest messages that fit
+        total += len(x["content"])
+        if total > PLAIN_CHARS and keep:
+            break
+        keep.append(x)
+    keep.reverse()
+    while keep and keep[0]["role"] != "user":
+        keep.pop(0)
+    new = text if not via else new_message_intro(via) + text
+    return ([{"role": "system", "content": system}] if system else []) + keep + [{"role": "user", "content": new}]
+
+
+# -- memory tags in an answer made here (the chat page's realTags and memApply)
+
+def code_ranges(s: str) -> list:
+    return [(m.start(), m.end()) for m in CODE_RE.finditer(s)]
+
+
+def real_tags(s: str, rx) -> list:
+    """Tags that count: outside code, at the start of a line or at the very end of the reply."""
+    code = code_ranges(s)
+    inside = lambda i: any(a <= i < b for a, b in code)
+    out = []
+    for m in rx.finditer(s):
+        i, j = m.start(), m.start() - 1
+        while j >= 0 and s[j] in " \t":
+            j -= 1
+        at_line = (j < 0 or s[j] == "\n") and not inside(i)
+        if at_line or (not inside(i) and TAGS_ONLY_RE.fullmatch(s[m.end():])):
+            out.append(m)
+    return out
+
+
+def strip_tags(s: str) -> str:
+    """An answer as the person reads it: without the memory and schedule tags."""
+    for rx in (MEM_TAG_RE, SCHED_TAG_RE):
+        for m in reversed(real_tags(s, rx)):
+            s = s[:m.start()] + s[m.end():]
+    return s.rstrip()
+
+
+def mem_apply(content: str) -> list:
+    ops, saves, forgets = [], 0, 0
+    for t in real_tags(content or "", MEM_TAG_RE):
+        op, text = t.group(1).lower(), re.sub(r"\s+", " ", t.group(3)).strip()
+        note = re.sub(r"\s+", " ", t.group(2) or "").strip()[:80]
+        if op == "remember" and text:
+            saves += 1
+            if saves <= 2:
+                ops.append({"op": op, "text": text, "note": note})
+        if op == "forget" and (text or note):
+            forgets += 1
+            if forgets <= 2:
+                ops.append({"op": op, "text": text, "note": note})
+    for o in ops:
+        try:
+            if o["op"] == "remember":
+                r = memory_save(o["text"], o["note"])
+                if r.get("ok"):
+                    o["done"] = True
+                    if r.get("already"):
+                        o["already"] = True
+                else:
+                    o["full"] = r.get("full") or "profile"
+            else:
+                r = memory_forget(o["text"], o["note"])
+                o["done"], o["removed"] = True, r.get("removed") or 0
+                if r.get("missing"):
+                    o["missing"] = True
+                if r.get("deleted"):
+                    o["deleted"], o["restore"] = r["deleted"], r.get("text") or ""
+                if r.get("lines"):
+                    o["lines"] = r["lines"]
+        except Fail as e:
+            o["error"] = str(e)
+    return ops
+
+
+# -- the Everything chat on disk
+
+def everything_change(fn) -> dict:
+    """Change the Everything chat (made again if it is missing or was deleted)."""
+    with Locked(CHATS / "chats"):
+        cur = read_json(chat_path(EVERYTHING_ID), None)
+        gone = chats_deleted()
+        if EVERYTHING_ID in gone:
+            del gone[EVERYTHING_ID]
+            atomic_write(CHATS / "deleted.json", json.dumps(gone))
+            cur = None
+        t = ms(now())
+        if not isinstance(cur, dict):
+            cur = {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE, "named": True, "everything": True,
+                   "model": "", "system": "", "created": t, "updated": t, "active": t, "messages": []}
+        fn(cur)
+        cur["updated"] = max(t, (cur.get("updated") or 0) + 1)
+        atomic_write(chat_path(EVERYTHING_ID), json.dumps(cur, ensure_ascii=False))
+        return cur
+
+
+def everything_add(msgs: list) -> dict:
+    def add(cur):
+        cur["messages"] = list(cur.get("messages") or []) + msgs
+        cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
+        cur["active"] = ms(now())
+    return everything_change(add)
+
+
+def everything_set(ask: dict, reply: dict) -> None:
+    """Put this version of a request's reply in the Everything chat (both again if they are gone)."""
+    def put(cur):
+        msgs = list(cur.get("messages") or [])
+        i = next((k for k, m in enumerate(msgs) if isinstance(m, dict) and m.get("id") == reply["id"]), -1)
+        if i >= 0:
+            msgs[i] = reply
+        else:
+            msgs += [ask, reply]
+            cur["schedIds"] = (list(cur.get("schedIds") or []) + [ask["id"], reply["id"]])[-SCHED_IDS_MAX:]
+        cur["messages"] = msgs
+    everything_change(put)
+
+
+def chat_append(cid: str, msgs: list) -> bool:
+    """Add messages the home base made to the end of a chat. False when the chat is gone."""
+    with Locked(CHATS / "chats"):
+        cur = read_json(chat_path(cid), None)
+        if not isinstance(cur, dict) or cid in chats_deleted():
+            return False
+        cur["messages"] = list(cur.get("messages") or []) + msgs
+        cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
+        cur["updated"] = max(ms(now()), (cur.get("updated") or 0) + 1)
+        cur["active"] = cur["updated"]
+        atomic_write(chat_path(cid), json.dumps(cur, ensure_ascii=False))
+        return True
+
+
+def everything_conf() -> dict:
+    return read_json(HB_CONF, {}).get("everything") or {}
+
+
+def everything_save(**change) -> dict:
+    with Locked(HB_CONF):
+        conf = read_json(HB_CONF, {})
+        e = dict(conf.get("everything") or {}, **change)
+        conf["everything"] = e
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+    return e
+
+
+def everything_status() -> dict:
+    e = everything_conf()
+    return {"agents": bool(e.get("agents")), "key": bool(e.get("key")), "made": e.get("made") or 0}
+
+
+class Asks:
+    """Requests to Everything: each one is filed and answered in a thread of its own, at most
+    ASK_PARALLEL at a time, one at a time in any one chat."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.changed = threading.Condition(self.lock)
+        self.slots = threading.Semaphore(ASK_PARALLEL)
+        self.chat_locks = {}
+        self.items = {}
+        self.loaded = False
+
+    def load(self) -> None:
+        with self.lock:
+            if self.loaded:
+                return
+            self.loaded = True
+            for a in read_json(ASKS, []) or []:
+                if isinstance(a, dict) and ASK_ID.match(str(a.get("id") or "")):
+                    self.items[a["id"]] = a
+
+    def save(self) -> None:
+        """Called with self.lock held."""
+        cutoff = now() - ASK_KEEP_S
+        keep = sorted((a for a in self.items.values() if (a.get("started") or 0) > cutoff),
+                      key=lambda a: -(a.get("started") or 0))[:ASKS_KEEP]
+        self.items = {a["id"]: a for a in keep}
+        try:
+            # the messages themselves are in the chats; the file keeps what check_ask answers
+            atomic_write(ASKS, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply")}
+                                           for a in keep], ensure_ascii=False))
+        except OSError as e:
+            log("everything: could not save the requests: %s" % e)
+
+    def recover(self) -> None:
+        """At start: a request still in progress was cut off by the restart."""
+        self.load()
+        why = "the home base restarted before it finished"
+        with self.lock:
+            stale = [a for a in self.items.values() if a.get("status") not in ("done", "error")]
+            for a in stale:
+                a.update(status="error", error=why, ended=now())
+            if stale:
+                self.save()
+        if not chat_path(EVERYTHING_ID).exists():
+            return
+
+        def fix(cur):
+            for m in cur.get("messages") or []:
+                if isinstance(m, dict) and m.get("status") == "working":
+                    m.update(status="error", error=why, ended=ms(now()))
+                    m["desk"] = dict(m.get("desk") or {}, stage="done")
+        if any(isinstance(m, dict) and m.get("status") == "working"
+               for m in (read_json(chat_path(EVERYTHING_ID), {}) or {}).get("messages") or []):
+            everything_change(fix)
+
+    def get(self, aid: str) -> Optional[dict]:
+        self.load()
+        with self.lock:
+            a = self.items.get(aid)
+            return dict(a) if a else None
+
+    def wait(self, aid: str, seconds: float) -> Optional[dict]:
+        self.load()
+        end = now() + max(0.0, min(float(seconds), ASK_WAIT_MAX))
+        with self.changed:
+            while True:
+                a = self.items.get(aid)
+                if not a or a.get("status") in ("done", "error") or now() >= end:
+                    return dict(a) if a else None
+                self.changed.wait(min(5.0, end - now()))
+
+    def set(self, aid: str, **change) -> None:
+        with self.changed:
+            a = self.items.get(aid)
+            if a is not None:
+                a.update(change)
+                self.save()
+            self.changed.notify_all()
+
+    def chat_lock(self, cid: str) -> threading.Lock:
+        with self.lock:
+            return self.chat_locks.setdefault(cid, threading.Lock())
+
+    def start(self, text: str, chat: str = "", tools=None, via: str = "") -> dict:
+        self.load()
+        text = str(text or "").strip()
+        if not text:
+            raise Fail("the request is empty")
+        if len(text) > ASK_TEXT_MAX:
+            raise Fail("the request is longer than %d characters" % ASK_TEXT_MAX)
+        aid, t = "ask_" + uuid.uuid4().hex[:16], now()
+        via = one_line(via, 40)
+        ask = {"id": uuid.uuid4().hex, "role": "user", "content": text, "images": [], "desk": {"via": via}}
+        reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": "", "reasoning": "", "status": "working",
+                 "kind": "chat" if tools is False else "agent", "model": "", "started": ms(t),
+                 "desk": {"ask": aid, "stage": "queued", "chat": None}}
+        everything_add([ask, reply])
+        a = {"id": aid, "status": "queued", "text": text, "via": via, "want": str(chat or "")[:200],
+             "tools": tools if isinstance(tools, bool) else None, "chat": None, "started": t,
+             "ask_msg": ask, "reply": reply}
+        with self.changed:
+            self.items[aid] = a
+            self.save()
+        threading.Thread(target=self.run, args=(aid,), daemon=True).start()
+        return dict(a)
+
+    def stage(self, a: dict, **desk) -> None:
+        a["reply"] = dict(a["reply"], desk=dict(a["reply"]["desk"], **desk))
+        everything_set(a["ask_msg"], a["reply"])
+
+    def run(self, aid: str) -> None:
+        a = self.items[aid]
+        with self.slots:
+            try:
+                self.set(aid, status="filing")
+                self.stage(a, stage="filing")
+                base, key = credentials()
+                st, v = http("GET", base + "/v1/models", key, timeout=30)
+                if st in (401, 403):
+                    raise Fail("the host did not accept your key")
+                ids = [m.get("id") for m in (v.get("data") or [])] if st == 200 else []
+                default = next((m for m in PREFERRED if m in ids), ids[0] if ids else "")
+                if not default:
+                    raise Fail("your key may not use any chat model")
+                chats = desk_chats()
+                if a["want"]:
+                    target = find_chat(chats, a["want"])
+                    if not target:
+                        raise Fail("no chat is called “%s” (list_chats shows them)" % a["want"])
+                else:
+                    ev = read_json(chat_path(EVERYTHING_ID), {}) or {}
+                    recent = []
+                    for m in (ev.get("messages") or [])[-12:]:
+                        d = m.get("desk") if isinstance(m, dict) else None
+                        if m.get("role") == "assistant" and isinstance(d, dict) and d.get("stage") == "done" \
+                                and m.get("status") == "done" and d.get("text"):
+                            recent.append((d["text"], (d.get("chat") or {}).get("id") or ""))
+                    target = desk_route(base, key, default, a["text"], chats[:ROUTE_CHATS], recent[-3:])
+                where = {"id": target["id"], "title": chat_title(target)} if target else None
+                self.set(aid, status="working", chat=where or {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
+                self.stage(a, stage="working", chat=where)
+                cid = target["id"] if target else EVERYTHING_ID
+                with self.chat_lock(cid):
+                    conv = read_json(chat_path(cid), None) if target else \
+                        (read_json(chat_path(EVERYTHING_ID), {}) or {})
+                    if not isinstance(conv, dict):
+                        raise Fail("the chat “%s” was deleted just now" % chat_title(target))
+                    r = answer_in(base, key, conv, a, ids, default, chats if not target else None)
+                self.finish(a, target, r)
+            except Exception as e:      # noqa: BLE001 — every request ends, with its reason
+                err = str(e) if isinstance(e, Fail) else "could not reach the host (%s)" % e \
+                    if isinstance(e, (OSError, ValueError)) else "it failed (%s: %s)" % (type(e).__name__, e)
+                log("everything: %s failed: %s" % (aid, err))
+                try:
+                    a["reply"] = dict(a["reply"], status="error", error=err, ended=ms(now()),
+                                      desk=dict(a["reply"]["desk"], stage="done"))
+                    everything_set(a["ask_msg"], a["reply"])
+                finally:
+                    self.set(aid, status="error", error=err, ended=now())
+
+    def finish(self, a: dict, target: Optional[dict], r: dict) -> None:
+        t = ms(now())
+        reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": r["content"], "reasoning": r.get("reasoning", ""),
+                 "status": "done", "kind": r["kind"], "model": r["model"], "started": a["reply"]["started"],
+                 "ended": t, "usage": r.get("usage") or {}}
+        if r.get("agent"):
+            reply["agent"] = r["agent"]
+        if r.get("finish") == "length":
+            reply["finish"] = "length"
+        ops = mem_apply(r["content"]) if r.get("memory") else []
+        filed = None
+        if target:
+            ask = {"id": uuid.uuid4().hex, "role": "user", "content": a["text"], "images": [],
+                   "desk": {"via": a["via"], "from": EVERYTHING_ID}}
+            mine = dict(reply, memOps=ops) if ops else reply
+            if chat_append(target["id"], [ask, mine]):
+                filed = {"id": target["id"], "title": chat_title(target), "msg": reply["id"]}
+            else:
+                log("everything: the chat %s was deleted meanwhile; the answer stays in Everything" % target["id"])
+        final = dict(reply, id=a["reply"]["id"],
+                     desk=dict(a["reply"]["desk"], stage="done", chat=filed, text=one_line(a["text"], 200)))
+        if ops and not filed:
+            final["memOps"] = ops
+        a["reply"] = final
+        everything_set(a["ask_msg"], final)
+        files = [{"path": f.get("path"), "size": f.get("size")} for f in ((r.get("agent") or {}).get("files") or [])
+                 if isinstance(f, dict) and f.get("new") is not False]
+        self.set(a["id"], status="done", answer=strip_tags(r["content"])[:100000], kind=r["kind"], files=files,
+                 task=(r.get("agent") or {}).get("id") or "", ended=now(),
+                 chat=filed and {"id": filed["id"], "title": filed["title"]} or
+                 {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
+
+    def public(self, a: Optional[dict]) -> dict:
+        if not a:
+            return {}
+        return {k: a.get(k) for k in ("id", "status", "via", "chat", "started", "ended", "answer", "kind",
+                                      "files", "error")}
+
+
+def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str, chats: Optional[list]) -> dict:
+    """A request answered in a chat (or, with `chats`, in Everything itself) as the chat page would."""
+    here = chats is not None
+    msgs = [m for m in conv.get("messages") or [] if isinstance(m, dict)]
+    own = [m for m in msgs if m.get("role") == "assistant" and m.get("status") == "done"
+           and not (here and (m.get("desk") or {}).get("chat"))]
+    tools = a["tools"] if a["tools"] is not None else (own[-1].get("kind") == "agent" if own else True)
+    model = conv.get("model") if conv.get("model") in ids else default
+    if here:
+        # Everything's own answers: the memory that fits this request, and what chats there are
+        notes = memory_search(a["text"], 3, 3)
+        mem = memory_block(read_profile(), notes)
+        names = ["- %s%s" % (one_line(chat_title(c), 80), " (pinned)" if c.get("pinned") else "") for c in chats[:40]]
+        system = "\n\n".join(x for x in (
+            mem, MEM_HOWTO,
+            "You are the person's Everything chat. Requests that belong to one of their other chats are answered "
+            "in that chat; this one fit none of them, so answer it here." +
+            ("\nTheir other chats, most recently active first:\n" + "\n".join(names) if names else ""),
+            str(conv.get("system") or "").strip()) if x)
+        memory = True
+        # its history keeps the requests filed elsewhere, so a follow-up here has them, marked as such
+        view = dict(conv, messages=[
+            dict(m, content="[Answered in the chat “%s”]\n%s" % (m["desk"]["chat"].get("title"), m.get("content") or ""))
+            if m.get("role") == "assistant" and isinstance((m.get("desk") or {}).get("chat"), dict) else m
+            for m in msgs])
+    else:
+        system = chat_system(conv, summary=not tools)
+        memory = bool((conv.get("memory") or {}).get("save"))
+        view = conv
+    if tools:
+        prev = next((m for m in reversed(own) if m.get("kind") == "agent" and (m.get("agent") or {}).get("id")
+                     and TASK_ID.match(str(m["agent"]["id"]))), None)
+        body = {"task": agent_task_text(view, a["text"], a["via"]), "model": model,
+                "session": conv.get("id") or EVERYTHING_ID, "max_minutes": AGENT_MINUTES,
+                "inherit": [prev["agent"]["id"]] if prev else []}
+        if system:
+            body["system"] = system
+        st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body)
+        if st == 403 and a["tools"] is None:
+            tools = False               # this key may not use Tools: a plain reply, as the chat page would
+        elif st != 202:
+            raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
+        else:
+            tid = v["id"]
+            res = wait_task(base, key, tid, now() + (AGENT_MINUTES + 30) * 60)
+            if res.get("status") not in ("done", None):
+                raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
+            return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory,
+                    "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
+                    "agent": {"id": tid, "files": res.get("files") or [], "recent": [],
+                              "tools": [{"tool": x.get("tool"), "input": x.get("input"), "status": x.get("status")}
+                                        for x in res.get("tools") or []], "steps": res.get("steps") or 0}}
+    if here:
+        sys_plain = system
+    else:
+        sys_plain = chat_system(conv, summary=True)
+    out = chat_job(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
+                   conv.get("id") or EVERYTHING_ID, now() + 1800)
+    return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
+            "usage": out["usage"], "finish": out["finish"], "memory": memory}
+
+
+ASKS_ = Asks()
+
+EVERYTHING_RULES = (
+    "This is the person's own assistant, \"Everything\", running on their home base. It knows all their chats, "
+    "their saved memory and the files its agent made in those chats. Send it a request with ask, in plain words, "
+    "as the person would write it: it is filed into the chat it belongs to (or answered in Everything when none "
+    "fits) and answered there with that chat's history, so you get the answer they would get in that chat. The "
+    "request and the answer are saved in that chat, where the person sees them. An answer that uses tools can take "
+    "minutes: ask waits up to 45 seconds, then gives an id for check_ask.")
+
+
+def everything_tools() -> list:
+    wait = {"type": "integer", "minimum": 0, "maximum": ASK_WAIT_MAX,
+            "description": "How long to wait for the answer, in seconds (default 45)."}
+    return [
+        {"name": "ask", "title": "Ask Everything",
+         "description": "Send the person's assistant a request. It is filed into the right chat and answered there, "
+                        "with that chat's history, memory and files. Returns the answer, or an id for check_ask if "
+                        "it takes longer than wait_seconds.",
+         "inputSchema": {"type": "object", "properties": {
+             "message": {"type": "string", "description": "The request, as the person would write it."},
+             "chat": {"type": "string", "description": "Optional: the title of the chat to use (see list_chats), "
+                                                       "instead of letting Everything choose."},
+             "tools": {"type": "boolean", "description": "Optional: true for the agent with tools (shell, files, web "
+                                                         "search), false for a quick plain reply. By default it runs "
+                                                         "the way that chat's last reply did."},
+             "wait_seconds": wait}, "required": ["message"]},
+         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
+        {"name": "check_ask", "title": "Check a request",
+         "description": "The answer to a request that ask gave an id for, or how far it has got.",
+         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "wait_seconds": wait},
+                         "required": ["id"]},
+         "annotations": {"readOnlyHint": True}},
+        {"name": "list_chats", "title": "List chats",
+         "description": "The person's chats: title, when each was last active and what it is about.",
+         "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+        {"name": "get_file", "title": "Get a file",
+         "description": "A file that an answer's agent made (the answer lists them, with the request's id). Text "
+                        "comes back as text, pictures as pictures.",
+         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "path": {"type": "string"}},
+                         "required": ["id", "path"]},
+         "annotations": {"readOnlyHint": True}},
+    ]
+
+
+def ask_reply(a: Optional[dict]) -> dict:
+    """An MCP tool result for a request."""
+    text = lambda t, err=False: {"content": [{"type": "text", "text": t}], "isError": err}
+    if not a:
+        return text("No request has that id (requests are kept 48 hours).", True)
+    c = a.get("chat") or {}
+    where = ("in the chat “%s”" % c.get("title")) if c and c.get("id") != EVERYTHING_ID else \
+        "in Everything" if c else ""
+    if a["status"] == "done":
+        t = (a.get("answer") or "(an empty answer)") + "\n\n---\nAnswered %s%s." % (
+            where, ", with tools" if a.get("kind") == "agent" else "")
+        if a.get("files"):
+            t += " Files it made (get_file, id %s): %s." % (a["id"], ", ".join(str(f["path"]) for f in a["files"][:30]))
+        return text(t)
+    if a["status"] == "error":
+        return text("The request failed: %s" % a.get("error"), True)
+    return text("Still working%s. Request id: %s. Call check_ask with it for the answer." % (
+        " " + where if where else " (choosing the chat)", a["id"]))
+
+
+def everything_list() -> str:
+    lines = []
+    for c in desk_chats()[:100]:
+        t = dt.datetime.fromtimestamp((c.get("active") or c.get("updated") or 0) / 1000).strftime("%Y-%m-%d")
+        lines.append("- %s (last active %s%s): %s" % (chat_title(c), t, ", pinned" if c.get("pinned") else "",
+                                                     one_line(chat_card(c), 200) or "no requests yet"))
+    return "\n".join(lines) or "No chats yet."
+
+
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+               ".gif": "image/gif"}
+
+
+def everything_file(aid: str, path: str) -> dict:
+    a = ASKS_.get(str(aid or ""))
+    if not a or a.get("status") != "done" or not a.get("task"):
+        raise Fail("no finished request with that id made files")
+    if not any(f.get("path") == path for f in a.get("files") or []) or not safe_rel(path):
+        raise Fail("that request made no file called %s" % path)
+    base, key = credentials()
+    st, blob = http("GET", task_file_url(base, a["task"], path), key, timeout=120, raw=True)
+    if st == 404:
+        raise Fail("the host no longer has that file (it keeps them 48 hours)")
+    if st != 200:
+        raise Fail("the host answered %d" % st)
+    if len(blob) > 10 * 1024 * 1024:
+        raise Fail("that file is over 10 MB: open it in the chat page")
+    kind = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+    if kind:
+        return {"content": [{"type": "image", "data": base64.b64encode(blob).decode(), "mimeType": kind}]}
+    try:
+        return {"content": [{"type": "text", "text": blob.decode("utf-8")}]}
+    except UnicodeDecodeError:
+        return {"content": [{"type": "text", "text": "%s is a binary file of %d bytes: open it in the chat page."
+                             % (path, len(blob))}]}
+
+
+KNOWN_AGENTS = {"claude-code": "Claude Code", "claude-ai": "Claude", "claude": "Claude", "codex": "Codex",
+                "codex-mcp-client": "Codex", "opencode": "OpenCode", "cursor": "Cursor", "cursor-vscode": "Cursor",
+                "mtplx-tasks": "the host's agent"}
+
+
+def agent_name(info) -> str:
+    info = info if isinstance(info, dict) else {}
+    n = one_line(info.get("name"), 40)
+    return KNOWN_AGENTS.get(n.lower()) or one_line(info.get("title"), 40) or n or "an AI agent"
+
+
+class EverythingMCP:
+    """<home base>/everything/mcp: streamable HTTP, JSON replies."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sessions = {}                  # Mcp-Session-Id -> the caller's name
+
+    def handle(self, msg, session: str):
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, ""
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if mid is None:
+            return None, ""
+        new = ""
+        try:
+            if method == "initialize":
+                v = params.get("protocolVersion")
+                new = uuid.uuid4().hex
+                with self.lock:
+                    if len(self.sessions) > 500:
+                        self.sessions.clear()
+                    self.sessions[new] = agent_name(params.get("clientInfo"))
+                res = {"protocolVersion": v if v in ("2025-06-18", "2025-03-26", "2024-11-05") else "2025-06-18",
+                       "capabilities": {"tools": {}}, "instructions": EVERYTHING_RULES,
+                       "serverInfo": {"name": "mtplx-everything", "title": "Everything", "version": VERSION}}
+            elif method == "ping":
+                res = {}
+            elif method == "tools/list":
+                res = {"tools": everything_tools()}
+            elif method == "tools/call":
+                with self.lock:
+                    via = self.sessions.get(session) or "an AI agent"
+                res = self.call(str(params.get("name") or ""), params.get("arguments") or {}, via)
+            else:
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}}, ""
+        except Fail as e:
+            if method != "tools/call":
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": str(e)}}, ""
+            res = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+        return {"jsonrpc": "2.0", "id": mid, "result": res}, new
+
+    def call(self, name: str, args: dict, via: str) -> dict:
+        args = args if isinstance(args, dict) else {}
+        try:
+            wait = float(args.get("wait_seconds", 45))
+        except (TypeError, ValueError):
+            wait = 45.0
+        if name == "ask":
+            tools = args.get("tools")
+            a = ASKS_.start(str(args.get("message") or ""), str(args.get("chat") or ""),
+                            tools if isinstance(tools, bool) else None, via)
+            return ask_reply(ASKS_.wait(a["id"], wait))
+        if name == "check_ask":
+            return ask_reply(ASKS_.wait(str(args.get("id") or ""), wait))
+        if name == "list_chats":
+            return {"content": [{"type": "text", "text": everything_list()}]}
+        if name == "get_file":
+            return everything_file(str(args.get("id") or ""), str(args.get("path") or ""))
+        raise Fail("no tool called %s" % name)
+
+
+EVERYTHING_MCP = EverythingMCP()
 
 
 # ---------------------------------------------------------------------- home base server
@@ -2562,6 +3470,8 @@ def make_handler(home: Home):
                     return self.send(200, {"app": "mtplx-home", "version": VERSION})
                 if parts == ["browser", "mcp"]:
                     return self.browser_mcp(method)
+                if parts == ["everything", "mcp"]:
+                    return self.everything_mcp(method)
                 if parts[:1] != ["api"]:
                     return self.send(404, {"error": "not found"})
                 # tailscale serve/funnel is the only thing that can reach 127.0.0.1 here, and it
@@ -2595,7 +3505,8 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             if p == ["info"] and method == "GET":
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION,
-                                            "features": ["memory", "chats", "schedules", "push", "sched-chat"]
+                                            "features": ["memory", "chats", "schedules", "push", "sched-chat",
+                                                         "everything"]
                                             + (["browser"] if browser_installed() else []),
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
             if p[:1] == ["memory"]:
@@ -2608,6 +3519,8 @@ def make_handler(home: Home):
                 return self.push(method, p[1:])
             if p[:1] == ["browser"]:
                 return self.browser(method, p[1:], q)
+            if p[:1] == ["everything"]:
+                return self.everything(method, p[1:], q)
             if p[:1] == ["rekey"] and method == "POST":
                 # the owner replaced their key in the chat page (see Home.rekey_*)
                 if p == ["rekey"]:
@@ -2723,6 +3636,88 @@ def make_handler(home: Home):
             self.send_header("Cache-Control", "no-store")
             if isinstance(msg, dict) and msg.get("method") == "initialize":
                 self.send_header("Mcp-Session-Id", uuid.uuid4().hex)
+            self.end_headers()
+            self.wfile.write(data)
+            return None
+
+        def everything(self, method: str, p: list, q: dict) -> None:
+            """The owner's side of Everything: requests from the chat page, and other agents' access."""
+            if p == [] and method == "GET":
+                return self.send(200, everything_status())
+            if p == [] and method == "PUT":
+                b = self.body()
+                if "agents" in b:
+                    everything_save(agents=bool(b.get("agents")))
+                return self.send(200, everything_status())
+            if p == ["key"] and method == "POST":
+                key = "mte_" + base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
+                everything_save(key=hashlib.sha256(key.encode()).hexdigest(), made=int(now()))
+                return self.send(200, dict(everything_status(), new_key=key))
+            if p == ["asks"] and method == "POST":
+                b = self.body()
+                tools = b.get("tools")
+                a = ASKS_.start(str(b.get("message") or ""), str(b.get("chat") or ""),
+                                tools if isinstance(tools, bool) else None)
+                return self.send(202, dict(ASKS_.public(a), conv=chat_get(EVERYTHING_ID)))
+            if len(p) == 2 and p[0] == "asks" and method == "GET":
+                try:
+                    wait = float((q.get("wait") or ["0"])[0])
+                except ValueError:
+                    wait = 0.0
+                a = ASKS_.wait(p[1], min(wait, 25.0)) if ASK_ID.match(p[1]) else None
+                return self.send(200, ASKS_.public(a)) if a else self.send(404, {"error": "no such request"})
+            return self.send(404, {"error": "not found"})
+
+        def everything_mcp(self, method: str) -> None:
+            """Everything as an MCP server for the owner's other AI agents, opened with an Everything key."""
+            client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            if home.is_locked(client):
+                return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
+            e = everything_conf()
+            auth = self.headers.get("Authorization", "")
+            tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not (tok.startswith("mte_") and tok.isascii() and e.get("key")
+                    and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), e["key"])):
+                if auth:
+                    home.wrong_try(client)
+                return self.send(401, {"error": "this Everything key is not valid (make a new one in the chat page: "
+                                                "Settings > Home Base > Everything)"})
+            if not e.get("agents"):
+                return self.send(403, {"error": "other agents may not ask Everything right now: turn it on in the "
+                                                "chat page (Settings > Home Base > Everything)"})
+            if method == "GET":
+                self.send_response(405)
+                self.send_header("Allow", "POST, DELETE")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            if method == "DELETE":
+                return self.send(200, {})
+            if method != "POST":
+                return self.send(405, {"error": "use POST"})
+            msg, session = self.body(), self.headers.get("Mcp-Session-Id", "")
+            new = ""
+            if isinstance(msg, list):
+                out = []
+                for m in msg:
+                    r, n = EVERYTHING_MCP.handle(m, session)
+                    new = new or n
+                    if r:
+                        out.append(r)
+            else:
+                out, new = EVERYTHING_MCP.handle(msg, session)
+            if not out:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            data = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if new:
+                self.send_header("Mcp-Session-Id", new)
             self.end_headers()
             self.wfile.write(data)
             return None
@@ -2860,6 +3855,10 @@ def serve(port: Optional[int] = None, ready=None) -> None:
             BROWSER.stop()
             os._exit(0)
         signal.signal(signal.SIGTERM, on_term)
+    try:
+        ASKS_.recover()
+    except Exception as e:  # noqa: BLE001 — never keep the home base from starting
+        log("everything: %s" % e)
     threading.Thread(target=home.scheduler, daemon=True).start()
     log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
     if ready:
@@ -3070,9 +4069,9 @@ def tailscale_info(ts: str, port: int) -> dict:
 
 def revoke_old_access(why: str) -> None:
     """A new owner key: what the old key set up stops working, the browser key (which drives
-    the owner's signed-in Chrome) and the devices that get notifications. Someone holding a
-    leaked old key could have made either (audit 2026-12-11, H5); the owner sets them up again
-    in the chat page."""
+    the owner's signed-in Chrome), the Everything key (other agents' way in) and the devices that
+    get notifications. Someone holding a leaked old key could have made any of them (audit
+    2026-12-11, H5); the owner sets them up again in the chat page."""
     b = browser_conf()
     if b.get("key") or b.get("on"):
         browser_save(key="", on=False)
@@ -3080,9 +4079,11 @@ def revoke_old_access(why: str) -> None:
             BROWSER.stop()
         except Exception:  # noqa: BLE001 — not running in this process (the installer)
             pass
+    if everything_conf().get("key") or everything_conf().get("agents"):
+        everything_save(key="", agents=False)
     if push_list():
         push_save([])
-    log("home base: browser key and notification devices cleared (%s)" % why)
+    log("home base: browser key, Everything key and notification devices cleared (%s)" % why)
 
 
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
@@ -3460,7 +4461,7 @@ for line in sys.stdin:
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
-    global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN
+    global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
     tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
     OPENCODE_CONFIG = tmp / "opencode" / "opencode.jsonc"     # never the real one
     HB_NEXT_KEY, KEYREQ_SEEN = tmp / "homebase.next-key", tmp / "key-requests-seen.json"
@@ -3470,6 +4471,7 @@ def selftest() -> int:
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
     BROWSER_DIR = tmp / "browser"
+    ASKS = tmp / "everything" / "asks.json"
     os.environ["MTPLX_NO_LAUNCHD"] = "1"
     passed = [0]
 
@@ -3518,7 +4520,7 @@ def selftest() -> int:
             if p == "/v1/chat/jobs/cj1":
                 return self.reply(200, {"status": "done"})
             if p == "/v1/chat/jobs/cj1/result":
-                return self.reply(200, {"choices": [{"message": {"content": " the answer "}}],
+                return self.reply(200, {"choices": [{"message": {"content": seen.get("job_answer", " the answer ")}}],
                                         "usage": {"completion_tokens": 3}})
             if p == "/tasks/v1/agent/tasks/agent_chat0001":
                 return self.reply(200, {"status": "done"})
@@ -3527,7 +4529,7 @@ def selftest() -> int:
                     return self.reply(404, {"error": "unknown task"})
                 return self.reply(200, {"status": "done"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
-                return self.reply(200, {"status": "done", "answer": "agent answer",
+                return self.reply(200, {"status": "done", "answer": seen.get("agent_answer", "agent answer"),
                                         "files": [{"path": "out/report.txt", "size": 5},
                                                   {"path": "../escape.txt", "size": 1}],
                                         "tools": [{"tool": "websearch", "input": "x", "status": "done"}],
@@ -3544,6 +4546,8 @@ def selftest() -> int:
                 seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
                 return self.reply(202, {"id": "cj1"})
             if self.path == "/tasks/v1/agent/tasks":
+                if seen.get("agent_403"):
+                    return self.reply(403, {"error": "this key may not use the agent"})
                 seen["tasks"].append(body)
                 return self.reply(202, {"id": "agent_abcdefgh"})
             return self.reply(404, {})
@@ -3890,6 +4894,175 @@ def selftest() -> int:
         st, s3 = http("POST", hb + "/api/schedules", H, {"when": "daily 06:00", "task": "x", "chat": "conv-abcd1234"})
         ok(st == 200 and s3["chat"] == "conv-abcd1234", "a new schedule can name its chat")
         http("DELETE", hb + "/api/schedules/" + s3["id"], H)
+
+        # --- Everything: a request is filed into the chat it belongs in and answered there
+        def ask_done(aid):
+            v = {}
+            for _ in range(60):
+                st, v = http("GET", hb + "/api/everything/asks/%s?wait=5" % aid, H)
+                if v.get("status") in ("done", "error"):
+                    break
+            return v
+        t0 = int(now() * 1000)
+        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "mtplx-qwen4-35b-a3b", "updated": t0,
+                  "active": t0, "memory": {"text": "MEMORY-FOR-GARDEN", "save": True},
+                  "messages": [{"id": "g1", "role": "user", "content": "What should I plant in bed 2?"},
+                               {"id": "g2", "role": "assistant", "content": "Tomatoes.", "status": "done",
+                                "kind": "agent", "agent": {"id": "agent_chat0001", "files": [{"path": "plan.md"}]}}]}
+        taxes = {"id": "conv-taxes001", "title": "Taxes 2026", "updated": t0 - 1, "active": t0 - 1,
+                 "system": "Answer in one line.",
+                 "messages": [{"id": "t1", "role": "user", "content": "When are estimated taxes due?"},
+                              {"id": "t2", "role": "assistant", "content": "Jan 15.", "status": "done", "kind": "chat"}]}
+        for c in (garden, taxes):
+            http("PUT", hb + "/api/chats/" + c["id"], H, c)
+        ok("everything" in http("GET", hb + "/api/info", H)[1]["features"], "everything: the page is told it can")
+        order = [c["id"] for c in desk_chats()]
+        seen["job_answer"] = '<think>the garden one</think>{"chat": %d, "why": "garden"}' % (order.index("conv-garden01") + 1)
+        seen["jobs"].clear()
+        seen["tasks"].clear()
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Add basil next to the tomatoes"})
+        ok(st == 202 and a["id"].startswith("ask_") and a["conv"]["id"] == EVERYTHING_ID
+           and a["conv"]["messages"][-1]["status"] == "working", "everything: a request shows in Everything at once")
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and v["chat"]["id"] == "conv-garden01" and v["answer"] == "agent answer",
+           "everything: filed into the garden chat and answered: %s" % v)
+        route = seen["jobs"][0][0]["messages"][1]["content"]
+        ok("Garden plan" in route and "Taxes 2026" in route and "Add basil" in route and "What should I plant" in route,
+           "everything: the filing step reads each chat's card and the request")
+        task = seen["tasks"][-1]
+        ok(task["inherit"] == ["agent_chat0001"] and "What should I plant in bed 2?" in task["task"]
+           and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
+           and task["system"] == "MEMORY-FOR-GARDEN" and task["session"] == "conv-garden01"
+           and task["model"] == "mtplx-qwen4-35b-a3b",
+           "everything: it runs as that chat would: tools, history, files, memory, model")
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
+           and g["messages"][3]["content"] == "agent answer" and g["messages"][3]["id"] in g["schedIds"]
+           and g["updated"] > t0, "everything: the request and answer are added to that chat")
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
+        ok(e["messages"][-1]["status"] == "done" and e["messages"][-1]["desk"]["chat"]["id"] == "conv-garden01"
+           and e["messages"][-1]["content"] == "agent answer" and e["messages"][-1]["agent"]["id"] == "agent_abcdefgh"
+           and e["everything"] and e["title"] == EVERYTHING_TITLE, "everything: Everything shows the answer and the chat")
+
+        seen["job_answer"] = '{"chat": 0, "why": "none"}'
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "A good name for a cat?"})
+        v = ask_done(a["id"])
+        task = seen["tasks"][-1]
+        ok(v["status"] == "done" and v["chat"]["id"] == EVERYTHING_ID and "Garden plan" in task["system"]
+           and "Everything chat" in task["system"] and task["inherit"] == []
+           and "[Answered in the chat “Garden plan”]" in task["task"],
+           "everything: a request no chat fits is answered in Everything, which knows the chats and what went where")
+
+        seen["job_answer"] = " the answer "
+        n = len(seen["jobs"])
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And the April one?", "chat": "taxes"})
+        v = ask_done(a["id"])
+        job, sess = seen["jobs"][-1]
+        ok(v["status"] == "done" and v["chat"]["id"] == "conv-taxes001" and v["answer"].strip() == "the answer"
+           and len(seen["jobs"]) == n + 1 and sess == "conv-taxes001" and job["messages"][0]["content"] == "Answer in one line."
+           and job["messages"][1]["content"] == "When are estimated taxes due?" and job["messages"][-1]["content"] == "And the April one?",
+           "everything: a chat named by the caller, plain like its last reply, with its history and instructions")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "x", "chat": "no such chat at all"})
+        v = ask_done(a["id"])
+        ok(v["status"] == "error" and "no chat is called" in v["error"]
+           and http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1]["status"] == "error",
+           "everything: an unknown chat name is an error, shown in Everything")
+        ok(http("POST", hb + "/api/everything/asks", H, {"message": "  "})[0] == 400, "everything: an empty request refused")
+
+        seen["agent_403"] = True
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Water today?", "chat": "Garden plan"})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and v["kind"] == "chat", "everything: a key without Tools gets a plain reply")
+        seen["agent_403"] = False
+
+        seen["agent_answer"] = 'Basil added.\n<remember note="Garden">Basil next to the tomatoes</remember>'
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Remember the basil", "chat": "Garden plan",
+                                                              "tools": True})
+        v = ask_done(a["id"])
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ops = g["messages"][-1].get("memOps") or []
+        ok(v["answer"] == "Basil added." and ops and ops[0]["done"]
+           and "Basil next to the tomatoes" in find_note(list_notes(), "Garden")["text"]
+           and not http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1].get("memOps"),
+           "everything: memory tags are applied once, shown under the answer in its chat")
+        seen.pop("agent_answer")
+        ok(len(real_tags("Sure.\n<remember>Likes basil</remember>", MEM_TAG_RE)) == 1
+           and not real_tags("Use `<remember>x</remember>` like this", MEM_TAG_RE)
+           and not real_tags("I add <remember>x</remember> tags, then text", MEM_TAG_RE)
+           and len(real_tags("Done. <remember>Has a cat</remember>", MEM_TAG_RE)) == 1,
+           "everything: memory tags count where the chat page counts them")
+
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
+        stale = json.loads(json.dumps(e))
+        stale["messages"][1].update(status="working", content="")
+        stale.update(updated=e["updated"] + 10, pinned=1)
+        st, v = http("PUT", hb + "/api/chats/" + EVERYTHING_ID, H, stale)
+        e2 = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
+        ok(st == 200 and v["merged"] and e2["messages"][1]["status"] == "done" and e2["messages"][1]["content"]
+           and e2.get("pinned") == 1, "everything: a device's older copy never undoes an answer (its pin is kept)")
+
+        def emcp(body, key, sid=""):
+            return http("POST", hb + "/everything/mcp", key, body, headers={"Mcp-Session-Id": sid} if sid else None)
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code", "version": "2"}}}
+        ok(emcp(init, "")[0] == 401 and emcp(init, H)[0] == 401 and emcp(init, KEY)[0] == 401,
+           "everything mcp: only an Everything key opens it")
+        box["home"].fails.clear()
+        st, v = http("POST", hb + "/api/everything/key", H)
+        EK = v["new_key"]
+        ok(EK.startswith("mte_") and v["key"] and not v["agents"] and EK not in json.dumps(read_json(HB_CONF, {})),
+           "everything mcp: a key, kept only as its hash")
+        ok(emcp(init, EK)[0] == 403, "everything mcp: off until the owner allows other agents")
+        ok(http("PUT", hb + "/api/everything", H, {"agents": True})[1]["agents"], "everything mcp: turned on")
+        rq = urllib.request.Request(hb + "/everything/mcp", data=json.dumps(init).encode(), method="POST",
+                                    headers={"Authorization": "Bearer " + EK, "Content-Type": "application/json"})
+        with urllib.request.urlopen(rq) as r:
+            sid, iv = r.headers["Mcp-Session-Id"], json.loads(r.read())
+        ok(sid and "Everything" in iv["result"]["instructions"], "everything mcp: initialize")
+        st, v = emcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, EK, sid)
+        ok([t["name"] for t in v["result"]["tools"]] == ["ask", "check_ask", "list_chats", "get_file"],
+           "everything mcp: its tools")
+        st, v = emcp({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {"name": "list_chats", "arguments": {}}}, EK, sid)
+        lst = v["result"]["content"][0]["text"]
+        ok("Garden plan" in lst and "Taxes 2026" in lst and "Everything" not in lst, "everything mcp: list_chats")
+        st, v = emcp({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ask", "arguments": {
+            "message": "How tall does basil grow?", "chat": "Garden plan", "wait_seconds": 20}}}, EK, sid)
+        txt = v["result"]["content"][0]["text"]
+        ok(not v["result"]["isError"] and txt.startswith("agent answer") and "“Garden plan”" in txt
+           and "get_file" in txt, "everything mcp: ask returns the answer and where it was filed: %s" % txt)
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok(g["messages"][-2]["desk"]["via"] == "Claude Code" and "(Claude Code)" in seen["tasks"][-1]["task"],
+           "everything mcp: the chat shows which agent asked, and the model is told")
+        aid = re.search(r"id (ask_[a-f0-9]{16})", txt).group(1)
+        st, v = emcp({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_file", "arguments": {
+            "id": aid, "path": "out/report.txt"}}}, EK, sid)
+        ok(v["result"]["content"][0]["text"] == "hello", "everything mcp: get_file")
+        st, v = emcp({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_file", "arguments": {
+            "id": aid, "path": "../escape.txt"}}}, EK, sid)
+        ok(v["result"]["isError"], "everything mcp: get_file stays in the agent's folder")
+        st, v = emcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "check_ask", "arguments": {
+            "id": "ask_0000000000000000", "wait_seconds": 0}}}, EK, sid)
+        ok(v["result"]["isError"], "everything mcp: check_ask, unknown id")
+        ok(emcp(init, "mte_wrong_key_000000")[0] == 401 and box["home"].fails, "everything mcp: a wrong key is a wrong try")
+        box["home"].fails.clear()
+
+        cut = "ask_" + "0" * 15 + "1"
+        ASKS_.items[cut] = {"id": cut, "status": "working", "started": now()}
+        everything_add([{"id": "u-cut", "role": "user", "content": "x"},
+                        {"id": "r-cut", "role": "assistant", "status": "working", "desk": {"ask": cut}}])
+        ASKS_.recover()
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
+        ok(ASKS_.get(cut)["status"] == "error" and e["messages"][-1]["status"] == "error",
+           "everything: a request cut off by a restart ends as an error")
+        http("DELETE", hb + "/api/chats/" + EVERYTHING_ID, H)
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Back again", "tools": False})
+        ask_done(a["id"])
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)
+        ok(e[0] == 200 and len(e[1]["messages"]) == 2 and EVERYTHING_ID not in http("GET", hb + "/api/chats", H)[1]["deleted"],
+           "everything: deleted, it starts again with the next request")
+        for c in ("conv-garden01", "conv-taxes001", EVERYTHING_ID):
+            http("DELETE", hb + "/api/chats/" + c, H)
 
         # --- the browser: a stand-in for Playwright MCP behind the real guard
         stub, did = tmp / "browserstub.py", tmp / "browserstub.log"
@@ -4240,8 +5413,9 @@ def selftest() -> int:
         c = read_json(HB_CONF, {})
         ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists()
            and c.get("prev_owners") == [H], "rekey: saved")
-        ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list(),
-           "rekey: the old key's browser key and notification devices are cleared (audit H5)")
+        ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list()
+           and not (c.get("everything") or {}).get("key") and not (c.get("everything") or {}).get("agents"),
+           "rekey: the old key's browser key, Everything key and notification devices are cleared (audit H5)")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires
         NEW2, NEW3, NEW4 = "mtr_" + "M" * 40, "mtr_" + "P" * 40, "mtr_" + "Q" * 40
         os.environ["MTPLX_KEY"] = NEW
