@@ -50,6 +50,9 @@ Your memory is plain text you can edit:
 | `~/.mtplx/memory/profile.md` | who you are, how you like answers (1,600 characters at most) |
 | `~/.mtplx/memory/notes/<name>.md` | one note per project: `# Title`, a blank line, then short facts |
 
+(On a home base shared with someone else, these files are sealed: edit memory in the chat page
+instead. See "Sharing your home base".)
+
 `/memory status` shows where it lives and how full it is. `/memory off` (then restart)
 starts conversations without it; nothing is deleted. Memory never keeps passwords or keys.
 
@@ -507,6 +510,63 @@ connected to your home base. What happens:
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
   Key.
 
+## Sharing your home base with someone
+
+One home base can hold two or more people's things, kept apart: for example you and someone you
+live with, each with your own mtplx key. Each of you sees only your own memory, chats, schedules,
+Everything and notification devices. OpenCode control and the browser stay with whoever set the
+home base up (its owner), because both run as the owner's account on that computer, with the
+owner's sign-ins.
+
+1. The owner: chat page → Settings → **Home Base** → **People** → type the person's name → **Make an
+   Invite**. Send them the code it shows. It works once, within 24 hours. On the home base itself,
+   `mtplx-assist home invite Grace` does the same.
+2. The other person, on their own device: open the chat page, sign in with **their own** key, go to
+   Settings → **Home Base**, enter the home base's address and press **Connect**. The page says the
+   home base doesn't know their key yet and asks for the invite code. They enter it and press **Join**.
+   (Their device has to reach the home base: on the owner's tailnet, or a public home base.)
+3. From then on they use it like their own: memory, chats on every device, schedules, notifications,
+   Everything (with their own Everything key).
+
+Their memory from that browser moves to the home base when they join, as it does for anyone who
+connects one.
+
+**Sealed with each person's key.** Once a second person joins, everyone's files on the home base,
+the owner's included, are encrypted with a data key of their own. That data key is stored wrapped
+by a key made from that person's mtplx key, and each file is bound to its place, so it can't be
+opened as someone else's. Note names are sealed too. The owner's existing files are sealed at that
+moment, and OpenCode's memory plugin on the home base computer switches to asking the home base, so
+it keeps working.
+
+What this does and doesn't protect:
+
+- Through the chat page, OpenCode, Everything or an app you signed in, nobody sees anyone else's
+  things. Every request works for one person only.
+- On disk, nothing is readable without going through the home base: another program, a search of
+  the drive or a copied folder finds only sealed data.
+- The home base keeps each person's mtplx key, because it runs their schedules and Everything
+  requests on the host as them while they're away. So whoever controls the home base computer's
+  account (its owner) could, with effort, dig out a key and open that person's files. Share a home
+  base only with someone who trusts its owner with that.
+
+**Replacing a key** works for everyone the usual way (Settings → Key → Replace my key): the home base
+re-wraps that person's data key for the new key, and clears the old key's Everything key, sign-ins
+and notification devices.
+
+**Removing someone:** the owner presses **Remove** next to their name (or runs `mtplx-assist home
+remove <id>`; `home people` lists the ids). Their place and every file of theirs are deleted for good.
+
+Notes:
+
+- Up to 8 people besides the owner.
+- Sharing needs the `cryptography` package the home base installer sets up (the same one
+  notifications use). Without it, the page says to run the installer again.
+- Memory files on a shared home base are sealed, so edit them in the chat page (Settings → Memory),
+  not by hand.
+- If you set up the home base again with a different key without replacing it from the chat page,
+  put the previous key in `~/.mtplx/homebase.key` first: the sealed files only open with a key
+  saved there. The setup refuses to go on otherwise, and says so.
+
 ## Who can see what
 
 | | The shared host | Your home base |
@@ -519,6 +579,7 @@ connected to your home base. What happens:
 | Notifications | not involved | sends them through your browser's push service, encrypted for your device; they hold a schedule's name and whether it worked |
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
 | Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
+| Someone sharing your home base | not involved | sees only their own things; once shared, everyone's files are sealed with their own key (see "Sharing your home base") |
 
 A home base is only as safe as its computer: turn on FileVault (Mac) or Device encryption /
 BitLocker (Windows), and keep that account to yourself.
@@ -539,11 +600,16 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 298 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 347 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 280.
+  it skips the notification and sharing checks and runs 281.
+- Sharing (search "people (a shared home base)" in `mtplx-assist.py`): every request and
+  background job works for one person (`me()`, set with `as_person`; a thread started with
+  `spawn` keeps it). A thread that names no person while the home base serves stops with an
+  error instead of using the owner's files. A person's files go through `pread_*`/`pwrite`, which
+  seal them once the home base is shared.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

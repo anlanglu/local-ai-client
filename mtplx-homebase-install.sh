@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-13-1330
+# Version: 2026-12-13-1600
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-13-1330"
+HOMEBASE_INSTALLER_VERSION="2026-12-13-1600"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -239,6 +239,9 @@ Commands
   home use https://<mac>.<tailnet>.ts.net    send this Mac's schedules to that home base
   home use off                               back to running them on this Mac
   home status | home stop
+  home people | home invite NAME | home remove ID
+                                             share this home base: each person sees only their own
+                                             things, sealed with their own key (see "people")
   check                                      is the key here accepted by the host?
   uninstall                                  stop the home base and every schedule job
                                              (your files stay; the installer runs this)
@@ -386,10 +389,10 @@ def _win_open(path, access: int) -> int:
     return h
 
 
-def read_text(path) -> str:
-    """A data file's text (UTF-8). On Windows, read so that a save can replace it meanwhile."""
+def read_bytes(path) -> bytes:
+    """A data file's bytes. On Windows, read so that a save can replace it meanwhile."""
     if not WINDOWS:
-        return Path(path).read_text("utf-8")
+        return Path(path).read_bytes()
     h = _win_open(path, 0x80000000)                                 # GENERIC_READ
     try:
         fd = msvcrt.open_osfhandle(h, os.O_RDONLY)
@@ -397,8 +400,17 @@ def read_text(path) -> str:
         _kernel32()[2].CloseHandle(h)
         raise
     with os.fdopen(fd, "rb") as f:
-        data = f.read()
+        return f.read()
+
+
+def text_of(data: bytes) -> str:
+    """UTF-8 with universal newlines, as Path.read_text gives it."""
     return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_text(path) -> str:
+    """A data file's text (UTF-8). On Windows, read so that a save can replace it meanwhile."""
+    return text_of(read_bytes(path))
 
 
 def win_rename_over(src, dst) -> bool:
@@ -479,6 +491,545 @@ class Locked:
         self.f.close()
 
 
+# ---------------------------------------------------------------------- people (a shared home base)
+#
+# One home base can keep several people apart (owner, 2026-12-13: "Grace and I will be sharing a
+# home base, but i dont want any of my memory or even opencode sessions contaminating any of her
+# data"): its owner, whose key set it up, and up to PEOPLE_MAX people the owner invited. Each opens
+# it with their own key and sees only their own memory, chats, schedules, Everything and notification
+# devices. OpenCode control and the browser stay the owner's: both run as the owner's account on this
+# computer, with the owner's sign-ins.
+#
+# Sealed at rest, once it is shared: each person's files are encrypted (AES-256-GCM) with a data key
+# of their own, stored wrapped by a key made from their MTPLX key (HKDF-SHA256), and a file is bound
+# to its place (the person and its path go in as associated data). The home base keeps each person's
+# MTPLX key, because it runs their schedules and Everything requests on the host as them, so this
+# computer's own account can still open everything (the owner chose that over a key that is never
+# stored, which would stop schedules while the person is away). What sealing keeps out is anything
+# that reads the files without the home base: another program, a search, a copied folder.
+# The owner's files stay where they always were (~/.mtplx/...); an invited person's are in
+# ~/.mtplx/people/<id>/, with their key in `key` there (mode 600, like homebase.key).
+#
+# Every request and background job works for one person (me()); a thread that forgot to say whose
+# work it does stops (RuntimeError) instead of using the owner's files.
+
+PEOPLE_MAX = 8
+PERSON_ID = re.compile(r"^p_[a-f0-9]{12}$")
+INVITE_S = 24 * 3600
+INVITES_MAX = 10
+KEY_OK = re.compile(r"^mtr_[A-Za-z0-9_-]{16,128}$")
+SEAL_MAGIC = b"MTXH1"
+SEALED_NOTE = re.compile(r"^n_[0-9a-f]{24}\.md$")
+_seal_lib = {}
+_DEKS = {}                          # person id -> (their dek file's stamp, their data key)
+DEK_LOCK = threading.RLock()        # a key swap re-wraps a data key: nothing opens one meanwhile
+_CTX = threading.local()
+SERVING = [False]                   # in `home serve`: work without a person is a bug, not the owner's
+
+
+class Person:
+    """Whose things a request or a background job works on."""
+
+    def __init__(self, pid: str = "owner", name: str = ""):
+        self.id, self.name = pid, name
+
+    def __repr__(self) -> str:
+        return "<person %s>" % self.id
+
+    @property
+    def owner(self) -> bool:
+        return self.id == "owner"
+
+    @property
+    def root(self) -> Path:
+        return HOME if self.owner else HOME / "people" / self.id
+
+    def _at(self, owner_path: Path, rel: str) -> Path:
+        return owner_path if self.owner else self.root / rel
+
+    # the owner's are the module's paths (the selftest points those at a temp folder)
+    mem = property(lambda self: self._at(MEM, "memory"))
+    notes = property(lambda self: self._at(NOTES, "memory/notes"))
+    profile = property(lambda self: self._at(PROFILE, "memory/profile.md"))
+    chats = property(lambda self: self._at(CHATS, "chats"))
+    schedules = property(lambda self: self._at(SCHEDULES, "schedules.json"))
+    results = property(lambda self: self._at(RESULTS, "schedules/results"))
+    asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
+    push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
+    keyreq_seen = property(lambda self: self._at(KEYREQ_SEEN, "key-requests-seen.json"))
+    next_keyfile = property(lambda self: self._at(HB_NEXT_KEY, "next-key"))
+    keyfile = property(lambda self: self.root / "key")          # not the owner's: see keys()
+    settings = property(lambda self: self.root / "settings.json")  # not the owner's: homebase.json
+    dekfile = property(lambda self: self.root / "seal.dek")
+
+    def keys(self) -> list:
+        """The MTPLX keys saved here for this person, the one in use first. The owner's: the OpenCode
+        config's (or MTPLX_KEY), then homebase.key, then a new key being swapped in."""
+        if not self.owner:
+            try:
+                k = read_text(self.keyfile).strip()
+            except OSError:
+                return []
+            return [k] if k.startswith("mtr_") else []
+        found = []
+        try:
+            found.append(credentials(owner=True)[1])
+        except Fail:
+            pass
+        for f in (HB_KEY, HB_NEXT_KEY):
+            try:
+                found.append(read_text(f).strip())
+            except OSError:
+                pass
+        return [k for i, k in enumerate(found) if k.startswith("mtr_") and k not in found[:i]]
+
+    def key(self) -> str:
+        ks = self.keys()
+        if not ks:
+            raise Fail("no MTPLX key is saved for %s on this home base" % ("you" if self.owner else "this person"))
+        return ks[0]
+
+    def dek(self) -> Optional[bytes]:
+        """The data key this person's files are sealed with, or None while the home base is not shared
+        (the owner's files are then plain, as they always were). Someone invited always has one."""
+        with DEK_LOCK:
+            return self._dek()
+
+    def _dek(self) -> Optional[bytes]:
+        try:
+            st = self.dekfile.stat()
+        except FileNotFoundError:
+            if self.owner:
+                return None
+            raise Fail("this person is no longer on this home base")
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _DEKS.get(self.id)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        blob = self.dekfile.read_bytes()
+        keys = self.keys()
+        for k in keys:
+            d = unwrap_dek(blob, k, self.id)
+            if d:
+                break
+        else:
+            raise Fail("the sealed files here can't be opened with the key saved on this home base")
+        if k != keys[0]:
+            # opened with a key saved here that is not the one in use (OpenCode's config got a new key
+            # some other way): wrapped for the key in use too, so the files still open once the older
+            # key is gone. The older wrapping stays: nothing here can tell which key is the right one.
+            atomic_write(self.dekfile, (blob + wrap_dek(d, keys[0], self.id))[-WRAPS_MAX * WRAP_LEN:])
+            log("home base: the sealed files now open with the key in use too")
+            st = self.dekfile.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        _DEKS[self.id] = (stamp, d)
+        return d
+
+
+OWNER = Person("owner")
+
+
+def me() -> Person:
+    p = getattr(_CTX, "person", None)
+    if p is not None:
+        return p
+    if SERVING[0] and threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("work without a person (a bug: it would otherwise use the owner's files)")
+    return OWNER
+
+
+class as_person:
+    """`with as_person(p):` the work inside is p's."""
+
+    def __init__(self, p: Person):
+        self.p = p
+
+    def __enter__(self) -> Person:
+        self.prev = getattr(_CTX, "person", None)
+        _CTX.person = self.p
+        return self.p
+
+    def __exit__(self, *exc):
+        _CTX.person = self.prev
+
+
+def spawn(fn, *args) -> threading.Thread:
+    """A background thread that works for the same person as the code starting it."""
+    p = me()
+
+    def run():
+        with as_person(p):
+            fn(*args)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def seal_lib() -> dict:
+    """AES-GCM and HKDF from Python's `cryptography` package (~/.mtplx/pylib, as for notifications)."""
+    if _seal_lib:
+        return _seal_lib
+    if PYLIB.is_dir() and str(PYLIB) not in sys.path:
+        sys.path.insert(0, str(PYLIB))
+    try:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    except ImportError:
+        raise Fail("sharing a home base needs its latest update: run the home base installer on it again")
+    _seal_lib.update(AESGCM=AESGCM, HKDF=HKDF, hashes=hashes, InvalidTag=InvalidTag)
+    return _seal_lib
+
+
+def kek(key: str, pid: str) -> bytes:
+    c = seal_lib()
+    return c["HKDF"](algorithm=c["hashes"].SHA256(), length=32, salt=b"mtplx-home-seal-v1",
+                     info=("dek:" + pid).encode()).derive(key.encode("utf-8"))
+
+
+def wrap_dek(dek: bytes, key: str, pid: str) -> bytes:
+    n = os.urandom(12)
+    return SEAL_MAGIC + n + seal_lib()["AESGCM"](kek(key, pid)).encrypt(n, dek, b"mtplx-home-dek:" + pid.encode())
+
+
+WRAP_LEN = len(SEAL_MAGIC) + 12 + 32 + 16     # one wrapping of a data key
+WRAPS_MAX = 4
+
+
+def unwrap_dek(blob: bytes, key: str, pid: str) -> Optional[bytes]:
+    """The data key from a dek file (one wrapping or a few, each for one key), or None."""
+    if not blob or len(blob) % WRAP_LEN:
+        return None
+    c = seal_lib()
+    k = kek(key, pid)
+    for i in range(0, len(blob), WRAP_LEN):
+        w = blob[i:i + WRAP_LEN]
+        if not w.startswith(SEAL_MAGIC):
+            return None
+        try:
+            return c["AESGCM"](k).decrypt(w[5:17], w[17:], b"mtplx-home-dek:" + pid.encode())
+        except c["InvalidTag"]:
+            continue
+    return None
+
+
+def seal_aad(p: Person, path) -> bytes:
+    rel = os.path.relpath(str(path), str(p.root)).replace(os.sep, "/")
+    return ("mtplx-home:%s:%s" % (p.id, rel)).encode("utf-8")
+
+
+def pread_bytes(path) -> bytes:
+    """One of this person's files: opened if it is sealed, as it is if not (a file from before the
+    home base was shared, until it is sealed too)."""
+    raw = read_bytes(path)
+    if not raw.startswith(SEAL_MAGIC):
+        return raw
+    p = me()
+    d = p.dek()
+    if not d or len(raw) < 5 + 12 + 16:
+        raise Fail("a sealed file here can't be opened")
+    c = seal_lib()
+    try:
+        return c["AESGCM"](d).decrypt(raw[5:17], raw[17:], seal_aad(p, path))
+    except c["InvalidTag"]:
+        raise Fail("a sealed file here can't be opened (it was changed, or moved from elsewhere)")
+
+
+def pread_text(path) -> str:
+    return text_of(pread_bytes(path))
+
+
+def pread_json(path, default):
+    """As read_json, for this person's files. A sealed file that can't be opened is an error, never
+    the default (which a caller could save over it)."""
+    try:
+        return json.loads(pread_text(path))
+    except (OSError, ValueError):
+        return default
+
+
+def pwrite(path, data, mode: int = 0o600) -> None:
+    """Save one of this person's files: sealed once the home base is shared."""
+    b = data.encode("utf-8") if isinstance(data, str) else data
+    p = me()
+    d = p.dek()
+    if d:
+        n = os.urandom(12)
+        b = SEAL_MAGIC + n + seal_lib()["AESGCM"](d).encrypt(n, b, seal_aad(p, path))
+    atomic_write(path, b, mode)
+
+
+def reseal(path) -> bool:
+    """Seal one of this person's plain files in place. True if it was plain."""
+    try:
+        raw = read_bytes(path)
+    except OSError:
+        return False
+    if raw.startswith(SEAL_MAGIC):
+        return False
+    pwrite(path, raw, path.stat().st_mode & 0o777)
+    return True
+
+
+def seal_all(p: Person) -> int:
+    """Seal a person's plain files (the owner's, when the home base is first shared). Each kind is
+    sealed under the lock its writers take, so nothing written meanwhile is lost."""
+    n = 0
+    with as_person(p):
+        if not p.dek():
+            return 0
+        with Locked(p.profile):
+            n += reseal(p.profile)
+            for f in sorted(p.notes.glob("*.md")) if p.notes.is_dir() else []:
+                if f.name.startswith(".") or SEALED_NOTE.match(f.name):
+                    continue
+                note_write(f.stem, read_text(f))      # under its sealed name; the plain file goes
+                n += 1
+        with Locked(p.chats / "chats"):
+            for f in sorted(p.chats.glob("*.json")) if p.chats.is_dir() else []:
+                if not f.name.startswith("."):
+                    n += reseal(f)
+        with Locked(p.schedules):
+            n += reseal(p.schedules)
+        with Locked(p.push):
+            n += reseal(p.push)
+        n += reseal(p.asks) + reseal(p.keyreq_seen)
+        for f in sorted(p.results.rglob("*")) if p.results.is_dir() else []:
+            if f.is_file() and not f.name.startswith("."):
+                n += reseal(f)
+    return n
+
+
+def people_list() -> list:
+    """The people the owner invited, as homebase.json keeps them."""
+    return [x for x in read_json(HB_CONF, {}).get("people") or []
+            if isinstance(x, dict) and PERSON_ID.match(str(x.get("id") or "")) and x.get("code")]
+
+
+def people_all() -> list:
+    """Everyone whose things are here: the owner first."""
+    return [OWNER] + [Person(x["id"], str(x.get("name") or "")) for x in people_list()]
+
+
+def person_by_id(pid: str) -> Optional[Person]:
+    return next((p for p in people_all() if p.id == pid), None)
+
+
+def people_change(fn):
+    with Locked(HB_CONF):
+        conf = read_json(HB_CONF, {})
+        out = fn(conf)
+        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+    return out
+
+
+def people_invite(name: str) -> dict:
+    """A one-time code for someone to join this home base with their own key (24 hours)."""
+    name = re.sub(r"[\x00-\x1f]", "", str(name or "")).strip()[:40]
+    if not name:
+        raise Fail("give the person's name")
+    if len(people_list()) >= PEOPLE_MAX:
+        raise Fail("%d people at most" % PEOPLE_MAX)
+    seal_lib()                          # sharing seals everything: it needs the package first
+    code = "mti_" + b64u(os.urandom(18))
+    exp = int(now()) + INVITE_S
+
+    def add(conf):
+        keep = [i for i in conf.get("invites") or [] if isinstance(i, dict) and (i.get("exp") or 0) > now()]
+        conf["invites"] = (keep + [{"hash": sha_hex(code), "name": name, "exp": exp}])[-INVITES_MAX:]
+    people_change(add)
+    log("home base: an invite was made")
+    return {"invite": code, "name": name, "expires": exp}
+
+
+def people_join(invite: str, key: str, port: int = 0) -> Person:
+    """Someone joins with an invite and their own MTPLX key, which the host must accept. The key is
+    kept here (sealed files open with it; their schedules run with it)."""
+    invite, key = str(invite or "").strip(), str(key or "").strip()
+    if not invite.startswith("mti_") or not invite.isascii() or len(invite) > 64:
+        raise Fail("that isn't an invite code")
+    if not KEY_OK.match(key):
+        raise Fail("that isn't an MTPLX key")
+    conf = read_json(HB_CONF, {})
+    h, tok = sha_hex(invite), home_token(key)
+
+    def valid(conf):
+        return next((i for i in conf.get("invites") or [] if isinstance(i, dict) and i.get("hash")
+                     and hmac.compare_digest(str(i["hash"]), h) and (i.get("exp") or 0) > now()), None)
+    if not valid(conf):
+        raise Fail("that invite isn't valid: it may have expired or been used (ask for a new one)")
+    if any(hmac.compare_digest(tok, str(c)) for c in [conf.get("owner") or ""] + [x["code"] for x in people_list()]):
+        raise Fail("that key already has a place on this home base")
+    with as_person(OWNER):
+        base = credentials()[0]
+    try:
+        st, v = http("GET", base + "/v1/key", key, timeout=20)
+    except (OSError, ValueError) as e:
+        raise Fail("the host could not be reached to check your key (%s)" % e)
+    if st != 200:
+        raise Fail("the host did not accept that key")
+    seal_owner(port)                    # sharing starts: the owner's files are sealed first
+    pid = "p_" + os.urandom(6).hex()
+
+    def add(conf):
+        inv = valid(conf)
+        if not inv:
+            raise Fail("that invite was used just now")
+        conf["invites"] = [i for i in conf.get("invites") or [] if i is not inv]
+        if len([x for x in conf.get("people") or [] if isinstance(x, dict)]) >= PEOPLE_MAX:
+            raise Fail("%d people at most" % PEOPLE_MAX)
+        p = Person(pid, inv.get("name") or "")
+        p.root.mkdir(parents=True, exist_ok=True)
+        if not WINDOWS:
+            os.chmod(p.root, 0o700)
+        atomic_write(p.keyfile, key + "\n")
+        atomic_write(p.dekfile, wrap_dek(os.urandom(32), key, pid))
+        conf["people"] = [x for x in conf.get("people") or [] if isinstance(x, dict)] + [
+            {"id": pid, "name": p.name, "code": tok, "joined": int(now())}]
+        return p
+    p = people_change(add)
+    log("home base: %s joined" % pid)
+    return p
+
+
+def seal_owner(port: int = 0) -> None:
+    """When the home base is first shared: the owner's files are sealed with a data key wrapped by the
+    owner's key, and OpenCode's memory plugin on this computer (which read the files directly) asks
+    the home base instead. A pass cut off (a restart) is finished the next time (serve calls this)."""
+    if not OWNER.dekfile.exists():
+        key = OWNER.key()
+        if not HB_KEY.exists():
+            atomic_write(HB_KEY, key + "\n")    # so a new key in OpenCode's config can't strand the files
+        atomic_write(OWNER.dekfile, wrap_dek(os.urandom(32), key, OWNER.id))
+    elif read_json(HB_CONF, {}).get("sealed"):
+        return
+    n = seal_all(OWNER)
+    people_change(lambda conf: conf.update(sealed=True))
+    log("home base: shared from now on; %d of your files sealed" % n)
+    st = state()
+    if not st.get("homeBase"):
+        set_state(homeBase="http://127.0.0.1:%d" % (port or read_json(HB_CONF, {}).get("port") or DEFAULT_PORT))
+
+
+def people_remove(pid: str) -> bool:
+    """The owner takes someone off this home base: their place and every file of theirs go."""
+    if not PERSON_ID.match(str(pid or "")):
+        return False
+
+    def drop(conf):
+        before = conf.get("people") or []
+        conf["people"] = [x for x in before if not (isinstance(x, dict) and x.get("id") == pid)]
+        return len(conf["people"]) != len(before)
+    if not people_change(drop):
+        return False
+    _DEKS.pop(pid, None)
+    ASKS_BY.pop(pid, None)
+    shutil.rmtree(HOME / "people" / pid, ignore_errors=True)
+    log("home base: %s was removed, with their files" % pid)
+    return True
+
+
+def person_entry(p: Person, conf: dict) -> dict:
+    x = next((x for x in conf.get("people") or [] if isinstance(x, dict) and x.get("id") == p.id), None)
+    if x is None:
+        raise Fail("this person is no longer on this home base")
+    return x
+
+
+# Someone invited replaces their key in the chat page: the same steps as the owner's (Home.rekey_*),
+# except that only their key file, their code here and their data key's wrapping change.
+
+def person_rekey_start(p: Person, new_key: str) -> dict:
+    atomic_write(p.next_keyfile, new_key + "\n")
+    people_change(lambda conf: person_entry(p, conf).update(next_code=home_token(new_key), next_at=now()))
+    log("home base: a new key is being swapped in for %s" % p.id)
+    return {"pending": True}
+
+
+def person_rekey_cancel(p: Person, why: str = "cancelled") -> None:
+    def drop(conf):
+        x = person_entry(p, conf)
+        had = bool(x.pop("next_code", None))
+        x.pop("next_at", None)
+        return had
+    if people_change(drop):
+        log("home base: the key swap for %s ended without a new key (%s)" % (p.id, why))
+    try:
+        p.next_keyfile.unlink()
+    except OSError:
+        pass
+
+
+def person_rekey_confirm(p: Person) -> dict:
+    try:
+        new = read_text(p.next_keyfile).strip()
+    except OSError:
+        person_rekey_cancel(p, "its file is gone")
+        raise Fail("no new key is waiting")
+    old = p.key()
+    try:
+        st, v = http("GET", credentials()[0] + "/v1/key?prev=" + host_hash(old), new, timeout=15)
+    except (OSError, ValueError) as e:
+        raise Fail("the host could not be reached (%s)" % e)
+    if st != 200:
+        raise Fail("the host does not accept the new key yet (%s)" % err_text(v))
+    if not (isinstance(v, dict) and v.get("prev_replaced")):
+        person_rekey_cancel(p, "the new key is not a replacement for this person's key")
+        raise Fail("the host says that key did not replace your key")
+    with DEK_LOCK:
+        dek = p.dek()
+        atomic_write(p.keyfile, new + "\n")
+        atomic_write(p.dekfile, wrap_dek(dek, new, p.id))
+        _DEKS.pop(p.id, None)
+
+        def put(conf):
+            x = person_entry(p, conf)
+            x["prev_codes"] = ([x["code"]] + [c for c in x.get("prev_codes") or [] if c != x["code"]])[:3]
+            x["code"] = home_token(new)
+            x.pop("next_code", None)
+            x.pop("next_at", None)
+        people_change(put)
+    try:
+        p.next_keyfile.unlink()
+    except OSError:
+        pass
+    person_revoke("the key was replaced")
+    log("home base: %s now uses a new key" % p.id)
+    return {"done": True, "updated": ["your home base"]}
+
+
+def person_rekey_tick(p: Person) -> None:
+    x = next((x for x in people_list() if x["id"] == p.id), {})
+    try:
+        person_rekey_confirm(p)
+        return
+    except Exception:  # noqa: BLE001 — tried again next minute
+        pass
+    if now() - float(x.get("next_at") or 0) <= REKEY_WAIT:
+        return
+    try:
+        st, v = http("GET", credentials()[0] + "/v1/key", p.key(), timeout=15)
+    except Exception:  # noqa: BLE001 — the host cannot be asked: keep waiting
+        return
+    kind = (v.get("error") or {}).get("type") if isinstance(v, dict) and isinstance(v.get("error"), dict) else ""
+    if st == 200:
+        person_rekey_cancel(p, "the host never took the new key")
+    elif st == 401 and kind != "key_replaced":
+        person_rekey_cancel(p, "the host no longer knows the old key")
+
+
+def person_revoke(why: str) -> None:
+    """A new key for someone invited: what their old key set up stops working (as revoke_old_access for
+    the owner): their Everything key and sign-ins, and the devices that get their notifications."""
+    e = everything_conf()
+    if e.get("key") or e.get("agents") or e.get("apps"):
+        everything_save(key="", agents=False, apps=[])
+    if push_list():
+        push_save([])
+    log("home base: %s's Everything key and sign-ins and notification devices cleared (%s)" % (me().id, why))
+
+
 # ---------------------------------------------------------------------- memory
 
 def slugify(title: str) -> str:
@@ -538,27 +1089,66 @@ def note_file(n: dict) -> str:
 
 def read_profile() -> str:
     try:
-        return read_text(PROFILE).strip()
+        return pread_text(me().profile).strip()
     except OSError:
         return ""
 
 
+def note_path(slug: str) -> Path:
+    """A note's file. Sealed, its name is a keyed hash of the note's name (names can say a lot), and
+    the name is the first line inside."""
+    d = me().dek()
+    if not d:
+        return me().notes / (slug + ".md")
+    return me().notes / ("n_%s.md" % hmac.new(d, b"note:" + slug.encode("utf-8"), hashlib.sha256).hexdigest()[:24])
+
+
+def note_read(f: Path) -> tuple:
+    """(name, text) of a note file."""
+    text = pread_text(f)
+    if SEALED_NOTE.match(f.name):
+        slug, _, text = text.partition("\n")
+        return slug, text
+    return f.stem, text
+
+
+def note_write(slug: str, text: str) -> None:
+    path = note_path(slug)
+    pwrite(path, slug + "\n" + text if SEALED_NOTE.match(path.name) else text)
+    plain = me().notes / (slug + ".md")
+    if plain != path and plain.exists():
+        plain.unlink()                  # its copy from before sealing
+
+
+def note_unlink(slug: str) -> bool:
+    gone = False
+    for f in {note_path(slug), me().notes / (slug + ".md")}:
+        try:
+            f.unlink()
+            gone = True
+        except FileNotFoundError:
+            pass
+    return gone
+
+
 def list_notes() -> list:
-    out = []
+    out = {}
     try:
-        files = sorted(NOTES.glob("*.md"))
+        files = sorted(me().notes.glob("*.md"))
     except OSError:
-        return out
+        return []
     for f in files:
         if f.name.startswith("."):
             continue
         try:
-            n = parse_note(f.stem, read_text(f))
+            slug, text = note_read(f)
+            n = parse_note(slug, text)
             n["updated"] = int(f.stat().st_mtime * 1000)
-            out.append(n)
         except OSError:
             continue
-    return sorted(out, key=lambda n: n["title"].lower())
+        if n["slug"] not in out or SEALED_NOTE.match(f.name):
+            out[n["slug"]] = n
+    return sorted(out.values(), key=lambda n: n["title"].lower())
 
 
 def find_note(notes: list, name: str) -> Optional[dict]:
@@ -585,7 +1175,7 @@ def memory_save(fact: str, note: str = "") -> dict:
         raise Fail("that is too long for one fact")
     if SECRET.search(fact):
         raise Fail("memory never keeps passwords, keys or other secrets")
-    with Locked(PROFILE):
+    with Locked(me().profile):
         if not note:
             cur = read_profile()
             if has_fact(cur, fact):
@@ -593,7 +1183,7 @@ def memory_save(fact: str, note: str = "") -> dict:
             nxt = (cur + "\n" if cur else "") + "- " + fact
             if len(nxt) > PROFILE_MAX:
                 return {"ok": False, "full": "profile"}
-            atomic_write(PROFILE, nxt + "\n")
+            pwrite(me().profile, nxt + "\n")
             return {"ok": True, "where": "your profile"}
         n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
         if has_fact(n["text"], fact):
@@ -601,7 +1191,7 @@ def memory_save(fact: str, note: str = "") -> dict:
         text = (n["text"] + "\n" if n["text"] else "") + "- " + fact
         if len(text) > NOTE_MAX:
             return {"ok": False, "full": n["title"]}
-        atomic_write(NOTES / (n["slug"] + ".md"), note_file(dict(n, text=text)))
+        note_write(n["slug"], note_file(dict(n, text=text)))
         return {"ok": True, "where": 'the note "%s"' % n["title"]}
 
 
@@ -609,26 +1199,25 @@ def memory_forget(match: str, note: str = "") -> dict:
     """Removes every line containing `match`. Says which lines went (or the deleted note's
     text), so the chat page can offer Undo."""
     m = str(match or "").strip().lower()
-    with Locked(PROFILE):
+    with Locked(me().profile):
         if note:
             n = find_note(list_notes(), note)
             if not n:
                 return {"removed": 0, "missing": note}
-            path = NOTES / (n["slug"] + ".md")
             if not m:
-                path.unlink()
+                note_unlink(n["slug"])
                 return {"removed": 1, "deleted": n["title"], "text": n["text"]}
             lines = n["text"].split("\n")
             keep = [l for l in lines if m not in l.lower()]
             if len(keep) != len(lines):
-                atomic_write(path, note_file(dict(n, text="\n".join(keep))))
+                note_write(n["slug"], note_file(dict(n, text="\n".join(keep))))
             return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
         if not m:
             return {"removed": 0}
         lines = read_profile().split("\n")
         keep = [l for l in lines if m not in l.lower()]
         if len(keep) != len(lines):
-            atomic_write(PROFILE, "\n".join(keep).strip() + "\n")
+            pwrite(me().profile, "\n".join(keep).strip() + "\n")
         return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
 
 
@@ -638,8 +1227,8 @@ def memory_put_profile(text: str) -> None:
         raise Fail("the profile is longer than %d characters" % PROFILE_MAX)
     if SECRET.search(text):
         raise Fail("memory never keeps passwords, keys or other secrets")
-    with Locked(PROFILE):
-        atomic_write(PROFILE, text + "\n" if text else "")
+    with Locked(me().profile):
+        pwrite(me().profile, text + "\n" if text else "")
 
 
 def memory_put_note(slug: str, title: str, text: str) -> dict:
@@ -652,20 +1241,16 @@ def memory_put_note(slug: str, title: str, text: str) -> dict:
         raise Fail("the note is longer than %d characters" % NOTE_MAX)
     if SECRET.search(text) or SECRET.search(title):
         raise Fail("memory never keeps passwords, keys or other secrets")
-    with Locked(PROFILE):
-        atomic_write(NOTES / (slug + ".md"), note_file({"title": title, "text": text}))
+    with Locked(me().profile):
+        note_write(slug, note_file({"title": title, "text": text}))
     return {"slug": slug, "title": title, "text": text}
 
 
 def memory_delete_note(slug: str) -> bool:
     if not slug_ok(slug):
         raise Fail("bad note name")
-    with Locked(PROFILE):
-        try:
-            (NOTES / (slug + ".md")).unlink()
-            return True
-        except FileNotFoundError:
-            return False
+    with Locked(me().profile):
+        return note_unlink(slug)
 
 
 def memory_search(query: str, limit: int = 3, minimum: int = 2) -> list:
@@ -730,8 +1315,13 @@ def strip_jsonc(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
 
-def credentials() -> tuple:
-    """(host base URL, raw key). Env first (tests), then the OpenCode config, then homebase.key."""
+def credentials(owner: bool = False) -> tuple:
+    """(host base URL, raw key) of the person this work is for (see "people"). The owner's: env first
+    (tests), then the OpenCode config, then homebase.key. `owner` asks for the owner's whatever the
+    work is."""
+    if not owner and not me().owner:
+        base = os.environ.get("MTPLX_BASE") or read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net"
+        return base.rstrip("/"), me().key()
     if os.environ.get("MTPLX_KEY") and os.environ.get("MTPLX_BASE"):
         return os.environ["MTPLX_BASE"].rstrip("/"), os.environ["MTPLX_KEY"]
     base = key = ""
@@ -907,15 +1497,15 @@ def next_due(w: dict, after: float) -> float:
 
 
 def load_schedules() -> list:
-    return read_json(SCHEDULES, {}).get("schedules", [])
+    return pread_json(me().schedules, {}).get("schedules", [])
 
 
 def save_schedules(items: list) -> None:
-    atomic_write(SCHEDULES, json.dumps({"schedules": items}, indent=2) + "\n")
+    pwrite(me().schedules, json.dumps({"schedules": items}, indent=2) + "\n")
 
 
 def update_schedule(sid: str, **change) -> Optional[dict]:
-    with Locked(SCHEDULES):
+    with Locked(me().schedules):
         items = load_schedules()
         for s in items:
             if s["id"] == sid:
@@ -1086,7 +1676,7 @@ def add_schedule(s: dict) -> dict:
     if not is_home_base() and not MAC and not os.environ.get("MTPLX_NO_LAUNCHD"):
         raise Fail("on Windows, schedules run in a home base: run mtplx-homebase-install.ps1, or "
                    "`mtplx-assist home use <address>` to use your home base elsewhere")
-    with Locked(SCHEDULES):
+    with Locked(me().schedules):
         items = load_schedules()
         if len(items) >= 50:
             raise Fail("50 schedules at most")
@@ -1098,7 +1688,7 @@ def add_schedule(s: dict) -> dict:
 
 
 def remove_schedule(sid: str) -> bool:
-    with Locked(SCHEDULES):
+    with Locked(me().schedules):
         items = load_schedules()
         keep = [s for s in items if s["id"] != sid]
         if len(keep) == len(items):
@@ -1197,14 +1787,14 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
             st = 0
         if st == 200:
             return [tid], []
-    runs = sorted((RESULTS / s["id"]).glob("*/" + CARRY_LIST), reverse=True)
+    runs = sorted((me().results / s["id"]).glob("*/" + CARRY_LIST), reverse=True)
     for lst in runs[:1]:
         files, total = [], 0
-        for rel in read_json(lst, []) or []:
+        for rel in pread_json(lst, []) or []:
             f = lst.parent / str(rel)
             if not safe_rel(str(rel)) or not f.is_file():
                 continue
-            data = f.read_bytes()
+            data = pread_bytes(f)
             total += len(data)
             if total > CARRY_MAX:
                 log("schedule %s: earlier files over %d MB, the rest left out" % (s["id"], CARRY_MAX >> 20))
@@ -1225,7 +1815,7 @@ def chat_last_task(base: str, key: str, cid: str, wait: float = CARRY_WAIT) -> s
     began from the reply before (a lunch logged at 12:42 was missing at 13:23). A reply still
     working is waited for, so that what it writes is there."""
     asked = 0
-    for m in reversed((read_json(chat_path(cid), {}) or {}).get("messages") or []):
+    for m in reversed((pread_json(chat_path(cid), {}) or {}).get("messages") or []):
         a = m.get("agent") if isinstance(m, dict) else None
         tid = str(a.get("id") or "") if isinstance(a, dict) else ""
         if m.get("kind") != "agent" or not TASK_ID.match(tid):
@@ -1273,11 +1863,11 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
                 continue
             st2, blob = http("GET", task_file_url(base, tid, rel), key, timeout=120, raw=True)
             if st2 == 200:
-                atomic_write(out_dir / rel, blob, 0o600)
+                pwrite(out_dir / rel, blob, 0o600)
                 # new: false is a file carried in unchanged; the chat page shows only the others
                 files.append(dict({"path": rel, "size": len(blob)}, **({"new": False} if f.get("new") is False else {})))
         # the folder as this run left it: the next run starts from it if the host no longer has it
-        atomic_write(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
+        pwrite(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
         done = True
         if res.get("status") not in ("done", None):
             raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
@@ -1445,12 +2035,12 @@ def push_id(endpoint: str) -> str:
 
 
 def push_list() -> list:
-    v = read_json(PUSH_SUBS, {})
+    v = pread_json(me().push, {})
     return [s for s in (v.get("subs") if isinstance(v, dict) else None) or [] if isinstance(s, dict)]
 
 
 def push_save(subs: list) -> None:
-    atomic_write(PUSH_SUBS, json.dumps({"subs": subs}, ensure_ascii=False, indent=1) + "\n")
+    pwrite(me().push, json.dumps({"subs": subs}, ensure_ascii=False, indent=1) + "\n")
 
 
 def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
@@ -1466,7 +2056,7 @@ def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
     if not ok:
         raise Fail("bad subscription keys")
     pid = push_id(endpoint)
-    with Locked(PUSH_SUBS):
+    with Locked(me().push):
         subs = [s for s in push_list() if s.get("id") != pid]
         old = next((s for s in push_list() if s.get("id") == pid), {})
         subs.append({"id": pid, "endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": auth},
@@ -1478,7 +2068,7 @@ def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
 
 
 def push_remove(pid: str) -> bool:
-    with Locked(PUSH_SUBS):
+    with Locked(me().push):
         subs = push_list()
         keep = [s for s in subs if s.get("id") != pid]
         if len(keep) != len(subs):
@@ -1552,7 +2142,7 @@ def run_schedule(sid: str) -> dict:
     started = now()
     update_schedule(sid, last_run=started, last_status="running")
     stamp = dt.datetime.fromtimestamp(started).strftime("%Y%m%d-%H%M%S")
-    out_dir = RESULTS / sid / stamp
+    out_dir = me().results / sid / stamp
     home = is_home_base()
     try:
         base, key = credentials()
@@ -1585,7 +2175,7 @@ def run_schedule(sid: str) -> dict:
     if made:
         text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in made) + "\n"
     try:
-        atomic_write(out_dir / "result.md", text)
+        pwrite(out_dir / "result.md", text)
         if home:
             s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
             cid = save_result_chat(s, r, status, error, model, started, ended)
@@ -1626,15 +2216,15 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
            "sched": {"id": s["id"], "name": s["name"], "when": s["when"], "at": ms(started)}}
     cid = s.get("chat") or ""
     if cid and CHAT_ID.match(cid):
-        with Locked(CHATS / "chats"):
-            cur = read_json(chat_path(cid), None)
+        with Locked(me().chats / "chats"):
+            cur = pread_json(chat_path(cid), None)
             if isinstance(cur, dict) and cid not in chats_deleted():
                 cur["messages"] = list(cur.get("messages") or []) + [ask, reply]
                 # ids a device must have seen before its copy may leave them out (see chat_put)
                 cur["schedIds"] = (list(cur.get("schedIds") or []) + [ask["id"], reply["id"]])[-SCHED_IDS_MAX:]
                 cur["updated"] = max(ms(ended), (cur.get("updated") or 0) + 1)
                 cur["active"] = cur["updated"]
-                atomic_write(chat_path(cid), json.dumps(cur, ensure_ascii=False))
+                pwrite(chat_path(cid), json.dumps(cur, ensure_ascii=False))
                 return cid
         # that chat was deleted: this run and later ones get a chat of their own again
         log("schedule %s: its chat is gone; the result is a new chat" % s["id"])
@@ -1651,19 +2241,19 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
 # ---------------------------------------------------------------------- chats (home base)
 
 def chat_path(cid: str) -> Path:
-    return CHATS / (cid + ".json")
+    return me().chats / (cid + ".json")
 
 
 def chats_deleted() -> dict:
-    return read_json(CHATS / "deleted.json", {})
+    return pread_json(me().chats / "deleted.json", {})
 
 
 def chat_list() -> dict:
     out = []
-    for f in CHATS.glob("*.json"):
+    for f in me().chats.glob("*.json"):
         if f.name == "deleted.json":
             continue
-        c = read_json(f, None)
+        c = pread_json(f, None)
         if isinstance(c, dict):
             out.append({"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
                         "created": c.get("created", 0), "live": c.get("live") or None,
@@ -1675,7 +2265,7 @@ def chat_list() -> dict:
 def chat_get(cid: str) -> Optional[dict]:
     if not CHAT_ID.match(cid):
         raise Fail("bad chat id")
-    return read_json(chat_path(cid), None)
+    return pread_json(chat_path(cid), None)
 
 
 def chat_put(cid: str, conv: dict) -> dict:
@@ -1686,8 +2276,8 @@ def chat_put(cid: str, conv: dict) -> dict:
     if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
         raise Fail("bad chat")
     merged = False
-    with Locked(CHATS / "chats"):
-        cur = read_json(chat_path(cid), None)
+    with Locked(me().chats / "chats"):
+        cur = pread_json(chat_path(cid), None)
         if cur and (cur.get("updated") or 0) > (conv.get("updated") or 0):
             return {"ok": False, "updated": cur.get("updated")}
         gone = chats_deleted()
@@ -1695,7 +2285,7 @@ def chat_put(cid: str, conv: dict) -> dict:
             if (conv.get("updated") or 0) <= gone[cid]:
                 return {"ok": False, "deleted": gone[cid]}
             del gone[cid]
-            atomic_write(CHATS / "deleted.json", json.dumps(gone))
+            pwrite(me().chats / "deleted.json", json.dumps(gone))
         if isinstance(cur, dict):
             seen = set(x for x in conv.get("schedIds") or [] if isinstance(x, str))
             unseen = [x for x in cur.get("schedIds") or [] if isinstance(x, str) and x not in seen]
@@ -1718,14 +2308,14 @@ def chat_put(cid: str, conv: dict) -> dict:
             if any(a is not b for a, b in zip(fixed, msgs)):
                 conv = dict(conv, messages=fixed, updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
                 merged = True
-        atomic_write(chat_path(cid), json.dumps(conv, ensure_ascii=False))
+        pwrite(chat_path(cid), json.dumps(conv, ensure_ascii=False))
     return {"ok": True, "updated": conv.get("updated"), "merged": merged}
 
 
 def chat_delete(cid: str) -> None:
     if not CHAT_ID.match(cid):
         raise Fail("bad chat id")
-    with Locked(CHATS / "chats"):
+    with Locked(me().chats / "chats"):
         try:
             chat_path(cid).unlink()
         except FileNotFoundError:
@@ -1735,7 +2325,7 @@ def chat_delete(cid: str) -> None:
         # tombstones tell other devices to drop their copy; 90 days is plenty
         cutoff = (now() - 90 * 86400) * 1000
         gone = {k: v for k, v in gone.items() if v > cutoff}
-        atomic_write(CHATS / "deleted.json", json.dumps(gone))
+        pwrite(me().chats / "deleted.json", json.dumps(gone))
 
 
 # ---------------------------------------------------------------------- Everything (home base)
@@ -1834,7 +2424,7 @@ def light_chat(f: Path) -> Optional[dict]:
     hit = LIGHT.get(str(f))
     if hit and hit[0] == stamp:
         return hit[1]
-    c = read_json(f, None)
+    c = pread_json(f, None)
     if not isinstance(c, dict) or c.get("id") != f.stem or not c.get("messages"):
         light = None
     else:
@@ -1853,7 +2443,7 @@ def desk_chats() -> list:
     """The chats a request can be filed in: not Everything, not empty, not deleted; pinned first,
     then the most recently active. Light copies (light_chat): read the file for the whole chat."""
     gone, out = chats_deleted(), []
-    for f in CHATS.glob("*.json"):
+    for f in me().chats.glob("*.json"):
         if f.name == "deleted.json" or f.stem == EVERYTHING_ID:
             continue
         c = light_chat(f)
@@ -2108,12 +2698,12 @@ def mem_apply(content: str) -> list:
 
 def everything_change(fn) -> dict:
     """Change the Everything chat (made again if it is missing or was deleted)."""
-    with Locked(CHATS / "chats"):
-        cur = read_json(chat_path(EVERYTHING_ID), None)
+    with Locked(me().chats / "chats"):
+        cur = pread_json(chat_path(EVERYTHING_ID), None)
         gone = chats_deleted()
         if EVERYTHING_ID in gone:
             del gone[EVERYTHING_ID]
-            atomic_write(CHATS / "deleted.json", json.dumps(gone))
+            pwrite(me().chats / "deleted.json", json.dumps(gone))
             cur = None
         t = ms(now())
         if not isinstance(cur, dict):
@@ -2121,7 +2711,7 @@ def everything_change(fn) -> dict:
                    "model": "", "system": "", "created": t, "updated": t, "active": t, "messages": []}
         fn(cur)
         cur["updated"] = max(t, (cur.get("updated") or 0) + 1)
-        atomic_write(chat_path(EVERYTHING_ID), json.dumps(cur, ensure_ascii=False))
+        pwrite(chat_path(EVERYTHING_ID), json.dumps(cur, ensure_ascii=False))
         return cur
 
 
@@ -2149,29 +2739,61 @@ def everything_set(ask: dict, reply: dict) -> None:
 
 def chat_append(cid: str, msgs: list) -> bool:
     """Add messages the home base made to the end of a chat. False when the chat is gone."""
-    with Locked(CHATS / "chats"):
-        cur = read_json(chat_path(cid), None)
+    with Locked(me().chats / "chats"):
+        cur = pread_json(chat_path(cid), None)
         if not isinstance(cur, dict) or cid in chats_deleted():
             return False
         cur["messages"] = list(cur.get("messages") or []) + msgs
         cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
         cur["updated"] = max(ms(now()), (cur.get("updated") or 0) + 1)
         cur["active"] = cur["updated"]
-        atomic_write(chat_path(cid), json.dumps(cur, ensure_ascii=False))
+        pwrite(chat_path(cid), json.dumps(cur, ensure_ascii=False))
         return True
 
 
 def everything_conf() -> dict:
-    return read_json(HB_CONF, {}).get("everything") or {}
+    """This person's Everything settings: whether other agents may ask, the Everything key's hash, and the
+    apps that signed in. The owner's are in homebase.json, someone invited has theirs (sealed) in their
+    folder."""
+    if me().owner:
+        return read_json(HB_CONF, {}).get("everything") or {}
+    return pread_json(me().settings, {}).get("everything") or {}
+
+
+def everything_conf_change(fn):
+    """Change this person's Everything settings under their lock. fn(settings) changes them in place."""
+    path = HB_CONF if me().owner else me().settings
+    with Locked(path):
+        conf = read_json(HB_CONF, {}) if me().owner else pread_json(path, {})
+        e = dict(conf.get("everything") or {})
+        out = fn(e)
+        conf["everything"] = e
+        if me().owner:
+            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        else:
+            pwrite(path, json.dumps(conf, indent=2) + "\n")
+    return out
 
 
 def everything_save(**change) -> dict:
-    with Locked(HB_CONF):
-        conf = read_json(HB_CONF, {})
-        e = dict(conf.get("everything") or {}, **change)
-        conf["everything"] = e
-        atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
-    return e
+    def put(e):
+        e.update(change)
+        return dict(e)
+    return everything_conf_change(put)
+
+
+def everything_key_person(tok: str) -> Optional[Person]:
+    """Whose Everything key this is (each person makes their own), or None."""
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    for p in people_all():
+        with as_person(p):
+            try:
+                k = everything_conf().get("key")
+            except Fail:
+                continue
+        if k and hmac.compare_digest(h, str(k)):
+            return p
+    return None
 
 
 def everything_status() -> dict:
@@ -2227,10 +2849,11 @@ def stop_job(job: str) -> None:
 
 
 class Asks:
-    """Requests to Everything: each one is filed and answered in a thread of its own, at most
-    ASK_PARALLEL at a time, one at a time in any one chat."""
+    """One person's requests to Everything: each one is filed and answered in a thread of its own, at
+    most ASK_PARALLEL at a time, one at a time in any one chat."""
 
-    def __init__(self):
+    def __init__(self, person: Optional[Person] = None):
+        self.person = person or OWNER
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self.slots = threading.Semaphore(ASK_PARALLEL)
@@ -2243,7 +2866,9 @@ class Asks:
             if self.loaded:
                 return
             self.loaded = True
-            for a in read_json(ASKS, []) or []:
+            with as_person(self.person):
+                stored = pread_json(self.person.asks, []) or []
+            for a in stored:
                 if isinstance(a, dict) and ASK_ID.match(str(a.get("id") or "")):
                     self.items[a["id"]] = a
 
@@ -2255,9 +2880,10 @@ class Asks:
         self.items = {a["id"]: a for a in keep}
         try:
             # the messages themselves are in the chats; the file keeps what check_ask answers
-            atomic_write(ASKS, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply", "upload")}
-                                           for a in keep], ensure_ascii=False))
-        except OSError as e:
+            with as_person(self.person):
+                pwrite(self.person.asks, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply", "upload")}
+                                                     for a in keep], ensure_ascii=False))
+        except (OSError, Fail) as e:
             log("everything: could not save the requests: %s" % e)
 
     def recover(self) -> None:
@@ -2279,7 +2905,7 @@ class Asks:
                     m.update(status="error", error=why, ended=ms(now()))
                     m["desk"] = dict(m.get("desk") or {}, stage="done")
         if any(isinstance(m, dict) and m.get("status") == "working"
-               for m in (read_json(chat_path(EVERYTHING_ID), {}) or {}).get("messages") or []):
+               for m in (pread_json(chat_path(EVERYTHING_ID), {}) or {}).get("messages") or []):
             everything_change(fix)
 
     def get(self, aid: str) -> Optional[dict]:
@@ -2345,7 +2971,7 @@ class Asks:
         with self.changed:
             self.items[aid] = a
             self.save()
-        threading.Thread(target=self.run, args=(aid,), daemon=True).start()
+        spawn(self.run, aid)
         return dict(a)
 
     def stage(self, a: dict, **desk) -> None:
@@ -2375,7 +3001,7 @@ class Asks:
                     if not target:
                         raise Fail("no chat is called “%s” (list_chats shows them)" % a["want"])
                 else:
-                    ev = read_json(chat_path(EVERYTHING_ID), {}) or {}
+                    ev = pread_json(chat_path(EVERYTHING_ID), {}) or {}
                     recent = []
                     for m in (ev.get("messages") or [])[-12:]:
                         d = m.get("desk") if isinstance(m, dict) else None
@@ -2389,8 +3015,8 @@ class Asks:
                 self.stage(a, stage="working", chat=where)
                 cid = target["id"] if target else EVERYTHING_ID
                 with self.chat_lock(cid):
-                    conv = read_json(chat_path(cid), None) if target else \
-                        (read_json(chat_path(EVERYTHING_ID), {}) or {})
+                    conv = pread_json(chat_path(cid), None) if target else \
+                        (pread_json(chat_path(EVERYTHING_ID), {}) or {})
                     if not isinstance(conv, dict):
                         raise Fail("the chat “%s” was deleted just now" % chat_title(target))
                     self.stopped(a)
@@ -2523,7 +3149,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
         else:
             tid = v["id"]
-            ASKS_.started_job(a, "agent:" + tid)
+            asks().started_job(a, "agent:" + tid)
             res = wait_task(base, key, tid, now() + (minutes + 30) * 60)
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
@@ -2537,12 +3163,23 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     else:
         sys_plain = chat_system(conv, summary=True)
     out = chat_job(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
-                   conv.get("id") or EVERYTHING_ID, now() + 1800, on_id=lambda j: ASKS_.started_job(a, j))
+                   conv.get("id") or EVERYTHING_ID, now() + 1800, on_id=lambda j: asks().started_job(a, j))
     return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
             "usage": out["usage"], "finish": out["finish"], "memory": memory}
 
 
-ASKS_ = Asks()
+ASKS_BY = {}                        # person id -> their Asks
+ASKS_LOCK = threading.Lock()
+
+
+def asks() -> Asks:
+    """The requests of the person this work is for."""
+    p = me()
+    with ASKS_LOCK:
+        a = ASKS_BY.get(p.id)
+        if a is None:
+            a = ASKS_BY[p.id] = Asks(p)
+        return a
 
 EVERYTHING_RULES = (
     "This is the person's own assistant, \"Everything\", running on their home base. It knows all their chats, "
@@ -2648,9 +3285,10 @@ def everything_list() -> str:
 
 
 def everything_asks(limit: int) -> str:
-    ASKS_.load()
-    with ASKS_.lock:
-        items = [dict(a) for a in sorted(ASKS_.items.values(), key=lambda a: -(a.get("started") or 0))[:limit]]
+    q = asks()
+    q.load()
+    with q.lock:
+        items = [dict(a) for a in sorted(q.items.values(), key=lambda a: -(a.get("started") or 0))[:limit]]
     lines = []
     for a in items:
         t = dt.datetime.fromtimestamp(a.get("started") or 0).strftime("%Y-%m-%d %H:%M")
@@ -2666,7 +3304,7 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 
 
 def everything_file(aid: str, path: str) -> dict:
-    a = ASKS_.get(str(aid or ""))
+    a = asks().get(str(aid or ""))
     if not a or a.get("status") != "done" or not a.get("task"):
         raise Fail("no finished request with that id made files")
     if not any(f.get("path") == path for f in a.get("files") or []) or not safe_rel(path):
@@ -2756,15 +3394,15 @@ class EverythingMCP:
             wait = 45.0
         if name == "ask":
             tools = args.get("tools")
-            a = ASKS_.start(str(args.get("message") or ""), str(args.get("chat") or ""),
-                            tools if isinstance(tools, bool) else None, via, model=str(args.get("model") or ""),
-                            minutes=args.get("max_minutes"), files=args.get("files"),
-                            context=str(args.get("context") or ""))
-            return ask_reply(ASKS_.wait(a["id"], wait))
+            a = asks().start(str(args.get("message") or ""), str(args.get("chat") or ""),
+                             tools if isinstance(tools, bool) else None, via, model=str(args.get("model") or ""),
+                             minutes=args.get("max_minutes"), files=args.get("files"),
+                             context=str(args.get("context") or ""))
+            return ask_reply(asks().wait(a["id"], wait))
         if name == "check_ask":
-            return ask_reply(ASKS_.wait(str(args.get("id") or ""), wait))
+            return ask_reply(asks().wait(str(args.get("id") or ""), wait))
         if name == "cancel_ask":
-            a = ASKS_.cancel(str(args.get("id") or ""), via)
+            a = asks().cancel(str(args.get("id") or ""), via)
             if a and a.get("status") not in ("done", "error"):
                 return {"content": [{"type": "text", "text": "It stops as soon as it can (it may be waiting for "
                                                              "another request). check_ask shows when it has."}]}
@@ -3194,15 +3832,13 @@ class OAuth:
             return True
 
     def apps_change(self, fn):
-        with Locked(HB_CONF):
-            conf = read_json(HB_CONF, {})
-            e = dict(conf.get("everything") or {})
+        """Change the signed-in apps of the person this work is for."""
+        def change(e):
             apps = [g for g in e.get("apps") or [] if isinstance(g, dict) and (g.get("refresh_exp") or 0) > now()]
             out = fn(apps)
             e["apps"] = apps
-            conf["everything"] = e
-            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
-        return out
+            return out
+        return everything_conf_change(change)
 
     def issue(self, app: Optional[str], name: str, client: str) -> dict:
         """New tokens: for a new sign-in (app None), or replacing an app's (a refresh)."""
@@ -3227,25 +3863,42 @@ class OAuth:
         return {"access_token": access, "token_type": "Bearer", "expires_in": OAUTH_ACCESS_S, "scope": OAUTH_SCOPE,
                 "refresh_token": refresh}
 
-    def app_for_access(self, tok: str) -> Optional[dict]:
+    def app_for_access(self, tok: str) -> tuple:
+        """(person, app) an app's access token belongs to, or (None, None)."""
         if not tok.startswith("mtea_"):
-            return None
+            return None, None
         h, t = sha_hex(tok), now()
-        return next((g for g in everything_conf().get("apps") or [] if isinstance(g, dict) and g.get("access")
-                     and hmac.compare_digest(str(g["access"]), h) and (g.get("access_exp") or 0) > t), None)
+        for p in people_all():
+            with as_person(p):
+                try:
+                    apps = everything_conf().get("apps") or []
+                except Fail:
+                    continue
+            g = next((g for g in apps if isinstance(g, dict) and g.get("access")
+                      and hmac.compare_digest(str(g["access"]), h) and (g.get("access_exp") or 0) > t), None)
+            if g:
+                return p, g
+        return None, None
 
-    def app_for_refresh(self, tok: str, client: str) -> Optional[dict]:
+    def app_for_refresh(self, tok: str, client: str) -> tuple:
+        """(person, app) a refresh token belongs to, or (None, None)."""
         if not tok.startswith("mter_"):
-            return None
+            return None, None
         h, t = sha_hex(tok), now()
-        for g in everything_conf().get("apps") or []:
-            if not isinstance(g, dict) or g.get("client") != client:
-                continue
-            if g.get("refresh") and hmac.compare_digest(str(g["refresh"]), h) and (g.get("refresh_exp") or 0) > t:
-                return g
-            if g.get("old_refresh") and hmac.compare_digest(str(g["old_refresh"]), h) and (g.get("old_exp") or 0) > t:
-                return g
-        return None
+        for p in people_all():
+            with as_person(p):
+                try:
+                    apps = everything_conf().get("apps") or []
+                except Fail:
+                    continue
+            for g in apps:
+                if not isinstance(g, dict) or g.get("client") != client:
+                    continue
+                if g.get("refresh") and hmac.compare_digest(str(g["refresh"]), h) and (g.get("refresh_exp") or 0) > t:
+                    return p, g
+                if g.get("old_refresh") and hmac.compare_digest(str(g["old_refresh"]), h) and (g.get("old_exp") or 0) > t:
+                    return p, g
+        return None, None
 
     def sign_out(self, app: str = "") -> int:
         def fn(apps):
@@ -4041,6 +4694,11 @@ BROWSER = Browser()
 
 
 def push_browser_ok(p: dict) -> None:
+    with as_person(OWNER):              # the browser is the owner's
+        push_browser_ok_owner(p)
+
+
+def push_browser_ok_owner(p: dict) -> None:
     subs = push_list()
     if not subs:
         return
@@ -4097,23 +4755,34 @@ class Home:
         self.approver_at = 0.0
 
     def check(self, header: str) -> str:
-        """Returns ok, old, replaced or wrong. "old" is the owner's key sent the way pages and
-        plugins did until the 2026-12-09 update; "replaced" is a key the owner has since replaced
-        (a device that has not heard yet). Both are refused, but not counted as wrong tries."""
+        """Returns ok, old, replaced or wrong (see who)."""
+        return self.who(header)[0]
+
+    def who(self, header: str) -> tuple:
+        """(ok, old, replaced or wrong; the person on ok). "old" is the owner's key sent the way pages
+        and plugins did until the 2026-12-09 update; "replaced" is a key since replaced (a device that
+        has not heard yet). Both are refused, but not counted as wrong tries."""
         tok = header[7:].strip().lower() if header.lower().startswith("bearer ") else ""
         if not tok.isascii():
-            return "wrong"            # compare_digest raises on non-ASCII text (audit H9)
+            return "wrong", None      # compare_digest raises on non-ASCII text (audit H9)
         if tok.startswith("mtr_"):
             tok = home_token(header[7:].strip())
-        if tok and hmac.compare_digest(tok, self.owner):
-            return "ok"
-        if tok and self.next_owner and hmac.compare_digest(tok, self.next_owner):
-            return "ok"
-        if tok and self.legacy and hmac.compare_digest(tok, self.legacy):
-            return "old"
-        if tok and any(hmac.compare_digest(tok, x) for x in self.prev_owners):
-            return "replaced"
-        return "wrong"
+        if not tok:
+            return "wrong", None
+        if hmac.compare_digest(tok, self.owner):
+            return "ok", OWNER
+        if self.next_owner and hmac.compare_digest(tok, self.next_owner):
+            return "ok", OWNER
+        for x in people_list():
+            if hmac.compare_digest(tok, str(x["code"])) or (
+                    x.get("next_code") and hmac.compare_digest(tok, str(x["next_code"]))):
+                return "ok", Person(x["id"], str(x.get("name") or ""))
+        if self.legacy and hmac.compare_digest(tok, self.legacy):
+            return "old", None
+        if any(hmac.compare_digest(tok, x) for x in self.prev_owners) or any(
+                hmac.compare_digest(tok, str(c)) for x in people_list() for c in x.get("prev_codes") or []):
+            return "replaced", None
+        return "wrong", None
 
     def authorized(self, header: str) -> bool:
         return self.check(header) == "ok"
@@ -4139,10 +4808,12 @@ class Home:
                 self.fails.clear()
 
     def start_run(self, sid: str) -> bool:
+        """Run one of this person's schedules now, in the background."""
+        job = (me().id, sid)
         with self.lock:
-            if sid in self.running:
+            if job in self.running:
                 return False
-            self.running.add(sid)
+            self.running.add(job)
 
         def go():
             try:
@@ -4151,8 +4822,8 @@ class Home:
                 log("schedule %s failed: %s" % (sid, e))
             finally:
                 with self.lock:
-                    self.running.discard(sid)
-        threading.Thread(target=go, daemon=True).start()
+                    self.running.discard(job)
+        spawn(go)
         return True
 
     # -- a new key for the owner (they replaced theirs in the chat page) ------------------
@@ -4177,7 +4848,7 @@ class Home:
         """Keys saved on this computer: the OpenCode config's (or MTPLX_KEY), then homebase.key."""
         found = []
         try:
-            found.append(credentials()[1])
+            found.append(credentials(owner=True)[1])
         except Fail:
             pass
         try:
@@ -4193,6 +4864,8 @@ class Home:
     def rekey_start(self, new_key: str) -> dict:
         if not re.match(r"^mtr_[A-Za-z0-9_-]{32,64}$", new_key or ""):
             raise Fail("that is not a new key")
+        if not me().owner:
+            return person_rekey_start(me(), new_key)
         if not self.owner_key():
             raise Fail("this home base does not have your key saved, so it cannot switch to a new one "
                        "by itself: after replacing the key, run the home base installer again with it")
@@ -4203,6 +4876,8 @@ class Home:
         return {"pending": True}
 
     def rekey_cancel(self, why: str = "cancelled") -> None:
+        if not me().owner:
+            return person_rekey_cancel(me(), why)
         self._conf_update({}, drop=("next_owner", "next_at"))
         try:
             HB_NEXT_KEY.unlink()
@@ -4214,6 +4889,12 @@ class Home:
 
     def rekey_confirm(self) -> dict:
         """Switch to the new key once the host shows it replaced this home base's own key."""
+        if not me().owner:
+            return person_rekey_confirm(me())
+        with DEK_LOCK:
+            return self._rekey_confirm()
+
+    def _rekey_confirm(self) -> dict:
         if not self.next_owner:
             raise Fail("no new key is waiting")
         try:
@@ -4237,6 +4918,7 @@ class Home:
             # a valid key, but not one that replaced the owner's: never hand it the home base
             self.rekey_cancel("the new key is not a replacement for this home base's key")
             raise Fail("the host says that key did not replace this home base's key")
+        dek = OWNER.dek()                   # still opened with the old key: wrapped for the new one below
         places = []
         files = [OPENCODE_CONFIG] + sorted((OPENCODE_CONFIG.parent / "plugins").glob("mtplx-*/*.js"))
         for f in files:
@@ -4250,6 +4932,9 @@ class Home:
         if HB_KEY.exists() or not places:
             atomic_write(HB_KEY, new + "\n")
             places.append(HB_KEY.name)
+        if dek:
+            atomic_write(OWNER.dekfile, wrap_dek(dek, new, OWNER.id))
+            _DEKS.pop(OWNER.id, None)
         prev = ([self.owner] + [x for x in self.prev_owners if x != self.owner])[:3]
         conf = self._conf_update({"owner": home_token(new), "auth": 2, "prev_owners": prev},
                                  drop=("next_owner", "next_at"))
@@ -4264,6 +4949,10 @@ class Home:
         return {"done": True, "updated": places}
 
     def rekey_tick(self) -> None:
+        for x in people_list():
+            if x.get("next_code"):
+                with as_person(Person(x["id"], str(x.get("name") or ""))):
+                    person_rekey_tick(me())
         if not self.next_owner:
             return
         t = now()
@@ -4292,11 +4981,19 @@ class Home:
             self.rekey_cancel("the host no longer knows the old key")
 
     def approver_tick(self) -> None:
-        """For an owner who approves key requests: a notification for each new one."""
+        """For someone here who approves key requests: a notification for each new one."""
         t = now()
         if t - self.approver_at < APPROVER_EVERY:
             return
         self.approver_at = t
+        for p in people_all():
+            with as_person(p):
+                try:
+                    self.approver_one()
+                except Exception as e:      # noqa: BLE001 — one person's trouble never stops the others'
+                    log("home base: %s" % e)
+
+    def approver_one(self) -> None:
         subs = push_list()
         if not subs:
             return
@@ -4304,15 +5001,15 @@ class Home:
             base, key = credentials()
         except Fail:
             return
-        st, me = http("GET", base + "/v1/key", key, timeout=15)
-        if st != 200 or not me.get("approver"):
+        st, mine = http("GET", base + "/v1/key", key, timeout=15)
+        if st != 200 or not mine.get("approver"):
             return
         st, v = http("GET", base + "/v1/key-requests", key, timeout=15)
         if st != 200:
             return
         waiting = [r for r in v.get("requests") or [] if isinstance(r, dict) and r.get("status") == "pending"]
-        seen = set(read_json(KEYREQ_SEEN, {}).get("ids") or [])
-        atomic_write(KEYREQ_SEEN, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
+        seen = set(pread_json(me().keyreq_seen, {}).get("ids") or [])
+        pwrite(me().keyreq_seen, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
         for r in waiting:
             if r["id"] in seen:
                 continue
@@ -4331,25 +5028,38 @@ class Home:
     def tick(self) -> None:
         for job in (self.rekey_tick, self.approver_tick):
             try:
-                job()
+                with as_person(OWNER):
+                    job()
             except Exception as e:
                 log("home base: %s" % e)
         t = now()
-        for s in load_schedules():
-            if not s.get("enabled", True) or s.get("last_status") == "running" and s["id"] in self.running:
-                continue
-            try:
-                due = next_due(s["spec"], s.get("last_run") or s.get("created") or t)
-            except (Fail, KeyError):
-                continue
-            if t >= due:
-                self.start_run(s["id"])     # a run missed while down happens once, now
+        for p in people_all():
+            with as_person(p):
+                try:
+                    items = load_schedules()
+                except Exception as e:      # noqa: BLE001 — one person's trouble never stops the others'
+                    log("scheduler: %s" % e)
+                    continue
+                for s in items:
+                    if not s.get("enabled", True) or s.get("last_status") == "running" and (p.id, s["id"]) in self.running:
+                        continue
+                    try:
+                        due = next_due(s["spec"], s.get("last_run") or s.get("created") or t)
+                    except (Fail, KeyError):
+                        continue
+                    if t >= due:
+                        self.start_run(s["id"])     # a run missed while down happens once, now
 
     def scheduler(self) -> None:
         # a run still marked "running" from before a restart did not finish
-        for s in load_schedules():
-            if s.get("last_status") == "running":
-                update_schedule(s["id"], last_status="error", last_error="the home base restarted mid-run")
+        for p in people_all():
+            with as_person(p):
+                try:
+                    for s in load_schedules():
+                        if s.get("last_status") == "running":
+                            update_schedule(s["id"], last_status="error", last_error="the home base restarted mid-run")
+                except Exception as e:      # noqa: BLE001
+                    log("scheduler: %s" % e)
         while True:
             try:
                 self.tick()
@@ -4467,7 +5177,8 @@ def make_handler(home: Home):
                 if parts == ["api", "ping"]:
                     return self.send(200, {"app": "mtplx-home", "version": VERSION})
                 if parts == ["browser", "mcp"]:
-                    return self.browser_mcp(method)
+                    with as_person(OWNER):      # the browser is the owner's
+                        return self.browser_mcp(method)
                 if parts == ["everything", "mcp"]:
                     return self.everything_mcp(method)
                 if parts[:1] in ([".well-known"], ["oauth"]):
@@ -4479,7 +5190,9 @@ def make_handler(home: Home):
                 client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
                 if home.is_locked(client):
                     return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
-                who = home.check(self.headers.get("Authorization", ""))
+                if parts == ["api", "join"] and method == "POST":
+                    return self.join(client)
+                who, person = home.who(self.headers.get("Authorization", ""))
                 if who == "old":
                     return self.send(401, {"error": "update needed: reload the chat page, or run the MTPLX "
                                                     "installer again with --update", "update": True})
@@ -4489,8 +5202,9 @@ def make_handler(home: Home):
                 if who != "ok":
                     if self.headers.get("Authorization"):   # a wrong key; no key at all (scanners) is not a try
                         home.wrong_try(client)
-                    return self.send(401, {"error": "this home base belongs to someone else"})
-                return self.api(method, parts[1:], urllib.parse.parse_qs(u.query))
+                    return self.send(401, {"error": "this home base belongs to someone else", "invite": True})
+                with as_person(person):
+                    return self.api(method, parts[1:], urllib.parse.parse_qs(u.query))
             except Fail as e:
                 return self.send(400, {"error": str(e)})
             except (BrokenPipeError, ConnectionResetError):
@@ -4502,13 +5216,31 @@ def make_handler(home: Home):
                 except OSError:
                     return None
 
+        def join(self, client: str) -> None:
+            """Someone the owner invited joins with the invite code and their own key (see people_join)."""
+            b = self.body()
+            try:
+                p = people_join(str(b.get("invite") or ""), str(b.get("key") or ""), self.server.server_address[1])
+            except Fail as e:
+                home.wrong_try(client)          # invite codes are not to be guessed either
+                return self.send(400, {"error": str(e)})
+            return self.send(200, {"ok": True, "name": p.name})
+
         def api(self, method: str, p: list, q: dict) -> None:
+            mine = me()
             if p == ["info"] and method == "GET":
-                return self.send(200, dict({"app": "mtplx-home", "version": VERSION,
-                                            "features": ["memory", "chats", "schedules", "push", "sched-chat",
-                                                         "everything", "opencode"]
-                                            + (["browser"] if browser_installed() else []),
+                feats = ["memory", "chats", "schedules", "push", "sched-chat", "everything"]
+                if mine.owner:
+                    feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
+                return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
+                                            "person": {"name": mine.name, "owner": mine.owner,
+                                                       "shared": bool(people_list())},
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
+            if p[:1] in (["browser"], ["opencode"], ["people"]) and not mine.owner:
+                # both run as the owner's account here, with the owner's sign-ins
+                return self.send(403, {"error": "only the home base's owner can use that", "owner_only": True})
+            if p[:1] == ["people"]:
+                return self.people(method, p[1:])
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
             if p[:1] == ["chats"]:
@@ -4532,6 +5264,27 @@ def make_handler(home: Home):
                 if p == ["rekey", "cancel"]:
                     home.rekey_cancel()
                     return self.send(200, {"pending": False})
+            return self.send(404, {"error": "not found"})
+
+        def people(self, method: str, p: list) -> None:
+            """The owner's list of the people sharing this home base, and invites."""
+            if p == [] and method == "GET":
+                conf = read_json(HB_CONF, {})
+                return self.send(200, {
+                    "people": [{"id": x["id"], "name": x.get("name") or "", "joined": x.get("joined") or 0}
+                               for x in people_list()],
+                    "invites": [{"name": i.get("name") or "", "expires": i.get("exp") or 0}
+                                for i in conf.get("invites") or [] if isinstance(i, dict) and (i.get("exp") or 0) > now()],
+                    "sealed": OWNER.dekfile.exists(), "max": PEOPLE_MAX})
+            if p == ["invite"] and method == "POST":
+                return self.send(200, people_invite(str(self.body().get("name") or "")))
+            if p == ["invites"] and method == "DELETE":
+                self.body()
+                people_change(lambda conf: conf.pop("invites", None))
+                return self.send(200, {"ok": True})
+            if len(p) == 1 and method == "DELETE":
+                self.body()
+                return self.send(200, {"ok": people_remove(p[0])})
             return self.send(404, {"error": "not found"})
 
         def browser(self, method: str, p: list, q: dict) -> None:
@@ -4665,16 +5418,16 @@ def make_handler(home: Home):
             if p == ["asks"] and method == "POST":
                 b = self.body()
                 tools = b.get("tools")
-                a = ASKS_.start(str(b.get("message") or ""), str(b.get("chat") or ""),
-                                tools if isinstance(tools, bool) else None)
-                return self.send(202, dict(ASKS_.public(a), conv=chat_get(EVERYTHING_ID)))
+                a = asks().start(str(b.get("message") or ""), str(b.get("chat") or ""),
+                                 tools if isinstance(tools, bool) else None)
+                return self.send(202, dict(asks().public(a), conv=chat_get(EVERYTHING_ID)))
             if len(p) == 2 and p[0] == "asks" and method == "GET":
                 try:
                     wait = float((q.get("wait") or ["0"])[0])
                 except ValueError:
                     wait = 0.0
-                a = ASKS_.wait(p[1], min(wait, 25.0)) if ASK_ID.match(p[1]) else None
-                return self.send(200, ASKS_.public(a)) if a else self.send(404, {"error": "no such request"})
+                a = asks().wait(p[1], min(wait, 25.0)) if ASK_ID.match(p[1]) else None
+                return self.send(200, asks().public(a)) if a else self.send(404, {"error": "no such request"})
             return self.send(404, {"error": "not found"})
 
         def opencode(self, method: str, p: list, q: dict) -> None:
@@ -4774,16 +5527,15 @@ def make_handler(home: Home):
             client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
-            e = everything_conf()
             auth = self.headers.get("Authorization", "")
             tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            app = None
-            ok = bool(tok.startswith("mte_") and tok.isascii() and e.get("key")
-                      and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), e["key"]))
-            if not ok and tok.isascii():
-                app = OAUTH.app_for_access(tok)
-            owner = home.check(auth) if not ok and not app and auth else ""
-            ok = ok or owner == "ok"
+            person, app = (everything_key_person(tok) if tok.startswith("mte_") and tok.isascii() else None), None
+            if not person and tok.isascii():
+                person, app = OAUTH.app_for_access(tok)
+            owner = ""
+            if not person and auth:
+                owner, person = home.who(auth)
+            ok = bool(person)
             if not ok and not app:
                 # an app's expired token, or an owner key just replaced, is not a guess
                 if auth and not tok.startswith("mtea_") and owner not in ("old", "replaced"):
@@ -4798,6 +5550,11 @@ def make_handler(home: Home):
                     "error": "this Everything key or sign-in is not valid (make a key in the chat page: Settings > "
                              "Home Base > Everything, or sign in again)"}).encode(), "application/json",
                     {"WWW-Authenticate": hdr})
+            with as_person(person):
+                return self.everything_mcp_for(method, app)
+
+        def everything_mcp_for(self, method: str, app: Optional[dict]) -> None:
+            e = everything_conf()
             if not e.get("agents"):
                 return self.send(403, {"error": "other agents may not ask Everything right now: turn it on in the "
                                                 "chat page (Settings > Home Base > Everything)"})
@@ -4983,20 +5740,23 @@ def make_handler(home: Home):
             if home.is_locked(ip):
                 return self.oauth_page(429, signin_page("Too many tries", (
                     "<h1>Too many wrong keys</h1><p>Wait 15 minutes and try again.</p>")))
-            e = everything_conf()
-            if not e.get("agents"):
-                return self.oauth_page(200, signin_form(client, redirect, params, (
-                    "Other agents may not ask Everything right now. Turn on Let Other Agents Ask in the chat page "
-                    "(Settings > Home Base > Everything), then press Connect again.")))
             key = params.get("key", "").strip()
-            ok = bool(key) and key.isascii() and (home.check("Bearer " + key) == "ok" or bool(
-                key.startswith("mte_") and e.get("key") and hmac.compare_digest(sha_hex(key), e["key"])))
-            if not ok:
+            person = None
+            if key and key.isascii():
+                # whose Everything this signs in to: the person whose mtplx key or Everything key it is
+                person = everything_key_person(key) if key.startswith("mte_") else home.who("Bearer " + key)[1]
+            if not person:
                 home.wrong_try(ip)
                 time.sleep(1.0)
                 return self.oauth_page(200, signin_form(client, redirect, params,
                                                         "That key wasn't accepted. Check it and try again."))
-            code = OAUTH.seal("code", {"c": sha_hex(params["client_id"])[:16], "n": client.get("n") or "",
+            with as_person(person):
+                agents = everything_conf().get("agents")
+            if not agents:
+                return self.oauth_page(200, signin_form(client, redirect, params, (
+                    "Other agents may not ask Everything right now. Turn on Let Other Agents Ask in the chat page "
+                    "(Settings > Home Base > Everything), then press Connect again.")))
+            code = OAUTH.seal("code", {"p": person.id, "c": sha_hex(params["client_id"])[:16], "n": client.get("n") or "",
                                        "r": redirect, "ch": params["code_challenge"], "j": b64u(os.urandom(9)),
                                        "exp": int(now()) + OAUTH_CODE_S})
             log("everything: %s signed in" % (one_line(client.get("n"), 60) or "an app"))
@@ -5031,11 +5791,18 @@ def make_handler(home: Home):
                     return self.oauth_error(400, "invalid_grant", "PKCE verification failed")
                 if not OAUTH.use_code(str(code.get("j")), float(code.get("exp") or 0)):
                     return self.oauth_error(400, "invalid_grant", "the code was already used")
-                out = OAUTH.issue(None, code.get("n") or client.get("n") or "", tag)
+                person = person_by_id(str(code.get("p") or "owner"))
+                if not person:
+                    return self.oauth_error(400, "invalid_grant", "that person is no longer on this home base")
+                with as_person(person):
+                    out = OAUTH.issue(None, code.get("n") or client.get("n") or "", tag)
             elif grant == "refresh_token":
                 rt = form.get("refresh_token", "")
-                g = OAUTH.app_for_refresh(rt, tag) if rt.isascii() else None
-                out = OAUTH.issue(g["id"], "", tag) if g else {}
+                person, g = OAUTH.app_for_refresh(rt, tag) if rt.isascii() else (None, None)
+                out = {}
+                if g:
+                    with as_person(person):
+                        out = OAUTH.issue(g["id"], "", tag)
                 if not out:
                     return self.oauth_error(400, "invalid_grant", "the refresh token is wrong, expired or signed out")
             else:
@@ -5175,10 +5942,18 @@ def serve(port: Optional[int] = None, ready=None) -> None:
             BROWSER.stop()
             os._exit(0)
         signal.signal(signal.SIGTERM, on_term)
-    try:
-        ASKS_.recover()
-    except Exception as e:  # noqa: BLE001 — never keep the home base from starting
-        log("everything: %s" % e)
+    if OWNER.dekfile.exists():
+        try:
+            seal_owner()                # a sealing pass a restart cut off is finished now
+        except Exception as e:  # noqa: BLE001 — never keep the home base from starting
+            log("home base: sealing: %s" % e)
+    for p in people_all():
+        with as_person(p):
+            try:
+                asks().recover()
+            except Exception as e:  # noqa: BLE001 — never keep the home base from starting
+                log("everything: %s" % e)
+    SERVING[0] = True                   # from now on, work that says no person is a bug (see me())
     threading.Thread(target=home.scheduler, daemon=True).start()
     log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
     if ready:
@@ -5411,6 +6186,13 @@ def revoke_old_access(why: str) -> None:
 
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     base, key = credentials()
+    if OWNER.dekfile.exists():
+        try:
+            OWNER.dek()                 # sealed (shared): the files must still open with a key saved here
+        except Fail:
+            raise Fail("this home base's files are sealed with your previous key, which isn't saved here any more. "
+                       "Put the previous key alone in %s and run this again (the files then switch to the new key), "
+                       "or replace keys from the chat page next time (Settings > Key > Replace my key)" % HB_KEY)
     conf = read_json(HB_CONF, {})
     if conf.get("owner") and conf.get("owner") not in (home_token(key), host_hash(key)):
         revoke_old_access("set up again with a different key")
@@ -5656,6 +6438,29 @@ def main(argv: list) -> int:
         if sub == "stop":
             home_stop()
             return 0
+        if sub == "people":
+            ps = people_list()
+            for x in ps:
+                print("%s  %s (joined %s)" % (x["id"], x.get("name") or "?",
+                                              dt.datetime.fromtimestamp(x.get("joined") or 0).strftime("%Y-%m-%d")))
+            print("%s" % ("Shared with %d %s; everyone's files are sealed." % (len(ps), "person" if len(ps) == 1 else "people")
+                          if ps else "Only you use this home base. `home invite NAME` lets someone else join."))
+            return 0
+        if sub == "invite":
+            if len(rest) < 2:
+                raise Fail("usage: home invite NAME")
+            v = people_invite(" ".join(rest[1:]))
+            print("Invite for %s (works once, for 24 hours): %s" % (v["name"], v["invite"]))
+            print("They open the chat page, sign in with their own key, and enter this home base's address "
+                  "and the invite under Settings > Home Base.")
+            return 0
+        if sub == "remove":
+            if len(rest) != 2:
+                raise Fail("usage: home remove ID (see home people)")
+            if not people_remove(rest[1]):
+                raise Fail("no one with that id shares this home base")
+            print("Removed, with all of their files.")
+            return 0
         if sub == "tailscale":      # for the Windows installer: home tailscale <tailscale command> <port>
             if len(rest) != 3 or not rest[2].isdigit():
                 raise Fail("usage: home tailscale <path to tailscale> <port>")
@@ -5675,7 +6480,7 @@ def main(argv: list) -> int:
             print("Home base on 127.0.0.1:%d: %s. Data in %s." % (conf["port"], "running" if up else "NOT running",
                                                                   HOME))
             return 0
-        raise Fail("usage: home setup | serve | use URL|off | status | stop")
+        raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID")
     if cmd == "check":
         print(check_key())
         return 0
@@ -5823,7 +6628,8 @@ def selftest() -> int:
             self.wfile.write(data)
 
         def authed(self):
-            return self.headers.get("Authorization") == "Bearer " + KEY
+            a = self.headers.get("Authorization") or ""
+            return a == "Bearer " + KEY or a[7:] in seen.get("other_keys", ())     # other_keys: people sharing it
 
         def do_GET(self):
             p = self.path.split("?")[0]
@@ -5883,6 +6689,7 @@ def selftest() -> int:
             if not self.authed():
                 return self.reply(401, {"error": "no"})
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            seen.setdefault("by", []).append((self.path, (self.headers.get("Authorization") or "")[7:]))
             if self.path == "/v1/chat/jobs":
                 seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
                 return self.reply(202, {"id": "cj1"})
@@ -6585,12 +7392,12 @@ def selftest() -> int:
         box["home"].fails.clear()
 
         cut = "ask_" + "0" * 15 + "1"
-        ASKS_.items[cut] = {"id": cut, "status": "working", "started": now()}
+        asks().items[cut] = {"id": cut, "status": "working", "started": now()}
         everything_add([{"id": "u-cut", "role": "user", "content": "x"},
                         {"id": "r-cut", "role": "assistant", "status": "working", "desk": {"ask": cut}}])
-        ASKS_.recover()
+        asks().recover()
         e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
-        ok(ASKS_.get(cut)["status"] == "error" and e["messages"][-1]["status"] == "error",
+        ok(asks().get(cut)["status"] == "error" and e["messages"][-1]["status"] == "error",
            "everything: a request cut off by a restart ends as an error")
         http("DELETE", hb + "/api/chats/" + EVERYTHING_ID, H)
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Back again", "tools": False})
@@ -7131,6 +7938,169 @@ def selftest() -> int:
         finally:
             globals()["push_list"], globals()["push_to"] = real
 
+        # --- sharing: someone the owner invited has their own things, sealed with their own key
+        try:
+            seal_lib()
+            can_seal = True
+        except Fail:
+            can_seal = False
+        if not can_seal:
+            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Grace"})
+            ok(st == 400 and "installer" in v["error"], "sharing: refused without the cryptography package")
+            print("selftest: sharing checks skipped (no cryptography package; set MTPLX_PYLIB)")
+        else:
+            box["home"].fails.clear()
+            GK, GK2 = "mtr_grace_key_0123456789abcdef", "mtr_" + "G" * 40
+            G, G2 = home_token(GK), home_token(GK2)
+            seen["other_keys"] = {GK}
+
+            def everywhere(word: bytes) -> list:
+                """Files under the test folder that hold `word` as plain text."""
+                return [str(f) for f in tmp.rglob("*") if f.is_file() and word in f.read_bytes()]
+            ok(http("POST", hb + "/api/memory/save", H, {"fact": "owner fact zebra"})[0] == 200
+               and http("POST", hb + "/api/memory/save", H, {"fact": "bed 2 walrus", "note": "Garden secret"})[0] == 200,
+               "sharing: the owner's memory before")
+            OC = {"id": "ownerchat01", "title": "Owner chat", "created": 1, "updated": 5,
+                  "messages": [{"id": "m1", "role": "user", "content": "owner chat narwhal"}]}
+            ok(http("PUT", hb + "/api/chats/ownerchat01", H, OC)[0] == 200, "sharing: an owner's chat")
+            ok(everywhere(b"zebra") and everywhere(b"narwhal") and not OWNER.dekfile.exists(),
+               "sharing: before anyone joins, the owner's files are plain, as they always were")
+            ok(http("GET", hb + "/api/people", H)[1] == {"people": [], "invites": [], "sealed": False, "max": PEOPLE_MAX},
+               "sharing: nobody else yet")
+            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Grace"})
+            INV = v.get("invite", "")
+            ok(st == 200 and INV.startswith("mti_") and v["name"] == "Grace" and INV not in json.dumps(read_json(HB_CONF, {})),
+               "sharing: an invite, kept only as its hash")
+            ok(http("POST", hb + "/api/people/invite", H, {"name": ""})[0] == 400, "sharing: an invite needs a name")
+            join = lambda inv, key, xf="198.51.100.40": http("POST", hb + "/api/join", "", {"invite": inv, "key": key},
+                                                             headers={"X-Forwarded-For": xf})
+            ok(join("mti_" + "x" * 24, GK)[0] == 400, "sharing: a made-up invite is refused")
+            st, v = join(INV, "mtr_not_known_by_the_host_00")
+            ok(st == 400 and "did not accept" in v["error"], "sharing: a key the host doesn't take is refused")
+            st, v = join(INV, KEY)
+            ok(st == 400 and "already has a place" in v["error"], "sharing: the owner's own key can't join twice")
+            ok(not OWNER.dekfile.exists(), "sharing: nothing is sealed until someone joins")
+            st, v = join(INV, GK)
+            ok(st == 200 and v == {"ok": True, "name": "Grace"}, "sharing: Grace joins with the invite and her key")
+            ok(join(INV, GK)[0] == 400, "sharing: an invite works once")
+            box["home"].fails.clear()
+            ps = http("GET", hb + "/api/people", H)[1]
+            gid = ps["people"][0]["id"] if ps["people"] else ""
+            GR = Person(gid, "Grace")
+            ok(PERSON_ID.match(gid) and ps["sealed"] and ps["invites"] == [] and GR.root.is_dir()
+               and read_text(GR.keyfile).strip() == GK and (WINDOWS or GR.keyfile.stat().st_mode & 0o077 == 0),
+               "sharing: her place, with her key (readable by this account only)")
+            ok(OWNER.dekfile.exists() and not everywhere(b"zebra") and not everywhere(b"walrus")
+               and not everywhere(b"narwhal") and PROFILE.read_bytes().startswith(SEAL_MAGIC),
+               "sharing: once shared, the owner's memory and chats are sealed on disk")
+            ok(not (NOTES / "garden-secret.md").exists() and any(SEALED_NOTE.match(f.name) for f in NOTES.glob("*.md")),
+               "sharing: a note's name is sealed too")
+            ok(read_json(STATE, {}).get("homeBase") == "http://127.0.0.1:%d" % box["port"],
+               "sharing: OpenCode's memory plugin on this computer asks the home base now")
+            m = http("GET", hb + "/api/memory", H)[1]
+            gs = [n for n in m["notes"] if n["title"] == "Garden secret"]
+            ok("zebra" in m["profile"] and len(gs) == 1 and "walrus" in gs[0]["text"],
+               "sharing: the owner still reads their memory: %s" % json.dumps(m)[:300])
+            ok(http("GET", hb + "/api/chats/ownerchat01", H)[1].get("title") == "Owner chat",
+               "sharing: and their chats")
+
+            st, v = http("GET", hb + "/api/info", G)
+            ok(st == 200 and v["person"] == {"name": "Grace", "owner": False, "shared": True}
+               and "opencode" not in v["features"] and "browser" not in v["features"] and "people" not in v["features"]
+               and "everything" in v["features"], "sharing: Grace's key opens it, for her")
+            ok(http("GET", hb + "/api/info", GK)[0] == 200, "sharing: her raw key works too")
+            ok(http("GET", hb + "/api/memory", G)[1] == {"profile": "", "notes": []}, "sharing: none of the owner's memory")
+            ok(all(c["id"] != "ownerchat01" for c in http("GET", hb + "/api/chats", G)[1]["chats"])
+               and http("GET", hb + "/api/chats/ownerchat01", G)[0] == 404, "sharing: none of the owner's chats")
+            ok(http("POST", hb + "/api/memory/save", G, {"fact": "likes otters"})[0] == 200
+               and "otters" in http("GET", hb + "/api/memory", G)[1]["profile"]
+               and "otters" not in http("GET", hb + "/api/memory", H)[1]["profile"], "sharing: her memory is hers")
+            GC = {"id": "gracechat01", "title": "Grace chat", "created": 1, "updated": 5,
+                  "messages": [{"id": "g1", "role": "user", "content": "grace chat badger"}]}
+            ok(http("PUT", hb + "/api/chats/gracechat01", G, GC)[0] == 200
+               and http("GET", hb + "/api/chats/gracechat01", G)[1].get("title") == "Grace chat"
+               and http("GET", hb + "/api/chats/gracechat01", H)[0] == 404
+               and all(c["id"] != "gracechat01" for c in http("GET", hb + "/api/chats", H)[1]["chats"]),
+               "sharing: her chats are hers")
+            ok(not everywhere(b"otters") and not everywhere(b"badger") and (GR.chats / "gracechat01.json").exists()
+               and read_bytes(GR.chats / "gracechat01.json").startswith(SEAL_MAGIC), "sharing: her files are sealed")
+            saved = read_bytes(PROFILE)
+            shutil.copy(GR.profile, PROFILE)    # her sealed profile put in the owner's place
+            st, v = http("GET", hb + "/api/memory", H)
+            ok(st != 200 and "otters" not in json.dumps(v), "sharing: a sealed file moved to someone else's place won't open")
+            atomic_write(PROFILE, saved)
+            for route in ("/api/opencode", "/api/browser", "/api/people"):
+                st, v = http("GET", hb + route, G)
+                ok(st == 403 and v.get("owner_only"), "sharing: %s is the owner's only" % route)
+            ok(http("POST", hb + "/api/people/invite", G, {"name": "Eve"})[0] == 403, "sharing: only the owner invites")
+
+            n_by = len(seen.get("by", []))
+            st, s3 = http("POST", hb + "/api/schedules", G, {"when": "daily 08:00", "task": "Grace's brief", "name": "Grace brief"})
+            ok(st == 200 and all(x["id"] != s3["id"] for x in http("GET", hb + "/api/schedules", H)[1]["schedules"]),
+               "sharing: her schedules are hers")
+            http("POST", hb + "/api/schedules/%s/run" % s3["id"], G)
+            wait_for(lambda: any(c.get("scheduled") for c in http("GET", hb + "/api/chats", G)[1]["chats"]))
+            ran = [k for path, k in seen.get("by", [])[n_by:] if path == "/v1/chat/jobs"]
+            ok(ran == [GK], "sharing: her schedule ran on the host with her key: %s" % ran)
+            ok(all(c.get("scheduled", {}) is None or (c.get("scheduled") or {}).get("id") != s3["id"]
+                   for c in http("GET", hb + "/api/chats", H)[1]["chats"]), "sharing: its result went to her chats only")
+            ok(not everywhere(b"Grace's brief"), "sharing: her schedule is sealed on disk")
+
+            st, v = http("POST", hb + "/api/everything/key", G)
+            GEK = v.get("new_key", "")
+            http("PUT", hb + "/api/everything", G, {"agents": True})
+            ok(GEK.startswith("mte_") and EK != GEK, "sharing: her own Everything key")
+            txt, bad = etool("list_chats", {}, GEK, "")
+            ok(not bad and "Grace chat" in txt and "Owner chat" not in txt, "sharing: her Everything sees only her chats")
+            txt, bad = etool("list_chats", {}, GK, "")
+            ok(not bad and "Grace chat" in txt and "Owner chat" not in txt, "sharing: so does her own key there")
+
+            dev = {"endpoint": "http://127.0.0.1:9/push/grace", "keys": {"p256dh": b64u(b"\x04" + os.urandom(64)),
+                                                                          "auth": b64u(os.urandom(16))}}
+            ok(http("POST", hb + "/api/push/subscribe", G, {"subscription": dev, "label": "Grace's phone"})[0] == 200
+               and len(http("GET", hb + "/api/push", G)[1]["devices"]) == 1
+               and all(d["label"] != "Grace's phone" for d in http("GET", hb + "/api/push", H)[1]["devices"]),
+               "sharing: her notification devices are hers")
+
+            box["noone"] = None
+
+            def stray():
+                try:
+                    me()
+                    box["noone"] = "ran as someone"
+                except RuntimeError:
+                    box["noone"] = "stopped"
+            th = threading.Thread(target=stray)
+            th.start()
+            th.join()
+            ok(box["noone"] == "stopped", "sharing: a thread that says no person stops, never uses the owner's files")
+
+            # she replaces her key in the chat page
+            ok(http("POST", hb + "/api/rekey", G, {"key": GK2})[0] == 200 and http("GET", hb + "/api/info", G2)[0] == 200,
+               "sharing: her key swap starts; both her codes open it meanwhile")
+            st, v = http("POST", hb + "/api/rekey/confirm", G2)
+            ok(st == 400 and http("GET", hb + "/api/info", G)[0] == 200, "sharing: nothing changes before the host has it")
+            seen.setdefault("new_keys", set()).add(GK2)
+            seen.setdefault("replaced", set()).add(host_hash(GK))
+            seen["other_keys"].add(GK2)
+            st, v = http("POST", hb + "/api/rekey/confirm", G2)
+            ok(st == 200 and v["done"] and read_text(GR.keyfile).strip() == GK2, "sharing: her new key is saved: %s" % v)
+            st, v = http("GET", hb + "/api/info", G)
+            ok(st == 401 and v.get("replaced") and "otters" in http("GET", hb + "/api/memory", G2)[1]["profile"]
+               and http("GET", hb + "/api/chats/gracechat01", G2)[0] == 200,
+               "sharing: her old code is told it was replaced; her sealed files open with the new key")
+            ok(not http("GET", hb + "/api/push", G2)[1]["devices"] and not http("GET", hb + "/api/everything", G2)[1]["key"],
+               "sharing: her old key's Everything key and devices are cleared")
+            ok(not everywhere(GK2.encode()[4:]) or everywhere(GK2.encode()) == [str(GR.keyfile)],
+               "sharing: her key is only in her key file")
+
+            ok(http("DELETE", hb + "/api/people/" + gid, G2)[0] == 403, "sharing: she can't remove anyone")
+            ok(http("DELETE", hb + "/api/people/" + gid, H)[1]["ok"] and not GR.root.exists()
+               and http("GET", hb + "/api/info", G2)[0] == 401 and http("GET", hb + "/api/people", H)[1]["people"] == [],
+               "sharing: the owner removes her: her place and every file of hers are gone")
+            ok("zebra" in http("GET", hb + "/api/memory", H)[1]["profile"], "sharing: the owner's stay, sealed")
+            box["home"].fails.clear()
+
         # --- a new key for the owner (replaced in the chat page): swapped in everywhere
         NEW = "mtr_" + "N" * 40
         H2 = home_token(NEW)
@@ -7170,6 +8140,9 @@ def selftest() -> int:
         c = read_json(HB_CONF, {})
         ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists()
            and c.get("prev_owners") == [H], "rekey: saved")
+        if OWNER.dekfile.exists():
+            ok("zebra" in http("GET", hb + "/api/memory", H2)[1]["profile"] and unwrap_dek(read_bytes(OWNER.dekfile), NEW, "owner"),
+               "rekey: the owner's sealed files now open with the new key")
         ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list()
            and not (c.get("everything") or {}).get("key") and not (c.get("everything") or {}).get("agents")
            and not (c.get("everything") or {}).get("apps") and not (c.get("opencode") or {}).get("on"),
