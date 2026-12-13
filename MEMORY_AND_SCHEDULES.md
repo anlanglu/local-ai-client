@@ -368,6 +368,22 @@ First, chat page → Settings → **Home Base** → **Everything** → turn on *
 This one connector does everything the mtplx host connector (`…/tasks/mcp`) did, and more: you can
 remove that one. The host connector stays for people without a home base.
 
+**OpenCode** already holds your mtplx key (it is how it reaches the host), and Everything takes that
+key too, so there is no new key to make. In `~/.config/opencode/opencode.jsonc`, add this next to
+the `comfyui` entry the installer put under `mcp` → `servers`, then restart OpenCode:
+
+```jsonc
+"everything": {
+  "type": "remote",
+  "url": "https://<your home base>.ts.net/everything/mcp",
+  "oauth": false,
+  "headers": { "Authorization": "Bearer mtr_..." }
+}
+```
+
+On the home base computer itself, `http://127.0.0.1:8765/everything/mcp` works too. Replacing your
+mtplx key updates it there by itself; on your other computers, put the new key in this entry too.
+
 **Claude Code, Codex and others:**
 
 1. Press **Make a Key**. The page shows a command with the key in it, once. Run it where Claude
@@ -381,7 +397,7 @@ remove that one. The host connector stays for people without a home base.
 
    Other agents: a streamable-HTTP MCP server at `https://<your home base>.ts.net/everything/mcp`,
    with the header `Authorization: Bearer mte_...`.
-3. Ask in plain words, for example: *"Ask Everything to add today's 5 km run to my health log."*
+2. Ask in plain words, for example: *"Ask Everything to add today's 5 km run to my health log."*
 
 | Tool | What it does |
 |---|---|
@@ -402,7 +418,8 @@ Good to know:
   and carry on from it. If you'd rather keep something out of a topic chat, ask the agent to send it
   with `chat: "Everything"`.
 - The key (`mte_…`) opens only this, and the home base keeps only a fingerprint of it. **Make a New
-  Key** stops the old one. Apps that signed in are listed under the switch, each with **Sign Out**;
+  Key** stops the old one. Your own mtplx key opens Everything too: it already opens everything
+  on your home base, so that adds nothing new. Apps that signed in are listed under the switch, each with **Sign Out**;
   their tokens last a day and renew themselves for up to 90 days of disuse. Turning the switch off
   refuses every agent and app at once. Replacing your mtplx key clears the key and every sign-in.
 - Agents reach your home base the way your phone does: on your tailnet, or from anywhere if your
@@ -473,11 +490,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 268 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 270 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 250.
+  it skips the notification checks and runs 252.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

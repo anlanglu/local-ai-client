@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-13-0115
+    Version: 2026-12-13-0146
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0115"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0146"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2821,8 +2821,9 @@ class EverythingMCP:
                 with self.lock:
                     if len(self.sessions) > 500:
                         self.sessions.clear()
-                    info = params.get("clientInfo")
-                    self.sessions[new] = agent_name(info) if (info or not app) else app
+                    # an app that signed in goes by the name it signed in with: claude.ai's connector
+                    # reaches here from claude.ai, Claude Duet and others, which name themselves variously
+                    self.sessions[new] = app or agent_name(params.get("clientInfo"))
                 res = {"protocolVersion": v if v in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
                        else "2025-06-18",
                        "capabilities": {"tools": {}}, "instructions": EVERYTHING_RULES,
@@ -2833,7 +2834,7 @@ class EverythingMCP:
                 res = {"tools": everything_tools()}
             elif method == "tools/call":
                 with self.lock:
-                    via = self.sessions.get(session) or app or "an AI agent"
+                    via = app or self.sessions.get(session) or "an AI agent"
                 res = self.call(str(params.get("name") or ""), params.get("arguments") or {}, via)
             elif method in ("resources/list", "resources/templates/list", "prompts/list"):
                 res = {method.split("/")[0] if method != "resources/templates/list" else "resourceTemplates": []}
@@ -4454,7 +4455,8 @@ def make_handler(home: Home):
             return self.send(404, {"error": "not found"})
 
         def everything_mcp(self, method: str) -> None:
-            """Everything as an MCP server for the owner's other AI agents, opened with an Everything key."""
+            """Everything as an MCP server for the owner's other AI agents, opened with an Everything key, an
+            app's sign-in, or the owner's own mtplx key (OpenCode on their computers already holds it)."""
             client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
@@ -4466,8 +4468,11 @@ def make_handler(home: Home):
                       and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), e["key"]))
             if not ok and tok.isascii():
                 app = OAUTH.app_for_access(tok)
+            owner = home.check(auth) if not ok and not app and auth else ""
+            ok = ok or owner == "ok"
             if not ok and not app:
-                if auth and not tok.startswith("mtea_"):    # an app's expired token is not a guess
+                # an app's expired token, or an owner key just replaced, is not a guess
+                if auth and not tok.startswith("mtea_") and owner not in ("old", "replaced"):
                     home.wrong_try(client)
                 base = self.public_base()
                 hdr = 'Bearer scope="%s"' % OAUTH_SCOPE
@@ -6013,8 +6018,9 @@ def selftest() -> int:
             return http("POST", hb + "/everything/mcp", key, body, headers={"Mcp-Session-Id": sid} if sid else None)
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code", "version": "2"}}}
-        ok(emcp(init, "")[0] == 401 and emcp(init, H)[0] == 401 and emcp(init, KEY)[0] == 401,
-           "everything mcp: only an Everything key opens it")
+        ok(emcp(init, "")[0] == 401 and emcp(init, "mtr_not_the_owner_key_00")[0] == 401
+           and emcp(init, KEY)[0] == 403, "everything mcp: no key or a wrong one is refused; the owner's key is off "
+                                          "with the switch")
         box["home"].fails.clear()
         st, v = http("POST", hb + "/api/everything/key", H)
         EK = v["new_key"]
@@ -6054,6 +6060,17 @@ def selftest() -> int:
         ok(v["result"]["isError"], "everything mcp: check_ask, unknown id")
         ok(emcp(init, "mte_wrong_key_000000")[0] == 401 and box["home"].fails, "everything mcp: a wrong key is a wrong try")
         box["home"].fails.clear()
+        oinit = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "opencode", "version": "2"}}}
+        rq = urllib.request.Request(hb + "/everything/mcp", data=json.dumps(oinit).encode(), method="POST",
+                                    headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+        with urllib.request.urlopen(rq) as r:
+            osid = r.headers["Mcp-Session-Id"]
+        st, v = emcp({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ask", "arguments": {
+            "message": "Water the basil?", "chat": "Garden plan", "wait_seconds": 20}}}, KEY, osid)
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok(st == 200 and not v["result"]["isError"] and g["messages"][-2]["desk"]["via"] == "OpenCode",
+           "everything mcp: the owner's own mtplx key opens it too (OpenCode already holds it)")
 
         # what the host's task server offers, through Everything: files, context, model, time limit, stop
         def etool(name, args, key=None, sid_=None):
@@ -6175,6 +6192,15 @@ def selftest() -> int:
                          t1["access_token"], csid)
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(not bad and g["messages"][-2]["desk"]["via"] == "Claude", "everything sign-in: claude.ai asks, shown as Claude")
+        rq = urllib.request.Request(hb + "/everything/mcp", data=json.dumps(init).encode(), method="POST",
+                                    headers={"Authorization": "Bearer " + t1["access_token"],
+                                             "Content-Type": "application/json"})
+        with urllib.request.urlopen(rq) as r:
+            dsid = r.headers["Mcp-Session-Id"]
+        etool("ask", {"message": "Frost tomorrow?", "chat": "Garden plan", "wait_seconds": 20}, t1["access_token"], dsid)
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok(g["messages"][-2]["desk"]["via"] == "Claude",
+           "everything sign-in: an app that calls itself Claude Code (Claude Duet does) still shows as Claude")
         apps = http("GET", hb + "/api/everything", H)[1]["apps"]
         ok(len(apps) == 1 and apps[0]["app"] == "Claude", "everything sign-in: the page lists the app")
         st, t2 = tok({"grant_type": "refresh_token", "client_id": cid, "refresh_token": t1["refresh_token"]})
