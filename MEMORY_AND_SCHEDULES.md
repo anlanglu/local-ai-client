@@ -433,12 +433,17 @@ If OpenCode runs on your home base computer, the chat page can show and drive it
 your phone or anywhere else the chat page reaches your home base:
 
 1. Chat page → Settings → **Home Base** → **OpenCode** → turn on **Control OpenCode From Here**.
-2. The chat list gets an **OpenCode** group under Everything: your sessions, newest first, each
-   with its project, "Working" while it runs and **Needs your OK** when it waits for you.
+2. The chat list gets an **OpenCode** group under Everything: **New Session**, then your sessions,
+   newest first, each with its project, "Working" while it runs, and **Needs your OK** or **Has a
+   question** when it waits for you.
 3. Open one to read it. What you type goes straight into that session, as if typed in OpenCode on
-   that computer, and OpenCode there shows it too. While it works, **Stop** interrupts it, and a
-   message steers it. A command it wants to run shows above the message box with **Allow Once**,
-   **Always Allow** and **Deny**.
+   that computer, and OpenCode there shows it too; **＋** adds pictures. While it works, **Stop**
+   interrupts it, and a message steers it. A command it wants to run shows above the message box
+   with **Allow Once**, **Always Allow** and **Deny**. When it asks you something (its question
+   tool), the choices show under the messages: pick or type your answers and press **Send
+   Answers**; **Dismiss** leaves them unanswered, and OpenCode stops that run.
+4. **New Session** starts one: pick one of OpenCode's projects (the folders it has worked in on
+   that computer), then type the first message.
 
 Good to know:
 
@@ -447,10 +452,12 @@ Good to know:
   the address and password it keeps in `~/.local/state/opencode/service.json`).
 - With it on, anyone with your mtplx key can drive OpenCode, which can run commands on your home
   base computer. It is off until you turn it on, and replacing your mtplx key turns it off.
-- Sessions stay in OpenCode: the chat page shows the last 80 messages of one and saves nothing.
-  OpenCode's background service has to be running on that computer: after a restart, open
+- Sessions stay in OpenCode: the chat page saves nothing. A session opens on its newest 80
+  messages; **Show Earlier Messages** loads the ones before them.
+- OpenCode's background service has to be running on that computer: after a restart, open
   OpenCode there once, or run `opencode service start`.
-- New sessions are started in OpenCode itself, for now.
+- Pictures go to the model the session uses; a model that reads text only tells you it can't see
+  them.
 
 ## Your key, and a new one
 
@@ -516,11 +523,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 283 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 291 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 265.
+  it skips the notification checks and runs 273.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

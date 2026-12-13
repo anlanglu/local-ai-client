@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-13-0310
+# Version: 2026-12-13-0339
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-13-0310"
+HOMEBASE_INSTALLER_VERSION="2026-12-13-0339"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -2772,6 +2772,12 @@ OC_TEXT_MAX = 20000
 OC_OUTPUT_MAX = 2000                # a tool's output, as the page shows it
 OC_SID = re.compile(r"^ses[A-Za-z0-9_-]{4,80}$")
 OC_PID = re.compile(r"^per[A-Za-z0-9_-]{4,80}$")
+OC_FID = re.compile(r"^frm_[A-Za-z0-9_-]{4,80}$")
+OC_MID = re.compile(r"^msg_[A-Za-z0-9_-]{4,80}$")
+OC_IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+OC_IMAGES_MAX = 8                   # pictures with one message
+OC_IMAGES_BYTES = 20 << 20          # OpenCode takes 20 MB per file
+OC_ANSWER_MAX = 20000               # an answer to OpenCode's questions, as JSON
 OC_WAIT_MAX = 25
 OC_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))     # never through a proxy
 
@@ -2852,14 +2858,16 @@ def oc_sessions() -> list:
             continue
         d = str((s.get("location") or {}).get("directory") or "")
         t = s.get("time") or {}
-        waiting = 0
-        if s["id"] in active:           # only a running session can be waiting for an OK
+        waiting = asking = 0
+        if s["id"] in active:           # only a running session can be waiting for an OK or an answer
             st, p = oc("GET", "/api/session/%s/permission" % s["id"], timeout=10)
             waiting = len((p or {}).get("data") or []) if st == 200 else 0
+            st, f = oc("GET", "/api/session/%s/form" % s["id"], timeout=10)
+            asking = len((f or {}).get("data") or []) if st == 200 else 0
         out.append({"id": s["id"], "title": one_line(s.get("title"), 120) or "Untitled",
                     "directory": d, "project": os.path.basename(d.rstrip("/")) or d,
                     "updated": t.get("updated") or t.get("created") or 0, "busy": s["id"] in active,
-                    "waiting": waiting, "outcome": s.get("outcome") or ""})
+                    "waiting": waiting, "asking": asking, "outcome": s.get("outcome") or ""})
     return out
 
 
@@ -2884,7 +2892,11 @@ def oc_message(m: dict) -> dict:
     t, tm = m.get("type"), m.get("time") or {}
     out = {"id": str(m.get("id") or ""), "time": tm.get("created") or 0}
     if t == "user":
-        return dict(out, role="user", text=str(m.get("text") or (m.get("payload") or {}).get("text") or ""))
+        files = m.get("files") or (m.get("payload") or {}).get("files") or []
+        return dict(out, role="user", text=str(m.get("text") or (m.get("payload") or {}).get("text") or ""),
+                    files=[{"n": i, "name": one_line(f.get("name"), 120) or "file", "mime": str(f.get("mime") or ""),
+                            "image": str(f.get("mime") or "") in OC_IMAGE_TYPES and bool(f.get("data"))}
+                           for i, f in enumerate(files) if isinstance(f, dict)][:20])
     if t == "assistant":
         parts = []
         for p in m.get("content") or []:
@@ -2910,13 +2922,45 @@ def oc_message(m: dict) -> dict:
     return dict(out, role="note", text=str(t or "event"))
 
 
+def oc_field(f: dict) -> dict:
+    """A question in one of OpenCode's forms (its question tool asks through them)."""
+    t = str(f.get("type") or "string")
+    out = {"key": str(f.get("key") or ""), "type": t, "title": one_line(f.get("title"), 120),
+           "description": str(f.get("description") or "")[:2000], "required": bool(f.get("required")),
+           "custom": bool(f.get("custom")), "placeholder": one_line(f.get("placeholder"), 120)}
+    if isinstance(f.get("options"), list):
+        out["options"] = [{"value": str(o.get("value") or ""), "label": one_line(o.get("label") or o.get("value"), 120),
+                           "description": one_line(o.get("description"), 300)}
+                          for o in f["options"] if isinstance(o, dict)][:30]
+    if "default" in f:
+        out["default"] = f["default"]
+    if t == "external":
+        out["url"] = str(f.get("url") or "")
+    return out
+
+
+def oc_forms(sid: str) -> list:
+    st, v = oc("GET", "/api/session/%s/form" % sid, timeout=10)
+    return [{"id": x["id"], "title": one_line(x.get("title"), 120),
+             "fields": [oc_field(f) for f in x.get("fields") or [] if isinstance(f, dict) and not f.get("hidden")]}
+            for x in ((v or {}).get("data") or []) if st == 200 and isinstance(x, dict) and OC_FID.match(str(x.get("id") or ""))]
+
+
+def oc_page(sid: str, cursor: str = "") -> tuple:
+    """A page of a session's messages, oldest first, and the cursor for the page before it ("" at the start)."""
+    q = "limit=%d" % OC_MESSAGES_MAX + ("&cursor=" + urllib.parse.quote(cursor, safe="") if cursor else "")
+    v = oc_ok(*oc("GET", "/api/session/%s/message?%s" % (sid, q)), "session")
+    data = [x for x in (v or {}).get("data") or [] if isinstance(x, dict)]
+    older = str(((v or {}).get("cursor") or {}).get("next") or "") if len(data) >= OC_MESSAGES_MAX else ""
+    return [oc_message(x) for x in reversed(data)], older
+
+
 def oc_view(sid: str) -> dict:
-    """A session as the chat page shows it: its messages (oldest first), what waits for an OK, and
-    whether it is running."""
+    """A session as the chat page shows it: its newest messages (oldest first), what waits for an OK
+    or an answer, and whether it is running."""
     s = oc_ok(*oc("GET", "/api/session/%s" % sid), "session")
     s = (s or {}).get("data") or s or {}
-    v = oc_ok(*oc("GET", "/api/session/%s/message?limit=%d" % (sid, OC_MESSAGES_MAX)), "session")
-    data = [x for x in (v or {}).get("data") or [] if isinstance(x, dict)]
+    msgs, older = oc_page(sid)
     st, p = oc("GET", "/api/session/%s/permission" % sid, timeout=10)
     perms = [{"id": r["id"], "action": str(r.get("action") or ""),
               "resources": [str(x) for x in r.get("resources") or []][:10],
@@ -2926,8 +2970,87 @@ def oc_view(sid: str) -> dict:
     d = str((s.get("location") or {}).get("directory") or "")
     return {"id": sid, "title": one_line(s.get("title"), 120) or "Untitled", "directory": d,
             "project": os.path.basename(d.rstrip("/")) or d, "busy": sid in oc_active(),
-            "messages": [oc_message(x) for x in reversed(data)],
-            "more": len(data) >= OC_MESSAGES_MAX, "permissions": perms}
+            "messages": msgs, "older": older, "permissions": perms, "forms": oc_forms(sid)}
+
+
+def oc_projects() -> list:
+    """The folders a new session can start in: OpenCode's projects and the folders of its sessions,
+    if they are still there, most recently used first."""
+    seen = {}
+    st, v = oc("GET", "/api/project")
+    for x in (v if st == 200 and isinstance(v, list) else []):
+        if isinstance(x, dict) and x.get("canonical") and not (x.get("time") or {}).get("archived"):
+            d = str(x["canonical"]).rstrip("/") or "/"
+            seen[d] = max(seen.get(d, 0), (x.get("time") or {}).get("active") or (x.get("time") or {}).get("updated") or 0)
+    for s in oc_sessions():
+        if s["directory"]:
+            d = s["directory"].rstrip("/") or "/"
+            seen[d] = max(seen.get(d, 0), s["updated"] or 0)
+    home = str(Path.home()).rstrip("/")
+    return [{"directory": d, "name": os.path.basename(d) or d,
+             "path": "~" + d[len(home):] if d == home or d.startswith(home + "/") else d}
+            for d, _ in sorted(seen.items(), key=lambda kv: -kv[1]) if os.path.isdir(d)][:40]
+
+
+def oc_files(images) -> list:
+    """Pictures for a message, from the page as data: URLs, checked before OpenCode sees them."""
+    if images in (None, "", []):
+        return []
+    if not isinstance(images, list) or len(images) > OC_IMAGES_MAX:
+        raise Fail("send at most %d pictures with one message" % OC_IMAGES_MAX)
+    out = []
+    for i, u in enumerate(images):
+        m = re.match(r"^data:(image/[a-z+.-]+);base64,([A-Za-z0-9+/=\s]+)$", u if isinstance(u, str) else "")
+        if not m or m.group(1) not in OC_IMAGE_TYPES:
+            raise Fail("a picture must be a PNG, JPEG, WebP or GIF")
+        if len(m.group(2)) * 3 // 4 > OC_IMAGES_BYTES:
+            raise Fail("a picture is over 20 MB")
+        out.append({"uri": u, "name": "picture-%d.%s" % (i + 1, OC_IMAGE_TYPES[m.group(1)])})
+    return out
+
+
+def oc_prompt(sid: str, text: str, images) -> None:
+    text = str(text or "").strip()
+    files = oc_files(images)
+    if not text and not files:
+        raise Fail("the message is empty")
+    if len(text) > OC_TEXT_MAX:
+        raise Fail("the message is longer than %d characters" % OC_TEXT_MAX)
+    body = {"text": text}
+    if files:
+        body["files"] = files
+    oc_ok(*oc("POST", "/api/session/%s/prompt" % sid, body, timeout=60), "session")
+
+
+def oc_new(directory: str, text: str, images) -> str:
+    """A new session in one of OpenCode's projects, started with its first message."""
+    d = str(directory or "").rstrip("/") or "/"
+    if d not in [x["directory"] for x in oc_projects()]:
+        raise Fail("start a session in one of OpenCode's projects (that folder isn't one)")
+    oc_files(images)                    # checked before a session is made for it
+    if not str(text or "").strip() and not images:
+        raise Fail("the message is empty")
+    v = oc_ok(*oc("POST", "/api/session", {"location": {"directory": d}}), "project")
+    sid = str(((v or {}).get("data") or {}).get("id") or "")
+    if not OC_SID.match(sid):
+        raise Fail("OpenCode didn't make the session")
+    oc_prompt(sid, text, images)
+    log("opencode: a new session was started from the chat page")
+    return sid
+
+
+def oc_file(sid: str, mid: str, n: int) -> tuple:
+    """A picture sent with a message: (type, bytes)."""
+    v = oc_ok(*oc("GET", "/api/session/%s/message/%s" % (sid, mid)), "message")
+    m = (v or {}).get("data") or {}
+    files = m.get("files") or (m.get("payload") or {}).get("files") or []
+    f = files[n] if 0 <= n < len(files) and isinstance(files[n], dict) else {}
+    if str(f.get("mime") or "") not in OC_IMAGE_TYPES or not f.get("data"):
+        raise Fail("that message has no such picture")
+    try:
+        return f["mime"], base64.b64decode(f["data"])
+    except ValueError:
+        raise Fail("that picture can't be read")
 
 
 def oc_stamp(view: dict) -> str:
@@ -4517,6 +4640,12 @@ def make_handler(home: Home):
                                        "off": True})
             if p == ["sessions"] and method == "GET":
                 return self.send(200, {"sessions": oc_sessions()})
+            if p == ["projects"] and method == "GET":
+                return self.send(200, {"projects": oc_projects()})
+            if p == ["sessions"] and method == "POST":
+                b = self.body()
+                return self.send(200, {"id": oc_new(str(b.get("directory") or ""), str(b.get("text") or ""),
+                                                    b.get("images"))})
             if len(p) < 2 or p[0] != "sessions" or not OC_SID.match(p[1]):
                 return self.send(404, {"error": "not found"})
             sid = p[1]
@@ -4535,12 +4664,38 @@ def make_handler(home: Home):
                         return self.send(200, dict(view, stamp=stamp))
                     time.sleep(0.7 if view["busy"] else 1.5)
             if p[2:] == ["prompt"] and method == "POST":
-                text = str(self.body().get("text") or "").strip()
-                if not text:
-                    raise Fail("the message is empty")
-                if len(text) > OC_TEXT_MAX:
-                    raise Fail("the message is longer than %d characters" % OC_TEXT_MAX)
-                oc_ok(*oc("POST", "/api/session/%s/prompt" % sid, {"text": text}), "session")
+                b = self.body()
+                oc_prompt(sid, str(b.get("text") or ""), b.get("images"))
+                return self.send(200, {"ok": True})
+            if p[2:] == ["earlier"] and method == "GET":
+                cursor = (q.get("cursor") or [""])[0]
+                if not cursor or len(cursor) > 2000:
+                    raise Fail("no earlier page asked for")
+                msgs, older = oc_page(sid, cursor)
+                return self.send(200, {"messages": msgs, "older": older})
+            if len(p) == 6 and p[2] == "messages" and OC_MID.match(p[3]) and p[4] == "files" and p[5].isdigit() \
+                    and method == "GET":
+                kind, data = oc_file(sid, p[3], int(p[5]))
+                self.send_response(200)
+                self.cors()
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+            if len(p) == 4 and p[2] == "forms" and OC_FID.match(p[3]) and method in ("POST", "DELETE"):
+                if method == "DELETE":          # not answered: OpenCode stops this run
+                    self.body()
+                    oc_ok(*oc("DELETE", "/api/session/%s/form/%s" % (sid, p[3])), "question")
+                    return self.send(200, {"ok": True})
+                answer = self.body().get("answer")
+                if not isinstance(answer, dict) or len(json.dumps(answer)) > OC_ANSWER_MAX or not all(
+                        isinstance(v, (str, int, float, bool)) or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+                        for v in answer.values()):
+                    raise Fail("answers are text, numbers, yes or no, or lists of choices")
+                oc_ok(*oc("POST", "/api/session/%s/form/%s/reply" % (sid, p[3]), {"answer": answer}), "question")
                 return self.send(200, {"ok": True})
             if p[2:] == ["stop"] and method == "POST":
                 self.body()
@@ -6354,7 +6509,11 @@ def selftest() -> int:
             http("DELETE", hb + "/api/chats/" + c, H)
 
         # --- OpenCode: the sessions on this computer, driven from the chat page (a fake OpenCode service)
-        ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True}
+        ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True, "form": True, "long": False,
+               "answers": [], "cancelled": [], "created": [], "new_prompts": []}
+        ocproj = tmp / "oc-project"
+        ocproj.mkdir()
+        ocpng = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=")
 
         class FakeOC(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -6389,6 +6548,25 @@ def selftest() -> int:
                     return self.out(200, {"data": {"ses_garden0001": {"type": "running"}} if ocs["busy"] else {}})
                 if u == "/api/session/ses_garden0001":
                     return self.out(200, {"data": sess})
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if u == "/api/session/ses_garden0001/message" and q.get("cursor") == ["c1"]:
+                    return self.out(200, {"data": [{"id": "msg_old00001", "type": "user", "text": "the first request",
+                                                    "time": {"created": 0}}], "cursor": {}})
+                if u == "/api/session/ses_garden0001/message" and ocs["long"]:
+                    return self.out(200, {"data": [{"id": "msg_fill%04d" % i, "type": "user", "text": "n%d" % i,
+                                                    "time": {"created": 100 - i}} for i in range(80)], "cursor": {"next": "c1"}})
+                if u == "/api/session/ses_garden0001/message/msg_pic00001":
+                    return self.out(200, {"data": {"id": "msg_pic00001", "type": "user", "text": "see", "files": [
+                        {"data": base64.b64encode(ocpng).decode(), "mime": "image/png", "name": "a.png"},
+                        {"data": "eA==", "mime": "text/plain", "name": "n.txt"}]}})
+                if u == "/api/session/ses_garden0001/form":
+                    return self.out(200, {"data": [{"id": "frm_ok000001", "sessionID": "ses_garden0001", "title": "Questions", "fields": [
+                        {"key": "q0", "title": "Colour", "description": "Which?", "type": "string", "custom": True,
+                         "options": [{"value": "Blue", "label": "Blue", "description": "Matches"}]},
+                        {"key": "secret", "type": "string", "hidden": True}]}] if ocs["form"] else []})
+                if u == "/api/project":
+                    return self.out(200, [{"id": "p1", "canonical": str(ocproj), "time": {"created": 1, "updated": 1, "active": 9}},
+                                          {"id": "p2", "canonical": "/nonexistent/gone", "time": {"created": 1, "updated": 1, "active": 8}}])
                 if u == "/api/session/ses_garden0001/message":
                     return self.out(200, {"data": [
                         {"id": "msg_4", "type": "idle", "outcome": "interrupted", "time": {"created": 4}},
@@ -6396,7 +6574,8 @@ def selftest() -> int:
                          "content": [{"type": "text", "text": "Ran it."},
                                      {"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"command": "ls -la"},
                                                                                  "content": [{"type": "text", "text": "a.txt\n"}]}}]},
-                        {"id": "msg_2", "type": "user", "text": "list the files" + ("!" * len(ocs["prompts"])), "time": {"created": 2}}],
+                        {"id": "msg_2", "type": "user", "text": "list the files" + ("!" * len(ocs["prompts"])), "time": {"created": 2},
+                         "files": [{"data": "eA==", "mime": "image/png", "name": "shot.png"}]}],
                         "cursor": {}})
                 if u == "/api/session/ses_garden0001/permission":
                     return self.out(200, {"data": [{"id": "per_ok000001", "sessionID": "ses_garden0001", "action": "shell",
@@ -6418,6 +6597,21 @@ def selftest() -> int:
                     ocs["replies"].append(body)
                     ocs["perm"] = False
                     return self.out(204)
+                if u == "/api/session/ses_garden0001/form/frm_ok000001/reply":
+                    ocs["answers"].append(body)
+                    return self.out(204)
+                if u == "/api/session":
+                    ocs["created"].append(body)
+                    return self.out(200, {"data": {"id": "ses_new000001"}})
+                if u == "/api/session/ses_new000001/prompt":
+                    ocs["new_prompts"].append(body)
+                    return self.out(200, {"data": {"id": "msg_n"}})
+                return self.out(404, {})
+
+            def do_DELETE(self):
+                if self.ok_auth() and urllib.parse.urlsplit(self.path).path == "/api/session/ses_garden0001/form/frm_ok000001":
+                    ocs["cancelled"].append(1)
+                    return self.out(204)
                 return self.out(404, {})
 
         fakeoc = ThreadingHTTPServer(("127.0.0.1", 0), FakeOC)
@@ -6432,14 +6626,21 @@ def selftest() -> int:
         ocs["busy"] = True
         lst = http("GET", hb + "/api/opencode/sessions", H)[1]["sessions"]
         ok([x["id"] for x in lst] == ["ses_garden0001", "ses_notes00001"] and lst[0]["project"] == "garden-app"
-           and lst[0]["busy"] and lst[0]["waiting"] == 1 and lst[1]["title"] == "Untitled" and not lst[1]["busy"],
+           and lst[0]["busy"] and lst[0]["waiting"] == 1 and lst[0]["asking"] == 1 and lst[1]["title"] == "Untitled"
+           and not lst[1]["busy"],
            "opencode: the sessions (not subagents'), with project, running and waiting for an OK: %s" % lst)
         st, v = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)
         ok(st == 200 and [m["role"] for m in v["messages"]] == ["user", "assistant", "status"]
            and v["messages"][1]["parts"][1] == {"type": "tool", "name": "shell", "status": "completed", "title": "ls -la",
                                                  "output": "a.txt\n"}
            and v["messages"][2]["outcome"] == "interrupted" and v["permissions"][0]["resources"] == ["rm -rf build"]
-           and v["busy"] and v["stamp"], "opencode: a session as the page draws it, oldest first")
+           and v["busy"] and v["stamp"] and v["older"] == ""
+           and v["messages"][0]["files"] == [{"n": 0, "name": "shot.png", "mime": "image/png", "image": True}],
+           "opencode: a session as the page draws it, oldest first")
+        ok(v["forms"] == [{"id": "frm_ok000001", "title": "Questions", "fields": [
+            {"key": "q0", "type": "string", "title": "Colour", "description": "Which?", "required": False, "custom": True,
+             "placeholder": "", "options": [{"value": "Blue", "label": "Blue", "description": "Matches"}]}]}],
+           "opencode: OpenCode's questions, without hidden fields: %s" % v["forms"])
         t0 = now()
         same = http("GET", hb + "/api/opencode/sessions/ses_garden0001?wait=2&since=" + v["stamp"], H)[1]
         ok(same["stamp"] == v["stamp"] and now() - t0 >= 1.5, "opencode: a long poll waits while nothing changes")
@@ -6457,6 +6658,36 @@ def selftest() -> int:
         ok(http("POST", hb + "/api/opencode/sessions/ses_garden0001/permissions/per_ok000001", H, {"decision": "yes"})[0] == 400
            and http("POST", hb + "/api/opencode/sessions/ses_garden0001/permissions/per_ok000001", H, {"decision": "once"})[0] == 200
            and ocs["replies"] == [{"decision": "once"}], "opencode: a permission is answered once, always or reject")
+        fpath = hb + "/api/opencode/sessions/ses_garden0001/forms/frm_ok000001"
+        ok(http("POST", fpath, H, {"answer": {"q0": {"nested": 1}}})[0] == 400 and not ocs["answers"]
+           and http("POST", fpath, H, {"answer": {"q0": "Blue", "pages": ["Home", "Footer"]}})[0] == 200
+           and ocs["answers"] == [{"answer": {"q0": "Blue", "pages": ["Home", "Footer"]}}]
+           and http("DELETE", fpath, H)[0] == 200 and ocs["cancelled"],
+           "opencode: questions answered (text, choices) or dismissed; other shapes refused")
+        ocs["long"] = True
+        v = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)[1]
+        e = http("GET", hb + "/api/opencode/sessions/ses_garden0001/earlier?cursor=" + v["older"], H)[1]
+        ok(len(v["messages"]) == 80 and v["messages"][0]["text"] == "n79" and v["older"] == "c1"
+           and [m["text"] for m in e["messages"]] == ["the first request"] and e["older"] == ""
+           and http("GET", hb + "/api/opencode/sessions/ses_garden0001/earlier", H)[0] == 400,
+           "opencode: a long session: the newest 80, then the ones before them on request")
+        ocs["long"] = False
+        st, blob = http("GET", hb + "/api/opencode/sessions/ses_garden0001/messages/msg_pic00001/files/0", H, raw=True)
+        ok(st == 200 and blob == ocpng and http("GET", hb + "/api/opencode/sessions/ses_garden0001/messages/msg_pic00001/files/1",
+                                               H)[0] == 400, "opencode: a picture in a message, and only pictures")
+        good = "data:image/png;base64," + base64.b64encode(ocpng).decode()
+        ok(http("POST", hb + "/api/opencode/sessions/ses_garden0001/prompt", H, {"text": "x", "images": ["data:text/html;base64,PGI+"]})[0] == 400
+           and http("POST", hb + "/api/opencode/sessions/ses_garden0001/prompt", H, {"text": "", "images": [good]})[0] == 200
+           and ocs["prompts"][-1] == {"text": "", "files": [{"uri": good, "name": "picture-1.png"}]},
+           "opencode: pictures go in with a message (only pictures)")
+        pj = http("GET", hb + "/api/opencode/projects", H)[1]["projects"]
+        ok([x["directory"] for x in pj] == [str(ocproj)] and pj[0]["name"] == "oc-project",
+           "opencode: projects for a new session: OpenCode's, if the folder is still there")
+        ok(http("POST", hb + "/api/opencode/sessions", H, {"directory": "/Users/x/garden-app", "text": "hi"})[0] == 400
+           and not ocs["created"], "opencode: a new session only in one of those projects")
+        st, v = http("POST", hb + "/api/opencode/sessions", H, {"directory": str(ocproj) + "/", "text": "start here"})
+        ok(st == 200 and v["id"] == "ses_new000001" and ocs["created"] == [{"location": {"directory": str(ocproj)}}]
+           and ocs["new_prompts"] == [{"text": "start here"}], "opencode: a new session, started with its first message")
         st, v = http("GET", hb + "/api/opencode/sessions/ses_gone00001", H)
         ok(st == 400 and "no such session" in v["error"] and http("GET", hb + "/api/opencode/sessions/../x", H)[0] == 404,
            "opencode: an unknown session, or a made-up path, is refused")
