@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-13-0339
+    Version: 2026-12-13-1116
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0339"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-13-1116"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2982,8 +2982,8 @@ def oc_active() -> dict:
 
 
 def oc_sessions() -> list:
-    """The top-level sessions, newest first: what the chat page lists."""
-    v = oc_ok(*oc("GET", "/api/session?limit=%d" % OC_SESSIONS_MAX), "session list")
+    """The top-level sessions that aren't archived, newest first: what the chat page lists."""
+    v = oc_ok(*oc("GET", "/api/session?limit=%d&parentID=null&archived=false" % OC_SESSIONS_MAX), "session list")
     active = oc_active()
     out = []
     for s in (v or {}).get("data") or []:
@@ -3170,6 +3170,14 @@ def oc_new(directory: str, text: str, images) -> str:
     oc_prompt(sid, text, images)
     log("opencode: a new session was started from the chat page")
     return sid
+
+
+def oc_delete(sid: str) -> None:
+    """Deletes a session for good, with its sub-sessions; a run in it stops. One already gone is deleted."""
+    st, v = oc("DELETE", "/api/session/%s" % sid)
+    if st != 404:
+        oc_ok(st, v, "session")
+    log("opencode: a session was deleted from the chat page")
 
 
 def oc_file(sid: str, mid: str, n: int) -> tuple:
@@ -4782,6 +4790,10 @@ def make_handler(home: Home):
             if len(p) < 2 or p[0] != "sessions" or not OC_SID.match(p[1]):
                 return self.send(404, {"error": "not found"})
             sid = p[1]
+            if len(p) == 2 and method == "DELETE":
+                self.body()
+                oc_delete(sid)
+                return self.send(200, {"ok": True})
             if len(p) == 2 and method == "GET":
                 # long poll: answers when the session changed from what the page has (since), or at wait
                 since = (q.get("since") or [""])[0]
@@ -6643,7 +6655,7 @@ def selftest() -> int:
 
         # --- OpenCode: the sessions on this computer, driven from the chat page (a fake OpenCode service)
         ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True, "form": True, "long": False,
-               "answers": [], "cancelled": [], "created": [], "new_prompts": []}
+               "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": []}
         ocproj = tmp / "oc-project"
         ocproj.mkdir()
         ocpng = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=")
@@ -6674,6 +6686,7 @@ def selftest() -> int:
                 if u == "/api/info":
                     return self.out(200, {"version": "2.4.5"})
                 if u == "/api/session":
+                    ocs["list_q"].append(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
                     return self.out(200, {"data": [sess, dict(sess, id="ses_child00001", parentID="ses_garden0001"),
                                                    {"id": "ses_notes00001", "location": {"directory": "/Users/x/notes"},
                                                     "time": {"created": 1, "updated": 1}}], "cursor": {}})
@@ -6742,10 +6755,16 @@ def selftest() -> int:
                 return self.out(404, {})
 
             def do_DELETE(self):
-                if self.ok_auth() and urllib.parse.urlsplit(self.path).path == "/api/session/ses_garden0001/form/frm_ok000001":
+                u = urllib.parse.urlsplit(self.path).path
+                if self.ok_auth() and u == "/api/session/ses_garden0001/form/frm_ok000001":
                     ocs["cancelled"].append(1)
                     return self.out(204)
-                return self.out(404, {})
+                if self.ok_auth() and u == "/api/session/ses_notes00001":
+                    ocs["deleted"].append("ses_notes00001")
+                    return self.out(204)
+                if self.ok_auth() and u == "/api/session/ses_stuck00001":
+                    return self.out(400, {"_tag": "InvalidRequestError", "message": "session is locked"})
+                return self.out(404, {"_tag": "SessionNotFoundError"})
 
         fakeoc = ThreadingHTTPServer(("127.0.0.1", 0), FakeOC)
         threading.Thread(target=fakeoc.serve_forever, daemon=True).start()
@@ -6753,15 +6772,17 @@ def selftest() -> int:
         ok(st == 200 and not v["running"] and not v["on"] and "isn't running" in v["error"] and "opencode" in
            http("GET", hb + "/api/info", H)[1]["features"], "opencode: no OpenCode service on this computer, said plainly")
         atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "oc-pass"}))
-        ok(http("GET", hb + "/api/opencode", H)[1]["running"] and http("GET", hb + "/api/opencode/sessions", H)[0] == 403,
+        ok(http("GET", hb + "/api/opencode", H)[1]["running"] and http("GET", hb + "/api/opencode/sessions", H)[0] == 403
+           and http("DELETE", hb + "/api/opencode/sessions/ses_notes00001", H)[0] == 403 and not ocs["deleted"],
            "opencode: found through its service file, and off until the owner turns it on")
         ok(http("PUT", hb + "/api/opencode", H, {"on": True})[1]["on"], "opencode: turned on")
         ocs["busy"] = True
         lst = http("GET", hb + "/api/opencode/sessions", H)[1]["sessions"]
         ok([x["id"] for x in lst] == ["ses_garden0001", "ses_notes00001"] and lst[0]["project"] == "garden-app"
            and lst[0]["busy"] and lst[0]["waiting"] == 1 and lst[0]["asking"] == 1 and lst[1]["title"] == "Untitled"
-           and not lst[1]["busy"],
-           "opencode: the sessions (not subagents'), with project, running and waiting for an OK: %s" % lst)
+           and not lst[1]["busy"] and ocs["list_q"][-1].get("parentID") == ["null"]
+           and ocs["list_q"][-1].get("archived") == ["false"],
+           "opencode: the sessions (not subagents' or archived ones), with project, running and waiting for an OK: %s" % lst)
         st, v = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)
         ok(st == 200 and [m["role"] for m in v["messages"]] == ["user", "assistant", "status"]
            and v["messages"][1]["parts"][1] == {"type": "tool", "name": "shell", "status": "completed", "title": "ls -la",
@@ -6821,6 +6842,11 @@ def selftest() -> int:
         st, v = http("POST", hb + "/api/opencode/sessions", H, {"directory": str(ocproj) + "/", "text": "start here"})
         ok(st == 200 and v["id"] == "ses_new000001" and ocs["created"] == [{"location": {"directory": str(ocproj)}}]
            and ocs["new_prompts"] == [{"text": "start here"}], "opencode: a new session, started with its first message")
+        st, v = http("DELETE", hb + "/api/opencode/sessions/ses_stuck00001", H)
+        ok(http("DELETE", hb + "/api/opencode/sessions/ses_notes00001", H)[0] == 200 and ocs["deleted"] == ["ses_notes00001"]
+           and http("DELETE", hb + "/api/opencode/sessions/ses_gone00001", H)[0] == 200
+           and st == 400 and "session is locked" in v["error"],
+           "opencode: a session deleted; one already gone counts as deleted; OpenCode's refusal is passed on")
         st, v = http("GET", hb + "/api/opencode/sessions/ses_gone00001", H)
         ok(st == 400 and "no such session" in v["error"] and http("GET", hb + "/api/opencode/sessions/../x", H)[0] == 404,
            "opencode: an unknown session, or a made-up path, is refused")
