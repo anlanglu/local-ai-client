@@ -25,6 +25,7 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 | `mtplx-qwen4ou` | Qwen4 35B-A3B OpenUncensored (the default) | restricted |
 | `mtplx-qwen4` | Qwen4 35B-A3B | every key |
 | `mtplx-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
+| `mtplx-qwen48` | Qwen4 35B-A3B 8-bit | every key |
 | `mtplx-inkling` | Inkling 2 Mini | every key |
 
 The installer only writes the models your key may use (the host's `/v1/models`
