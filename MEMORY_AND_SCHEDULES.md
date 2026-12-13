@@ -444,7 +444,12 @@ your phone or anywhere else the chat page reaches your home base:
    Answers**; **Dismiss** leaves them unanswered, and OpenCode stops that run.
 4. **New Session** starts one: pick one of OpenCode's projects (the folders it has worked in on
    that computer), then type the first message.
-5. To delete a session, swipe it left on a phone (or point at it with a mouse) and tap the bin.
+5. To rename a session, swipe it left on a phone (or point at it with a mouse) and tap the
+   pencil, or double-click its name; type the new name and press Enter (Escape keeps the old one).
+   Leave the name empty and OpenCode names it again from what was said. The new name shows in
+   OpenCode on that computer too. Renaming counts as activity there, so the session moves to the
+   top of the list.
+6. To delete a session, swipe it left on a phone (or point at it with a mouse) and tap the bin.
    To delete several, tap **Select** under the sessions, tick them (or **Select All**), then
    **Delete**. Either way it asks first. Deleting is for good: the session and its messages go
    from OpenCode on that computer, along with any sub-sessions its agents started, and one that
@@ -530,11 +535,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 292 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 293 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 274.
+  it skips the notification checks and runs 275.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

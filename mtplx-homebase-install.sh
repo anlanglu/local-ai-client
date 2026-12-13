@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-13-1116
+# Version: 2026-12-13-1214
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-13-1116"
+HOMEBASE_INSTALLER_VERSION="2026-12-13-1214"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -2778,6 +2778,7 @@ OC_IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
 OC_IMAGES_MAX = 8                   # pictures with one message
 OC_IMAGES_BYTES = 20 << 20          # OpenCode takes 20 MB per file
 OC_ANSWER_MAX = 20000               # an answer to OpenCode's questions, as JSON
+OC_TITLE_MAX = 120                  # a session's name (the list shows this much)
 OC_WAIT_MAX = 25
 OC_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))     # never through a proxy
 
@@ -3045,6 +3046,16 @@ def oc_delete(sid: str) -> None:
     if st != 404:
         oc_ok(st, v, "session")
     log("opencode: a session was deleted from the chat page")
+
+
+def oc_rename(sid: str, title) -> str:
+    """A session's new name, on one line. An empty one has OpenCode name it again from what was said."""
+    if not isinstance(title, str):
+        raise Fail("the name is text")
+    t = " ".join(title.split())[:OC_TITLE_MAX]
+    oc_ok(*oc("PATCH", "/api/session/%s" % sid, {"title": t}), "session")
+    log("opencode: a session was renamed from the chat page")
+    return t
 
 
 def oc_file(sid: str, mid: str, n: int) -> tuple:
@@ -4675,6 +4686,8 @@ def make_handler(home: Home):
                     if stamp != since or now() >= end:
                         return self.send(200, dict(view, stamp=stamp))
                     time.sleep(0.7 if view["busy"] else 1.5)
+            if p[2:] == ["title"] and method == "PUT":
+                return self.send(200, {"title": oc_rename(sid, self.body().get("title"))})
             if p[2:] == ["prompt"] and method == "POST":
                 b = self.body()
                 oc_prompt(sid, str(b.get("text") or ""), b.get("images"))
@@ -6522,7 +6535,7 @@ def selftest() -> int:
 
         # --- OpenCode: the sessions on this computer, driven from the chat page (a fake OpenCode service)
         ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True, "form": True, "long": False,
-               "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": []}
+               "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": [], "renamed": []}
         ocproj = tmp / "oc-project"
         ocproj.mkdir()
         ocpng = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=")
@@ -6621,6 +6634,13 @@ def selftest() -> int:
                     return self.out(200, {"data": {"id": "msg_n"}})
                 return self.out(404, {})
 
+            def do_PATCH(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.ok_auth() and urllib.parse.urlsplit(self.path).path == "/api/session/ses_garden0001":
+                    ocs["renamed"].append(body)
+                    return self.out(204)
+                return self.out(404, {"_tag": "SessionNotFoundError"})
+
             def do_DELETE(self):
                 u = urllib.parse.urlsplit(self.path).path
                 if self.ok_auth() and u == "/api/session/ses_garden0001/form/frm_ok000001":
@@ -6709,6 +6729,14 @@ def selftest() -> int:
         st, v = http("POST", hb + "/api/opencode/sessions", H, {"directory": str(ocproj) + "/", "text": "start here"})
         ok(st == 200 and v["id"] == "ses_new000001" and ocs["created"] == [{"location": {"directory": str(ocproj)}}]
            and ocs["new_prompts"] == [{"text": "start here"}], "opencode: a new session, started with its first message")
+        tpath = hb + "/api/opencode/sessions/ses_garden0001/title"
+        st, v = http("PUT", tpath, H, {"title": "  Water\n the   roses  "})
+        ok(st == 200 and v["title"] == "Water the roses" and ocs["renamed"] == [{"title": "Water the roses"}]
+           and http("PUT", tpath, H, {"title": "x" * 300})[1]["title"] == "x" * OC_TITLE_MAX
+           and http("PUT", tpath, H, {"title": ""})[0] == 200 and ocs["renamed"][-1] == {"title": ""}
+           and http("PUT", tpath, H, {"title": 5})[0] == 400 and len(ocs["renamed"]) == 3
+           and http("PUT", hb + "/api/opencode/sessions/ses_gone00001/title", H, {"title": "x"})[0] == 400,
+           "opencode: a session renamed, on one line (an empty name: OpenCode names it again); not text, or unknown, refused")
         st, v = http("DELETE", hb + "/api/opencode/sessions/ses_stuck00001", H)
         ok(http("DELETE", hb + "/api/opencode/sessions/ses_notes00001", H)[0] == 200 and ocs["deleted"] == ["ses_notes00001"]
            and http("DELETE", hb + "/api/opencode/sessions/ses_gone00001", H)[0] == 200
