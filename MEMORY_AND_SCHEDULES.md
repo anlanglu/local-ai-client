@@ -205,6 +205,10 @@ the schedule ran them rather than you.
   "a new chat each time".
 - If you are typing in that chat when a result arrives, nothing is lost: the result appears
   after your messages.
+- A run with Tools starts with the files that chat's latest agent reply left, such as a log it
+  keeps. That includes a reply your phone started that finished while the phone slept, and a
+  run waits up to 10 minutes for a reply still working there. A result shows only the files the
+  run made or changed, not the ones it started with.
 - A home base installed with version 2026-12-10-1010 or older needs the installer run
   again for this. Until then, every result is a new chat and Settings shows no picker.
 
@@ -535,11 +539,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 293 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 298 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 275.
+  it skips the notification checks and runs 280.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

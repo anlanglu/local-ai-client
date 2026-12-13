@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-13-1214
+# Version: 2026-12-13-1330
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-13-1214"
+HOMEBASE_INSTALLER_VERSION="2026-12-13-1330"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -1188,11 +1188,7 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
     instead. Before 2026-12-12 every scheduled run started empty."""
     tid, cid = "", s.get("chat") or ""
     if home and cid and CHAT_ID.match(cid):
-        for m in reversed((read_json(chat_path(cid), {}) or {}).get("messages") or []):
-            a = m.get("agent") if isinstance(m, dict) else None
-            if m.get("kind") == "agent" and m.get("status") == "done" and isinstance(a, dict) and a.get("id"):
-                tid = str(a["id"])
-                break
+        tid = chat_last_task(base, key, cid)
     tid = tid or str(s.get("last_task") or "")
     if TASK_ID.match(tid):
         try:
@@ -1216,6 +1212,41 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
             files.append({"path": str(rel), "content": base64.b64encode(data).decode(), "encoding": "base64"})
         return [], files
     return [], []
+
+
+CARRY_ASK = 3               # the chat's newest agent replies asked about, newest first
+CARRY_WAIT = 600            # how long a run waits for a reply still working in its chat (s)
+
+
+def chat_last_task(base: str, key: str, cid: str, wait: float = CARRY_WAIT) -> str:
+    """The chat's newest agent reply whose task has finished, asked of the host rather than read
+    from the chat. A reply a phone started finishes on the host even while the phone sleeps, but
+    the chat marks it done only once the phone wakes. Until 2026-12-13 a run read the chat, so it
+    began from the reply before (a lunch logged at 12:42 was missing at 13:23). A reply still
+    working is waited for, so that what it writes is there."""
+    asked = 0
+    for m in reversed((read_json(chat_path(cid), {}) or {}).get("messages") or []):
+        a = m.get("agent") if isinstance(m, dict) else None
+        tid = str(a.get("id") or "") if isinstance(a, dict) else ""
+        if m.get("kind") != "agent" or not TASK_ID.match(tid):
+            continue
+        if asked >= CARRY_ASK:
+            break
+        asked += 1
+        end, status = now() + wait, ""
+        while True:
+            try:
+                st, v = http("GET", "%s/tasks/v1/agent/tasks/%s?wait=20" % (base, tid), key, timeout=60)
+            except (OSError, ValueError):
+                st, v = 0, None
+            status = str(v.get("status") or "") if st == 200 and isinstance(v, dict) else ""
+            if status not in ("starting", "queued", "running") or now() >= end:
+                break
+        if status == "done":
+            return tid
+        if status in ("starting", "queued", "running"):
+            log("schedule: a reply in its chat is still working after %s; starting from the one before" % fmt_dur(wait))
+    return ""
 
 
 def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: float,
@@ -1243,7 +1274,8 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
             st2, blob = http("GET", task_file_url(base, tid, rel), key, timeout=120, raw=True)
             if st2 == 200:
                 atomic_write(out_dir / rel, blob, 0o600)
-                files.append({"path": rel, "size": len(blob)})
+                # new: false is a file carried in unchanged; the chat page shows only the others
+                files.append(dict({"path": rel, "size": len(blob)}, **({"new": False} if f.get("new") is False else {})))
         # the folder as this run left it: the next run starts from it if the host no longer has it
         atomic_write(out_dir / CARRY_LIST, json.dumps([f["path"] for f in files]))
         done = True
@@ -1549,8 +1581,9 @@ def run_schedule(sid: str) -> dict:
         s["name"], dt.datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M"), s["when"],
         model or "no model", fmt_dur(ended - started), s["task"],
         r["answer"] if status == "done" else "Failed: " + error))
-    if r["files"]:
-        text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in r["files"]) + "\n"
+    made = [f for f in r["files"] if f.get("new") is not False]       # not the ones carried in unchanged
+    if made:
+        text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in made) + "\n"
     try:
         atomic_write(out_dir / "result.md", text)
         if home:
@@ -5816,6 +5849,14 @@ def selftest() -> int:
                                         "usage": {"completion_tokens": 3}})
             if p == "/tasks/v1/agent/tasks/agent_chat0001":
                 return self.reply(200, {"status": "done"})
+            if p == "/tasks/v1/agent/tasks/agent_phone001":       # done on the host; the chat doesn't know yet
+                return self.reply(200, {"status": "done"})
+            if p == "/tasks/v1/agent/tasks/agent_wait0001":       # still working, then done
+                seen["waits"] = seen.get("waits", 0) + 1
+                return self.reply(200, {"status": "running" if seen["waits"] < 3 else "done"})
+            if p == "/tasks/v1/agent/tasks/agent_stuck001":
+                time.sleep(0.1)
+                return self.reply(200, {"status": "running"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh":
                 if "?" not in self.path and seen.get("expired"):      # the host's 48 hours are over
                     return self.reply(404, {"error": "unknown task"})
@@ -5828,11 +5869,14 @@ def selftest() -> int:
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
                 return self.reply(200, {"status": "done", "answer": seen.get("agent_answer", "agent answer"),
                                         "files": [{"path": "out/report.txt", "size": 5},
-                                                  {"path": "../escape.txt", "size": 1}],
+                                                  {"path": "../escape.txt", "size": 1}] +
+                                        ([{"path": "notes.md", "size": 4, "new": False}] if seen.get("carried_file") else []),
                                         "tools": [{"tool": "websearch", "input": "x", "status": "done"}],
                                         "tokens": {"output": 9}, "steps": 2})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/files/out/report.txt":
                 return self.reply(200, None, b"hello")
+            if p == "/tasks/v1/agent/tasks/agent_abcdefgh/files/notes.md":
+                return self.reply(200, None, b"old!")
             return self.reply(404, {"error": "?"})
 
         def do_POST(self):
@@ -6019,7 +6063,31 @@ def selftest() -> int:
         ok(a.get("last_task") == "agent_abcdefgh"
            and carried_files(base_, KEY, dict(a, chat="conv-carry0001"), False)[0] == ["agent_abcdefgh"],
            "a laptop (no chats) uses the schedule's own last task")
+        carry = lambda last: atomic_write(chat_path("conv-carry0001"), json.dumps({"id": "conv-carry0001", "messages": [
+            {"role": "assistant", "kind": "agent", "status": "done", "agent": {"id": "agent_chat0001"}},
+            {"role": "user", "content": "lunch: chicken tenders"},
+            {"role": "assistant", "kind": "agent", "status": "working", "agent": {"id": last}}]}))
+        carry("agent_phone001")
+        ok(carried_files(base_, KEY, dict(a, chat="conv-carry0001"), True) == (["agent_phone001"], []),
+           "a reply done on the host is used even while the chat still shows it working (a phone asleep)")
+        carry("agent_wait0001")
+        ok(chat_last_task(base_, KEY, "conv-carry0001", wait=10) == "agent_wait0001" and seen["waits"] == 3,
+           "a reply still working in the chat is waited for, then used")
+        carry("agent_stuck001")
+        t0 = now()
+        ok(chat_last_task(base_, KEY, "conv-carry0001", wait=0.5) == "agent_chat0001" and now() - t0 < 5,
+           "one still working after the wait: the finished reply before it")
         chat_path("conv-carry0001").unlink()
+        seen["carried_file"] = True
+        rdir = tmp / "carry-run"
+        rr = run_agent(base_, KEY, a, "m", "", now() + 60, rdir, False)
+        ok({"path": "notes.md", "size": 4, "new": False} in rr["files"] and {"path": "out/report.txt", "size": 5} in rr["files"]
+           and "notes.md" in read_json(rdir / CARRY_LIST, []) and (rdir / "notes.md").read_bytes() == b"old!",
+           "a file carried in unchanged keeps its mark (the page shows only made ones) and stays for the next run")
+        r = run_schedule(a["id"])
+        res = Path(r["result"]).read_text()
+        ok("- out/report.txt" in res and "notes.md" not in res, "the result lists only the files the run made or changed")
+        seen["carried_file"] = False
         bad = add_schedule(new_schedule("daily 09:00", "x", model="not-allowed"))
         r = run_schedule(bad["id"])
         ok(r["status"] == "error" and "may not use" in r["error"], "unknown model reported")
