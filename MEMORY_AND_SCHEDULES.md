@@ -350,12 +350,27 @@ what it filed in other chats stays there.
 
 ### Let your other AI agents ask it
 
-Claude Code, Codex, or any other agent that speaks MCP can send requests to Everything. Each one is
-filed and answered as above, the agent gets the answer back, and the chat shows the request as
-"From Claude Code" (or whichever agent asked).
+claude.ai, Claude Code, Codex, or any other agent that speaks MCP can send requests to Everything.
+Each one is filed and answered as above, the agent gets the answer back, and the chat shows the
+request as "From Claude" (or whichever agent asked).
 
-1. Chat page → Settings → **Home Base** → **Everything** → turn on **Let Other Agents Ask**.
-2. Press **Make a Key**. The page shows a command with the key in it, once. Run it where Claude
+First, chat page → Settings → **Home Base** → **Everything** → turn on **Let Other Agents Ask**.
+
+**claude.ai and Claude Desktop** sign in instead of using a key:
+
+1. In Claude: Settings → Connectors → **Add custom connector**. Paste the address the chat page shows
+   (`https://<your home base>.ts.net/everything/mcp`) and add it.
+2. Press **Connect**. Your home base opens its own sign-in page, which names the app; type your mtplx
+   key (the one you use in the chat page) and press Connect. Claude gets a token that opens
+   Everything and nothing else; it never sees your key.
+3. Your home base has to be public (Funnel) for this, because claude.ai calls it from the internet.
+
+This one connector does everything the mtplx host connector (`…/tasks/mcp`) did, and more: you can
+remove that one. The host connector stays for people without a home base.
+
+**Claude Code, Codex and others:**
+
+1. Press **Make a Key**. The page shows a command with the key in it, once. Run it where Claude
    Code is:
 
    ```sh
@@ -370,22 +385,29 @@ filed and answered as above, the agent gets the answer back, and the chat shows 
 
 | Tool | What it does |
 |---|---|
-| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. `chat`: a chat's name, to skip the filing. `tools`: `true` or `false`, instead of the way that chat last answered. |
+| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. `chat`: a chat's name, to skip the filing. `tools`: `true` or `false`, instead of the way that chat last answered. `files` and `context`: material for the agent's folder (20 MB in all; the request then runs with Tools). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit (20 by default, 120 at most). |
 | `check_ask` | The answer to a request `ask` gave an id for, or how far it has got. |
+| `cancel_ask` | Stops a request that is still working. Nothing is added to its chat; Everything shows it as stopped. |
+| `list_asks` | Recent requests: id, status, the chat each went to and who sent it. |
 | `list_chats` | Your chats: name, when each was last active, and what it is about. |
 | `get_file` | A file that an answer's agent made. |
 
 Good to know:
 
-- An agent with the key can do what you can do in a chat: its requests run in your chats, with your
-  memory, and with Tools (including the MCP servers you connected) when that chat uses them. Give
-  the key only to agents you trust. Bookings through the home base browser still wait for your OK.
+- An agent with the key, or an app you signed in, can do what you can do in a chat: its requests run
+  in your chats, with your memory, and with Tools (including the MCP servers you connected) when
+  that chat uses them. Let in only agents you trust. Bookings through the home base browser still
+  wait for your OK.
+- Unlike the host connector, everything an agent asks is saved in your chats, so you can read it
+  and carry on from it. If you'd rather keep something out of a topic chat, ask the agent to send it
+  with `chat: "Everything"`.
 - The key (`mte_…`) opens only this, and the home base keeps only a fingerprint of it. **Make a New
-  Key** stops the old one; turning the switch off refuses every agent at once. Replacing your mtplx
-  key clears it too.
+  Key** stops the old one. Apps that signed in are listed under the switch, each with **Sign Out**;
+  their tokens last a day and renew themselves for up to 90 days of disuse. Turning the switch off
+  refuses every agent and app at once. Replacing your mtplx key clears the key and every sign-in.
 - Agents reach your home base the way your phone does: on your tailnet, or from anywhere if your
-  home base is public (Funnel). claude.ai's connectors can't send a key header, so for now it is
-  for Claude Code, Codex, OpenCode and other agents that can.
+  home base is public (Funnel). claude.ai needs it public. If the home base computer is off or
+  asleep, Everything can't answer.
 - Requests run under your mtplx key in the shared host's queue, two at a time; a third waits.
 
 ## Your key, and a new one
@@ -412,9 +434,10 @@ connected to your home base. What happens:
 - A home base that does not have your key saved (rare) cannot follow by itself: the page says so
   and lets you go ahead; then run the home base installer on it again with the new key.
 - OpenCode on your other computers: run the installer again and paste the new key.
-- On the home base, the browser key, the Everything key and the devices that get notifications are
-  cleared when the key is replaced (someone holding the old key could have set them up): turn the
-  browser on again, make a new Everything key, and ask for notifications again in the chat page.
+- On the home base, the browser key, the Everything key and sign-ins, and the devices that get
+  notifications are cleared when the key is replaced (someone holding the old key could have set
+  them up): turn the browser on again, make a new Everything key, sign in from claude.ai again, and
+  ask for notifications again in the chat page.
 - If you approve key requests, your home base sends you a phone notification for each new one
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
   Key.
@@ -426,7 +449,7 @@ connected to your home base. What happens:
 | Your memory | only inside a chat request, like anything you type; never stored | stored |
 | Your chats | never stored (a reply being written is kept, locked to your key, until it reaches you) | stored |
 | Your schedules | each run is one background request under your key | stored, and it runs them |
-| Requests from your other agents (Everything) | each one runs under your key, like a chat | stored in the chat it was filed in; only agents with your Everything key can send them |
+| Requests from your other agents (Everything) | each one runs under your key, like a chat | stored in the chat it was filed in; only agents with your Everything key, or apps you signed in, can send them |
 | Notifications | not involved | sends them through your browser's push service, encrypted for your device; they hold a schedule's name and whether it worked |
 | Your key | checks it on every request | needs it to run schedules; your devices open the home base with a code made from the key, never the key itself |
 | Who can reach it | everyone with a key | your own Tailscale devices, with your key; with `--public`, anyone on the internet who has your key |
@@ -450,11 +473,11 @@ see "A Windows PC as your home base" above.
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 247 offline checks: a fake host, a fake push
+- `python3 mtplx-assist.py selftest` runs 268 offline checks: a fake host, a fake push
   service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
   functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
-  it skips the notification checks and runs 229.
+  it skips the notification checks and runs 250.
 - The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
   tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home

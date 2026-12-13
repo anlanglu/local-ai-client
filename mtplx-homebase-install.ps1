@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-12-1823
+    Version: 2026-12-13-0115
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-12-1823"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-13-0115"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -425,7 +425,7 @@ if WINDOWS:
 else:
     import fcntl
 
-VERSION = "2026-12-12"
+VERSION = "2026-12-13"
 HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
 OPENCODE_CONFIG = Path(os.environ.get("MTPLX_OPENCODE_CONFIG")
                        or (Path.home() / ".config" / "opencode" / "opencode.jsonc"))
@@ -1261,7 +1261,7 @@ def pick_model(base: str, key: str, wanted: str) -> str:
 
 
 def chat_job(base: str, key: str, model: str, messages: list, session: str, deadline: float,
-             max_tokens: int = 8000) -> dict:
+             max_tokens: int = 8000, on_id=None) -> dict:
     """One plain reply as a background chat job on the host (it waits behind live chats)."""
     started = now()
     st, v = http("POST", base + "/v1/chat/jobs", key,
@@ -1271,6 +1271,8 @@ def chat_job(base: str, key: str, model: str, messages: list, session: str, dead
         raise Fail("the host did not take the job (%d: %s)" % (st, err_text(v)))
     jid = v["id"]
     try:
+        if on_id:
+            on_id("chat:" + jid)
         while True:
             if now() > deadline:
                 raise Fail("gave up after waiting %s" % fmt_dur(now() - started))
@@ -1839,8 +1841,8 @@ def chat_delete(cid: str) -> None:
 # ---------------------------------------------------------------------- Everything (home base)
 #
 # One chat that knows about all the others. A request, typed in the Everything chat or sent by
-# another AI agent through <home base>/everything/mcp (opened with an Everything key, mte_..., that
-# opens nothing else), is filed: a short model call on the host reads a card for each chat (title,
+# another AI agent through <home base>/everything/mcp (opened with an Everything key, mte_..., or by
+# an app such as claude.ai that signed in; either opens nothing else), is filed: a short model call on the host reads a card for each chat (title,
 # first and latest requests, the start of its summary) and the last few requests, and picks the chat
 # it belongs in, or none. It then runs in that chat as the chat page would run it there: the chat's
 # memory and instructions, its history (a transcript for the agent, messages for a plain reply), its
@@ -1864,6 +1866,9 @@ ROUTE_CHATS = 60                    # chats the filing step reads, pinned then m
 TRANSCRIPT_CHARS = 60000            # as the chat page's TOOLS_TRANSCRIPT_CHARS
 PLAIN_CHARS = 120000                # a plain reply gets the newest messages up to this many characters
 AGENT_MINUTES = 20                  # the chat page's default time limit with Tools on
+AGENT_MINUTES_MAX = 120             # the host's limit
+ASK_FILES_MAX = 500                 # files an agent may send with a request, as the host takes
+ASK_FILES_BYTES = 20 << 20
 QUEUE_NOTICE_RE = re.compile(r"\[mtplx\] Queued for [^\n]*?once it is admitted\.\s*")
 SCHED_TAG_RE = re.compile(r"<(schedule|unschedule)\b([^>]*)>([\s\S]*?)</\1\s*>", re.I)
 MEM_TAG_RE = re.compile(r"<(remember|forget)(?:\s+note\s*=\s*[\"“]([^\"”]*)[\"”])?\s*>([\s\S]*?)</\1\s*>", re.I)
@@ -2271,7 +2276,54 @@ def everything_save(**change) -> dict:
 
 def everything_status() -> dict:
     e = everything_conf()
-    return {"agents": bool(e.get("agents")), "key": bool(e.get("key")), "made": e.get("made") or 0}
+    apps = [{"id": g.get("id"), "app": g.get("app") or "", "made": g.get("made") or 0, "used": g.get("used") or 0}
+            for g in e.get("apps") or [] if isinstance(g, dict) and (g.get("refresh_exp") or 0) > now()]
+    return {"agents": bool(e.get("agents")), "key": bool(e.get("key")), "made": e.get("made") or 0, "apps": apps}
+
+
+def ask_files(files, context: str = "") -> list:
+    """The files (and context, saved as CONTEXT.md) an agent sends with a request for the agent's
+    folder, checked as the host checks them."""
+    out, total = [], 0
+    if files not in (None, "", []):
+        if not isinstance(files, list) or len(files) > ASK_FILES_MAX:
+            raise Fail("files must be a list of at most %d files" % ASK_FILES_MAX)
+        for f in files:
+            if not isinstance(f, dict) or not isinstance(f.get("path"), str) or not isinstance(f.get("content"), str):
+                raise Fail("each file needs a path and its content")
+            path, enc = f["path"].strip(), f.get("encoding") or "utf-8"
+            if not safe_rel(path) or len(path) > 300:
+                raise Fail("%s is not a path inside the agent's folder" % path[:200])
+            if enc not in ("utf-8", "base64"):
+                raise Fail("a file's encoding is utf-8 or base64")
+            try:
+                total += len(base64.b64decode(f["content"], validate=True)) if enc == "base64" \
+                    else len(f["content"].encode("utf-8"))
+            except ValueError:
+                raise Fail("%s is not valid base64" % path)
+            out.append({"path": path, "content": f["content"], "encoding": enc})
+    context = str(context or "")
+    if context.strip():
+        total += len(context.encode("utf-8"))
+        out.insert(0, {"path": "CONTEXT.md", "content": context, "encoding": "utf-8"})
+    if total > ASK_FILES_BYTES:
+        raise Fail("the files and context come to over %d MB" % (ASK_FILES_BYTES >> 20))
+    if len({f["path"] for f in out}) != len(out):
+        raise Fail("two files have the same path")
+    return out
+
+
+def stop_job(job: str) -> None:
+    """Stop a request's job (chat:<id>) or agent task (agent:<id>) on the host."""
+    kind, _, jid = str(job).partition(":")
+    if not jid:
+        return
+    try:
+        base, key = credentials()
+        path = "/tasks/v1/agent/tasks/" if kind == "agent" else "/v1/chat/jobs/"
+        http("DELETE", base + path + urllib.parse.quote(jid), key, timeout=30)
+    except (Fail, OSError, ValueError) as e:
+        log("everything: could not stop %s: %s" % (job, e))
 
 
 class Asks:
@@ -2303,7 +2355,7 @@ class Asks:
         self.items = {a["id"]: a for a in keep}
         try:
             # the messages themselves are in the chats; the file keeps what check_ask answers
-            atomic_write(ASKS, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply")}
+            atomic_write(ASKS, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply", "upload")}
                                            for a in keep], ensure_ascii=False))
         except OSError as e:
             log("everything: could not save the requests: %s" % e)
@@ -2358,13 +2410,27 @@ class Asks:
         with self.lock:
             return self.chat_locks.setdefault(cid, threading.Lock())
 
-    def start(self, text: str, chat: str = "", tools=None, via: str = "") -> dict:
+    def start(self, text: str, chat: str = "", tools=None, via: str = "", model: str = "", minutes=None,
+              files=None, context: str = "") -> dict:
         self.load()
         text = str(text or "").strip()
         if not text:
             raise Fail("the request is empty")
         if len(text) > ASK_TEXT_MAX:
             raise Fail("the request is longer than %d characters" % ASK_TEXT_MAX)
+        upload = ask_files(files, context)
+        if upload and tools is False:
+            raise Fail("files and context go in the agent's folder, so they need tools: leave tools out or set it "
+                       "to true")
+        if upload:
+            tools = True
+            names = [f["path"] for f in upload]
+            text += "\n\n[Attached, in the agent's folder: %s%s]" % (
+                ", ".join(names[:20]), " and %d more" % (len(names) - 20) if len(names) > 20 else "")
+        try:
+            minutes = max(1, min(int(minutes), AGENT_MINUTES_MAX)) if minutes not in (None, "") else 0
+        except (TypeError, ValueError):
+            raise Fail("max_minutes must be a whole number of minutes")
         aid, t = "ask_" + uuid.uuid4().hex[:16], now()
         via = one_line(via, 40)
         ask = {"id": uuid.uuid4().hex, "role": "user", "content": text, "images": [], "desk": {"via": via}}
@@ -2374,6 +2440,7 @@ class Asks:
         everything_add([ask, reply])
         a = {"id": aid, "status": "queued", "text": text, "via": via, "want": str(chat or "")[:200],
              "tools": tools if isinstance(tools, bool) else None, "chat": None, "started": t,
+             "model": one_line(model, 100), "minutes": minutes, "upload": upload, "job": "",
              "ask_msg": ask, "reply": reply}
         with self.changed:
             self.items[aid] = a
@@ -2389,6 +2456,7 @@ class Asks:
         a = self.items[aid]
         with self.slots:
             try:
+                self.stopped(a)
                 self.set(aid, status="filing")
                 self.stage(a, stage="filing")
                 base, key = credentials()
@@ -2400,7 +2468,9 @@ class Asks:
                 if not default:
                     raise Fail("your key may not use any chat model")
                 chats = desk_chats()
-                if a["want"]:
+                if a["want"].strip().lower() in (EVERYTHING_ID, EVERYTHING_TITLE.lower()):
+                    target = None           # kept out of the other chats: answered in Everything
+                elif a["want"]:
                     target = find_chat(chats, a["want"])
                     if not target:
                         raise Fail("no chat is called “%s” (list_chats shows them)" % a["want"])
@@ -2413,6 +2483,7 @@ class Asks:
                                 and m.get("status") == "done" and d.get("text"):
                             recent.append((d["text"], (d.get("chat") or {}).get("id") or ""))
                     target = desk_route(base, key, default, a["text"], chats[:ROUTE_CHATS], recent[-3:])
+                self.stopped(a)
                 where = {"id": target["id"], "title": chat_title(target)} if target else None
                 self.set(aid, status="working", chat=where or {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
                 self.stage(a, stage="working", chat=where)
@@ -2422,18 +2493,47 @@ class Asks:
                         (read_json(chat_path(EVERYTHING_ID), {}) or {})
                     if not isinstance(conv, dict):
                         raise Fail("the chat “%s” was deleted just now" % chat_title(target))
+                    self.stopped(a)
                     r = answer_in(base, key, conv, a, ids, default, chats if not target else None)
+                self.stopped(a)
                 self.finish(a, target, r)
             except Exception as e:      # noqa: BLE001 — every request ends, with its reason
                 err = str(e) if isinstance(e, Fail) else "could not reach the host (%s)" % e \
                     if isinstance(e, (OSError, ValueError)) else "it failed (%s: %s)" % (type(e).__name__, e)
+                if a.get("cancel"):
+                    err = "stopped by %s" % a["cancel"]
                 log("everything: %s failed: %s" % (aid, err))
                 try:
                     a["reply"] = dict(a["reply"], status="error", error=err, ended=ms(now()),
                                       desk=dict(a["reply"]["desk"], stage="done"))
                     everything_set(a["ask_msg"], a["reply"])
                 finally:
-                    self.set(aid, status="error", error=err, ended=now())
+                    self.set(aid, status="error", error=err, ended=now(), upload=[])
+
+    def stopped(self, a: dict) -> None:
+        if a.get("cancel"):
+            raise Fail("stopped")
+
+    def started_job(self, a: dict, job: str) -> None:
+        """The host job or task a request is waiting for, so cancel can stop it there too."""
+        self.set(a["id"], job=job)
+        if a.get("cancel"):
+            stop_job(job)
+
+    def cancel(self, aid: str, by: str) -> Optional[dict]:
+        """Stop a request that has not finished. Its chat gets nothing; Everything shows it stopped."""
+        self.load()
+        with self.changed:
+            a = self.items.get(aid)
+            if not a:
+                return None
+            if a.get("status") in ("done", "error"):
+                return dict(a)
+            a["cancel"] = one_line(by, 40) or "an AI agent"
+            job = a.get("job") or ""
+        if job:
+            stop_job(job)
+        return self.wait(aid, 20)
 
     def finish(self, a: dict, target: Optional[dict], r: dict) -> None:
         t = ms(now())
@@ -2463,7 +2563,7 @@ class Asks:
         files = [{"path": f.get("path"), "size": f.get("size")} for f in ((r.get("agent") or {}).get("files") or [])
                  if isinstance(f, dict) and f.get("new") is not False]
         self.set(a["id"], status="done", answer=strip_tags(r["content"])[:100000], kind=r["kind"], files=files,
-                 task=(r.get("agent") or {}).get("id") or "", ended=now(),
+                 task=(r.get("agent") or {}).get("id") or "", ended=now(), upload=[],
                  chat=filed and {"id": filed["id"], "title": filed["title"]} or
                  {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
 
@@ -2481,7 +2581,10 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     own = [m for m in msgs if m.get("role") == "assistant" and m.get("status") == "done"
            and not (here and (m.get("desk") or {}).get("chat"))]
     tools = a["tools"] if a["tools"] is not None else (own[-1].get("kind") == "agent" if own else True)
-    model = conv.get("model") if conv.get("model") in ids else default
+    if a.get("model") and a["model"] not in ids:
+        raise Fail("your key can't use the model %s; it can use: %s" % (a["model"], ", ".join(ids)))
+    model = a.get("model") or (conv.get("model") if conv.get("model") in ids else default)
+    minutes = a.get("minutes") or AGENT_MINUTES
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
         notes = memory_search(a["text"], 3, 3)
@@ -2507,18 +2610,21 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         prev = next((m for m in reversed(own) if m.get("kind") == "agent" and (m.get("agent") or {}).get("id")
                      and TASK_ID.match(str(m["agent"]["id"]))), None)
         body = {"task": agent_task_text(view, a["text"], a["via"]), "model": model,
-                "session": conv.get("id") or EVERYTHING_ID, "max_minutes": AGENT_MINUTES,
+                "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
                 "inherit": [prev["agent"]["id"]] if prev else []}
         if system:
             body["system"] = system
-        st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body)
-        if st == 403 and a["tools"] is None:
+        if a.get("upload"):
+            body["files"] = a["upload"]
+        st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body, timeout=180)
+        if st == 403 and a["tools"] is None and not a.get("upload"):
             tools = False               # this key may not use Tools: a plain reply, as the chat page would
         elif st != 202:
             raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
         else:
             tid = v["id"]
-            res = wait_task(base, key, tid, now() + (AGENT_MINUTES + 30) * 60)
+            ASKS_.started_job(a, "agent:" + tid)
+            res = wait_task(base, key, tid, now() + (minutes + 30) * 60)
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
             return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory,
@@ -2531,7 +2637,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     else:
         sys_plain = chat_system(conv, summary=True)
     out = chat_job(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
-                   conv.get("id") or EVERYTHING_ID, now() + 1800)
+                   conv.get("id") or EVERYTHING_ID, now() + 1800, on_id=lambda j: ASKS_.started_job(a, j))
     return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
             "usage": out["usage"], "finish": out["finish"], "memory": memory}
 
@@ -2543,8 +2649,10 @@ EVERYTHING_RULES = (
     "their saved memory and the files its agent made in those chats. Send it a request with ask, in plain words, "
     "as the person would write it: it is filed into the chat it belongs to (or answered in Everything when none "
     "fits) and answered there with that chat's history, so you get the answer they would get in that chat. The "
-    "request and the answer are saved in that chat, where the person sees them. An answer that uses tools can take "
-    "minutes: ask waits up to 45 seconds, then gives an id for check_ask.")
+    "request and the answer are saved in that chat, where the person sees them. With tools it is a full agent on the "
+    "mtplx host (shell, files, web search) and can do work as well as answer: send material it needs with files or "
+    "context. An answer that uses tools can take minutes: ask waits up to 45 seconds, then gives an id for "
+    "check_ask.")
 
 
 def everything_tools() -> list:
@@ -2558,16 +2666,43 @@ def everything_tools() -> list:
          "inputSchema": {"type": "object", "properties": {
              "message": {"type": "string", "description": "The request, as the person would write it."},
              "chat": {"type": "string", "description": "Optional: the title of the chat to use (see list_chats), "
-                                                       "instead of letting Everything choose."},
+                                                       "instead of letting Everything choose, or \"Everything\" to "
+                                                       "keep it out of the other chats."},
              "tools": {"type": "boolean", "description": "Optional: true for the agent with tools (shell, files, web "
                                                          "search), false for a quick plain reply. By default it runs "
                                                          "the way that chat's last reply did."},
+             "context": {"type": "string", "description": "Optional: material the request needs (documents, code, "
+                                                           "data). It is saved as CONTEXT.md in the agent's folder, "
+                                                           "so the request runs with tools."},
+             "files": {"type": "array", "maxItems": ASK_FILES_MAX,
+                       "description": "Optional: files to put in the agent's folder before it starts (20 MB in all, "
+                                      "with context). The request runs with tools.",
+                       "items": {"type": "object", "required": ["path", "content"], "properties": {
+                           "path": {"type": "string", "description": "Relative path, e.g. data/sales.csv"},
+                           "content": {"type": "string", "description": "The file's text (or base64)."},
+                           "encoding": {"type": "string", "enum": ["utf-8", "base64"]}}}},
+             "model": {"type": "string", "description": "Optional: the model to use instead of the chat's own. "
+                                                         "Leave it out unless the person asked for one."},
+             "max_minutes": {"type": "integer", "minimum": 1, "maximum": AGENT_MINUTES_MAX,
+                             "description": "Optional: the agent's time limit in minutes (default %d)."
+                                            % AGENT_MINUTES},
              "wait_seconds": wait}, "required": ["message"]},
          "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
         {"name": "check_ask", "title": "Check a request",
          "description": "The answer to a request that ask gave an id for, or how far it has got.",
          "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "wait_seconds": wait},
                          "required": ["id"]},
+         "annotations": {"readOnlyHint": True}},
+        {"name": "cancel_ask", "title": "Stop a request",
+         "description": "Stop a request that is still working. Nothing is added to its chat; Everything shows it "
+                        "as stopped.",
+         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True}},
+        {"name": "list_asks", "title": "List recent requests",
+         "description": "Recent requests to Everything, newest first: id, status, the chat each went to and who "
+                        "sent it. Use it to find an id you lost.",
+         "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50,
+                                                                    "description": "How many (default 10)."}}},
          "annotations": {"readOnlyHint": True}},
         {"name": "list_chats", "title": "List chats",
          "description": "The person's chats: title, when each was last active and what it is about.",
@@ -2595,6 +2730,8 @@ def ask_reply(a: Optional[dict]) -> dict:
         if a.get("files"):
             t += " Files it made (get_file, id %s): %s." % (a["id"], ", ".join(str(f["path"]) for f in a["files"][:30]))
         return text(t)
+    if a["status"] == "error" and a.get("cancel"):
+        return text("Stopped by %s. Nothing was added to the person's chats." % a["cancel"])
     if a["status"] == "error":
         return text("The request failed: %s" % a.get("error"), True)
     return text("Still working%s. Request id: %s. Call check_ask with it for the answer." % (
@@ -2608,6 +2745,20 @@ def everything_list() -> str:
         lines.append("- %s (last active %s%s): %s" % (chat_title(c), t, ", pinned" if c.get("pinned") else "",
                                                      one_line(chat_card(c), 200) or "no requests yet"))
     return "\n".join(lines) or "No chats yet."
+
+
+def everything_asks(limit: int) -> str:
+    ASKS_.load()
+    with ASKS_.lock:
+        items = [dict(a) for a in sorted(ASKS_.items.values(), key=lambda a: -(a.get("started") or 0))[:limit]]
+    lines = []
+    for a in items:
+        t = dt.datetime.fromtimestamp(a.get("started") or 0).strftime("%Y-%m-%d %H:%M")
+        status = "stopped" if a.get("cancel") and a.get("status") == "error" else a.get("status")
+        lines.append("- %s (%s, %s, in %s, from %s): %s" % (
+            a["id"], t, status, (a.get("chat") or {}).get("title") or "no chat yet",
+            a.get("via") or "the chat page", one_line(a.get("text"), 100)))
+    return "\n".join(lines) or "No requests in the last 48 hours."
 
 
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
@@ -2656,7 +2807,7 @@ class EverythingMCP:
         self.lock = threading.Lock()
         self.sessions = {}                  # Mcp-Session-Id -> the caller's name
 
-    def handle(self, msg, session: str):
+    def handle(self, msg, session: str, app: str = ""):
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, ""
         mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
@@ -2670,8 +2821,10 @@ class EverythingMCP:
                 with self.lock:
                     if len(self.sessions) > 500:
                         self.sessions.clear()
-                    self.sessions[new] = agent_name(params.get("clientInfo"))
-                res = {"protocolVersion": v if v in ("2025-06-18", "2025-03-26", "2024-11-05") else "2025-06-18",
+                    info = params.get("clientInfo")
+                    self.sessions[new] = agent_name(info) if (info or not app) else app
+                res = {"protocolVersion": v if v in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+                       else "2025-06-18",
                        "capabilities": {"tools": {}}, "instructions": EVERYTHING_RULES,
                        "serverInfo": {"name": "mtplx-everything", "title": "Everything", "version": VERSION}}
             elif method == "ping":
@@ -2680,8 +2833,12 @@ class EverythingMCP:
                 res = {"tools": everything_tools()}
             elif method == "tools/call":
                 with self.lock:
-                    via = self.sessions.get(session) or "an AI agent"
+                    via = self.sessions.get(session) or app or "an AI agent"
                 res = self.call(str(params.get("name") or ""), params.get("arguments") or {}, via)
+            elif method in ("resources/list", "resources/templates/list", "prompts/list"):
+                res = {method.split("/")[0] if method != "resources/templates/list" else "resourceTemplates": []}
+            elif method == "logging/setLevel":
+                res = {}
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}}, ""
         except Fail as e:
@@ -2699,10 +2856,27 @@ class EverythingMCP:
         if name == "ask":
             tools = args.get("tools")
             a = ASKS_.start(str(args.get("message") or ""), str(args.get("chat") or ""),
-                            tools if isinstance(tools, bool) else None, via)
+                            tools if isinstance(tools, bool) else None, via, model=str(args.get("model") or ""),
+                            minutes=args.get("max_minutes"), files=args.get("files"),
+                            context=str(args.get("context") or ""))
             return ask_reply(ASKS_.wait(a["id"], wait))
         if name == "check_ask":
             return ask_reply(ASKS_.wait(str(args.get("id") or ""), wait))
+        if name == "cancel_ask":
+            a = ASKS_.cancel(str(args.get("id") or ""), via)
+            if a and a.get("status") not in ("done", "error"):
+                return {"content": [{"type": "text", "text": "It stops as soon as it can (it may be waiting for "
+                                                             "another request). check_ask shows when it has."}]}
+            if a and a.get("status") == "done":
+                return {"content": [{"type": "text", "text": "It had already finished, so there was nothing to "
+                                                             "stop.\n\n" + ask_reply(a)["content"][0]["text"]}]}
+            return ask_reply(a)
+        if name == "list_asks":
+            try:
+                limit = max(1, min(int(args.get("limit") or 10), 50))
+            except (TypeError, ValueError):
+                limit = 10
+            return {"content": [{"type": "text", "text": everything_asks(limit)}]}
         if name == "list_chats":
             return {"content": [{"type": "text", "text": everything_list()}]}
         if name == "get_file":
@@ -2711,6 +2885,255 @@ class EverythingMCP:
 
 
 EVERYTHING_MCP = EverythingMCP()
+
+
+# ---------------------------------------------------------------------- signing in to Everything (OAuth)
+#
+# claude.ai's connectors (and Claude Desktop's) can't send a key with each request: they sign in with
+# OAuth 2.1, so the home base is its own sign-in server for /everything/mcp, as the host's task server
+# is for its own. The app registers itself (RFC 7591; the client id is signed here, nothing is
+# stored), opens /oauth/authorize, where the person types their mtplx key (or Everything key) on this
+# home base's page, and swaps the code (PKCE S256) for tokens that open Everything and nothing else:
+# access 24 hours, refresh 90 days and replaced at each use. homebase.json keeps only their hashes,
+# per app; Settings > Home Base > Everything lists the apps and signs them out, and a new owner key
+# signs them all out.
+
+OAUTH_SECRET = HOME / "everything" / "oauth.secret"
+OAUTH_SCOPE = "everything"
+OAUTH_CODE_S = 600
+OAUTH_ACCESS_S = 24 * 3600
+OAUTH_REFRESH_S = 90 * 24 * 3600
+OAUTH_GRACE_S = 600                 # the refresh token just replaced still works this long (a lost answer)
+OAUTH_APPS_MAX = 20
+OAUTH_LOOPBACK = ("localhost", "127.0.0.1", "::1")
+OAUTH_BAD_SCHEMES = ("javascript", "data", "file", "vbscript", "about", "blob", "ftp", "ws", "wss")
+OAUTH_FIELDS = ("client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state",
+                "scope", "resource")
+TS_HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$")
+
+
+def b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def sha_hex(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+class OAuth:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.spent = {}                     # sign-in codes used -> when they expire
+        self.key = b""
+
+    def secret(self) -> bytes:
+        with self.lock:
+            if not self.key:
+                try:
+                    s = OAUTH_SECRET.read_bytes()
+                except OSError:
+                    s = b""
+                if len(s) < 32:
+                    s = os.urandom(32)
+                    atomic_write(OAUTH_SECRET, s, 0o600)
+                self.key = s
+            return self.key
+
+    def mac(self, kind: str, body: str) -> str:
+        return b64u(hmac.new(self.secret(), (kind + "." + body).encode(), hashlib.sha256).digest()[:24])
+
+    def seal(self, kind: str, data: dict) -> str:
+        body = b64u(json.dumps(data, separators=(",", ":")).encode())
+        return body + "." + self.mac(kind, body)
+
+    def open(self, tok, kind: str) -> Optional[dict]:
+        if not isinstance(tok, str) or not tok.isascii() or len(tok) > 8000 or tok.count(".") != 1:
+            return None
+        body, mac = tok.split(".")
+        if not hmac.compare_digest(mac, self.mac(kind, body)):
+            return None
+        try:
+            d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        except ValueError:
+            return None
+        if not isinstance(d, dict) or ("exp" in d and not (isinstance(d["exp"], (int, float)) and d["exp"] > now())):
+            return None
+        return d
+
+    def use_code(self, jti: str, exp: float) -> bool:
+        """A sign-in code works once."""
+        t = now()
+        with self.lock:
+            for j in [j for j, e in self.spent.items() if e < t]:
+                del self.spent[j]
+            if jti in self.spent:
+                return False
+            self.spent[jti] = exp
+            return True
+
+    def apps_change(self, fn):
+        with Locked(HB_CONF):
+            conf = read_json(HB_CONF, {})
+            e = dict(conf.get("everything") or {})
+            apps = [g for g in e.get("apps") or [] if isinstance(g, dict) and (g.get("refresh_exp") or 0) > now()]
+            out = fn(apps)
+            e["apps"] = apps
+            conf["everything"] = e
+            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        return out
+
+    def issue(self, app: Optional[str], name: str, client: str) -> dict:
+        """New tokens: for a new sign-in (app None), or replacing an app's (a refresh)."""
+        access, refresh, t = "mtea_" + b64u(os.urandom(32)), "mter_" + b64u(os.urandom(32)), int(now())
+
+        def fn(apps):
+            g = next((x for x in apps if x.get("id") == app), None) if app else None
+            if app and g is None:
+                return False
+            if g is None:
+                g = {"id": uuid.uuid4().hex[:12], "app": one_line(name, 60) or "an app", "client": client, "made": t}
+                apps.append(g)
+            else:
+                g.update(old_refresh=g.get("refresh"), old_exp=t + OAUTH_GRACE_S)
+            g.update(access=sha_hex(access), access_exp=t + OAUTH_ACCESS_S, refresh=sha_hex(refresh),
+                     refresh_exp=t + OAUTH_REFRESH_S, used=t)
+            apps.sort(key=lambda x: -(x.get("used") or x.get("made") or 0))
+            del apps[OAUTH_APPS_MAX:]
+            return True
+        if not self.apps_change(fn):
+            return {}
+        return {"access_token": access, "token_type": "Bearer", "expires_in": OAUTH_ACCESS_S, "scope": OAUTH_SCOPE,
+                "refresh_token": refresh}
+
+    def app_for_access(self, tok: str) -> Optional[dict]:
+        if not tok.startswith("mtea_"):
+            return None
+        h, t = sha_hex(tok), now()
+        return next((g for g in everything_conf().get("apps") or [] if isinstance(g, dict) and g.get("access")
+                     and hmac.compare_digest(str(g["access"]), h) and (g.get("access_exp") or 0) > t), None)
+
+    def app_for_refresh(self, tok: str, client: str) -> Optional[dict]:
+        if not tok.startswith("mter_"):
+            return None
+        h, t = sha_hex(tok), now()
+        for g in everything_conf().get("apps") or []:
+            if not isinstance(g, dict) or g.get("client") != client:
+                continue
+            if g.get("refresh") and hmac.compare_digest(str(g["refresh"]), h) and (g.get("refresh_exp") or 0) > t:
+                return g
+            if g.get("old_refresh") and hmac.compare_digest(str(g["old_refresh"]), h) and (g.get("old_exp") or 0) > t:
+                return g
+        return None
+
+    def sign_out(self, app: str = "") -> int:
+        def fn(apps):
+            n = len(apps)
+            apps[:] = [g for g in apps if app and g.get("id") != app]
+            return n - len(apps)
+        return self.apps_change(fn)
+
+
+OAUTH = OAuth()
+
+
+def redirect_allowed(uri) -> bool:
+    if not isinstance(uri, str) or len(uri) > 2000:
+        return False
+    p = urllib.parse.urlsplit(uri)
+    scheme = p.scheme.lower()
+    if p.fragment:
+        return False
+    if scheme == "https":
+        return bool(p.hostname)
+    if scheme == "http":
+        return p.hostname in OAUTH_LOOPBACK
+    return scheme not in OAUTH_BAD_SCHEMES and bool(re.match(r"^[a-z][a-z0-9+.-]*$", scheme))
+
+
+def redirect_matches(registered: list, given: str) -> bool:
+    if given in registered:
+        return True
+    g = urllib.parse.urlsplit(given)
+    if g.scheme == "http" and g.hostname in OAUTH_LOOPBACK:     # RFC 8252: any port on loopback
+        return any(urllib.parse.urlsplit(r).scheme == "http" and urllib.parse.urlsplit(r).hostname == g.hostname
+                   and urllib.parse.urlsplit(r).path == g.path and urllib.parse.urlsplit(r).query == g.query
+                   for r in registered)
+    return False
+
+
+def with_query(uri: str, params: dict) -> str:
+    p = urllib.parse.urlsplit(uri)
+    extra = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, p.query + ("&" if p.query and extra else "") + extra,
+                                    ""))
+
+
+def redirect_label(uri: str) -> str:
+    p = urllib.parse.urlsplit(uri)
+    if p.scheme == "http" and p.hostname in OAUTH_LOOPBACK:
+        return "an app on that computer (localhost)"
+    if p.scheme == "https":
+        return p.hostname or uri
+    return "the app that opens %s:// links" % p.scheme
+
+
+SIGNIN_CSS = """
+:root{color-scheme:light dark;--fg:#1d1d1f;--muted:#6e6e73;--bg:#f2f2f7;--card:#fff;--line:#d2d2d7;--accent:#0071e3;
+--bad:#d70015}
+@media (prefers-color-scheme:dark){:root{--fg:#f5f5f7;--muted:#98989d;--bg:#000;--card:#1c1c1e;--line:#38383a;
+--accent:#0a84ff;--bad:#ff453a}}
+*{box-sizing:border-box}body{margin:0;font:17px/1.47 -apple-system,system-ui,sans-serif;color:var(--fg);
+background:var(--bg)}main{max-width:34rem;margin:0 auto;padding:2.5rem 1.25rem}
+h1{font-size:1.6rem;line-height:1.2;margin:0 0 1rem}p,li{margin:.5rem 0}ul{padding-left:1.2rem}
+.card{background:var(--card);border-radius:12px;padding:1rem 1.1rem;margin:1rem 0}
+.muted{color:var(--muted);font-size:.88rem}.bad{color:var(--bad);font-weight:600}
+label{display:block;font-weight:600;margin:.25rem 0}input[type=password]{width:100%;font:inherit;padding:.6rem .75rem;
+border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg)}
+.row{display:flex;gap:.6rem;margin-top:1rem}button{font:inherit;padding:.55rem 1.2rem;border-radius:980px;border:0;
+background:var(--card);color:var(--accent);cursor:pointer}button.primary{background:var(--accent);color:#fff}
+code{font:.9em ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+"""
+
+
+def signin_page(title: str, body: str) -> bytes:
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport "
+            "content='width=device-width,initial-scale=1'><meta name=robots content=noindex><title>%s</title>"
+            "<style>%s</style></head><body><main>%s</main></body></html>"
+            % (html_escape(title), SIGNIN_CSS, body)).encode("utf-8")
+
+
+def signin_form(client: dict, redirect: str, params: dict, error: str = "") -> bytes:
+    hidden = "".join('<input type=hidden name=%s value="%s">' % (f, html_escape(str(params[f])))
+                     for f in OAUTH_FIELDS if params.get(f))
+    err = '<p class=bad role=alert>%s</p>' % html_escape(error) if error else ""
+    body = """
+<h1>Connect an App to Everything</h1>
+<p>An app that calls itself <b>%s</b> wants to use Everything on your home base.</p>
+<div class=card><ul>
+<li>It can send requests to Everything. Each one is filed into the chat it belongs in and answered there, with
+your memory and your Tools, and saved in that chat.</li>
+<li>It can see your chats' titles and what each is about, and read the files its requests' agents made.</li>
+<li>It gets a token that opens Everything and nothing else. It never sees your key.</li>
+<li>You can sign it out in the chat page: Settings &gt; Home Base &gt; Everything.</li>
+</ul></div>
+<p class=muted>After you connect, you go back to <b>%s</b>. Only continue if you started this there.</p>
+<form method=post autocomplete=on>%s
+<input type=text name=username value=mtplx autocomplete=username hidden>
+<label for=key>Your mtplx key</label>
+<input id=key type=password name=key placeholder="mtr_..." autocomplete=current-password required>
+%s
+<div class=row><button class=primary name=action value=connect>Connect</button>
+<button name=action value=cancel formnovalidate>Cancel</button></div>
+</form>
+<p class=muted>The key you use in the chat page. It starts with <code>mtr_</code>. Your Everything key works
+too.</p>
+""" % (html_escape(client.get("n") or "an unnamed app"), html_escape(redirect_label(redirect)), hidden, err)
+    return signin_page("Connect to Everything", body)
+
+
+def html_escape(s: str) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            .replace("'", "&#x27;"))
 
 
 # ---------------------------------------------------------------------- home base server
@@ -3767,12 +4190,21 @@ def make_handler(home: Home):
             self.end_headers()
             self.wfile.write(data)
 
+        def end_headers(self) -> None:
+            # a request refused before its body was read: the body is still in the connection, and
+            # would be read as the next request on it (claude.ai's first call is such a request)
+            if not getattr(self, "body_read", True) and int(self.headers.get("Content-Length") or 0) > 0:
+                self.send_header("Connection", "close")
+            super().end_headers()
+
         def body(self):
             n = int(self.headers.get("Content-Length") or 0)
             if n > CHAT_MAX:
                 raise Fail("too large")
+            data = self.rfile.read(n)
+            self.body_read = True
             try:
-                return json.loads(self.rfile.read(n) or b"{}")
+                return json.loads(data or b"{}")
             except ValueError:
                 raise Fail("body must be JSON")
 
@@ -3806,6 +4238,7 @@ def make_handler(home: Home):
             self.route("DELETE")
 
         def route(self, method: str) -> None:
+            self.body_read = False
             u = urllib.parse.urlsplit(self.path)
             parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/")]
             try:
@@ -3815,6 +4248,8 @@ def make_handler(home: Home):
                     return self.browser_mcp(method)
                 if parts == ["everything", "mcp"]:
                     return self.everything_mcp(method)
+                if parts[:1] in ([".well-known"], ["oauth"]):
+                    return self.oauth(method, parts, u.query)
                 if parts[:1] != ["api"]:
                     return self.send(404, {"error": "not found"})
                 # tailscale serve/funnel is the only thing that can reach 127.0.0.1 here, and it
@@ -3996,6 +4431,13 @@ def make_handler(home: Home):
                 key = "mte_" + base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
                 everything_save(key=hashlib.sha256(key.encode()).hexdigest(), made=int(now()))
                 return self.send(200, dict(everything_status(), new_key=key))
+            if p[:1] == ["apps"] and len(p) <= 2 and method == "DELETE":
+                # sign out one app that signed in (claude.ai), or all of them
+                if len(p) == 2 and not OAUTH.sign_out(p[1]):
+                    return self.send(404, {"error": "no app signed in with that id"})
+                if len(p) == 1:
+                    OAUTH.sign_out()
+                return self.send(200, everything_status())
             if p == ["asks"] and method == "POST":
                 b = self.body()
                 tools = b.get("tools")
@@ -4019,12 +4461,24 @@ def make_handler(home: Home):
             e = everything_conf()
             auth = self.headers.get("Authorization", "")
             tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not (tok.startswith("mte_") and tok.isascii() and e.get("key")
-                    and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), e["key"])):
-                if auth:
+            app = None
+            ok = bool(tok.startswith("mte_") and tok.isascii() and e.get("key")
+                      and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), e["key"]))
+            if not ok and tok.isascii():
+                app = OAUTH.app_for_access(tok)
+            if not ok and not app:
+                if auth and not tok.startswith("mtea_"):    # an app's expired token is not a guess
                     home.wrong_try(client)
-                return self.send(401, {"error": "this Everything key is not valid (make a new one in the chat page: "
-                                                "Settings > Home Base > Everything)"})
+                base = self.public_base()
+                hdr = 'Bearer scope="%s"' % OAUTH_SCOPE
+                if base:
+                    hdr += ', resource_metadata="%s/.well-known/oauth-protected-resource/everything/mcp"' % base
+                if auth:
+                    hdr += ', error="invalid_token"'
+                return self.send_raw(401, json.dumps({
+                    "error": "this Everything key or sign-in is not valid (make a key in the chat page: Settings > "
+                             "Home Base > Everything, or sign in again)"}).encode(), "application/json",
+                    {"WWW-Authenticate": hdr})
             if not e.get("agents"):
                 return self.send(403, {"error": "other agents may not ask Everything right now: turn it on in the "
                                                 "chat page (Settings > Home Base > Everything)"})
@@ -4039,16 +4493,16 @@ def make_handler(home: Home):
             if method != "POST":
                 return self.send(405, {"error": "use POST"})
             msg, session = self.body(), self.headers.get("Mcp-Session-Id", "")
-            new = ""
+            new, name = "", (app or {}).get("app") or ""
             if isinstance(msg, list):
                 out = []
                 for m in msg:
-                    r, n = EVERYTHING_MCP.handle(m, session)
+                    r, n = EVERYTHING_MCP.handle(m, session, name)
                     new = new or n
                     if r:
                         out.append(r)
             else:
-                out, new = EVERYTHING_MCP.handle(msg, session)
+                out, new = EVERYTHING_MCP.handle(msg, session, name)
             if not out:
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
@@ -4064,6 +4518,210 @@ def make_handler(home: Home):
             self.end_headers()
             self.wfile.write(data)
             return None
+
+        # -- signing in to Everything (OAuth; see "signing in to Everything") ------------------
+
+        def public_base(self) -> str:
+            """This home base's address as the app reached it: its tailnet name (Funnel or Serve),
+            or 127.0.0.1 for tests. Anything else gets no sign-in."""
+            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
+            name = host.lower().rsplit(":", 1)[0]
+            if TS_HOST.match(name):
+                return "https://" + host.lower()
+            if name in ("127.0.0.1", "localhost"):
+                return "http://" + host.lower()
+            return ""
+
+        def send_raw(self, code: int, data: bytes, ctype: str, headers: Optional[dict] = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def oauth_json(self, code: int, obj: dict, headers: Optional[dict] = None) -> None:
+            self.send_raw(code, json.dumps(obj).encode(), "application/json",
+                          dict({"Access-Control-Allow-Origin": "*"}, **(headers or {})))
+
+        def oauth_error(self, code: int, error: str, desc: str) -> None:
+            self.oauth_json(code, {"error": error, "error_description": desc})
+
+        def oauth_page(self, code: int, page: bytes) -> None:
+            self.send_raw(code, page, "text/html", {"X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+                                                     "Content-Security-Policy": "default-src 'none'; style-src "
+                                                     "'unsafe-inline'; frame-ancestors 'none'"})
+
+        def form(self) -> dict:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 64 * 1024:
+                raise Fail("too large")
+            raw = self.rfile.read(n).decode("utf-8", "replace")
+            self.body_read = True
+            return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+        def oauth(self, method: str, parts: list, query: str) -> None:
+            base = self.public_base()
+            path = "/" + "/".join(parts)
+            if not base:
+                return self.send(404, {"error": "not found"})
+            if method == "GET" and path in ("/.well-known/oauth-protected-resource",
+                                            "/.well-known/oauth-protected-resource/everything/mcp"):
+                return self.oauth_json(200, {
+                    "resource": base + "/everything/mcp", "authorization_servers": [base],
+                    "scopes_supported": [OAUTH_SCOPE], "bearer_methods_supported": ["header"],
+                    "resource_name": "Everything"})
+            if method == "GET" and path in ("/.well-known/oauth-authorization-server",
+                                            "/.well-known/oauth-authorization-server/everything/mcp"):
+                return self.oauth_json(200, {
+                    "issuer": base, "authorization_endpoint": base + "/oauth/authorize",
+                    "token_endpoint": base + "/oauth/token", "registration_endpoint": base + "/oauth/register",
+                    "scopes_supported": [OAUTH_SCOPE], "response_types_supported": ["code"],
+                    "response_modes_supported": ["query"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "authorization_response_iss_parameter_supported": True})
+            if path == "/oauth/register" and method == "POST":
+                return self.oauth_register()
+            if path == "/oauth/authorize" and method in ("GET", "POST"):
+                return self.oauth_authorize(method, query, base)
+            if path == "/oauth/token" and method == "POST":
+                return self.oauth_token()
+            return self.send(404, {"error": "not found"})
+
+        def oauth_register(self) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 64 * 1024:
+                return self.oauth_error(400, "invalid_client_metadata", "too large")
+            data = self.rfile.read(n)
+            self.body_read = True
+            try:
+                meta = json.loads(data or b"{}")
+            except ValueError:
+                meta = None
+            if not isinstance(meta, dict):
+                return self.oauth_error(400, "invalid_client_metadata", "the body must be a JSON object")
+            uris = meta.get("redirect_uris")
+            if not isinstance(uris, list) or not 1 <= len(uris) <= 10 or not all(redirect_allowed(x) for x in uris):
+                return self.oauth_error(400, "invalid_redirect_uri", "redirect_uris must be 1-10 allowed URLs")
+            how = meta.get("token_endpoint_auth_method") or "none"
+            how = how if how in ("none", "client_secret_post", "client_secret_basic") else "none"
+            name = re.sub(r"[\x00-\x1f]", "", str(meta.get("client_name") or ""))[:80]
+            issued = int(now())
+            cid = OAUTH.seal("client", {"n": name, "r": uris, "m": how, "t": issued})
+            out = {"client_id": cid, "client_id_issued_at": issued, "redirect_uris": uris,
+                   "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+                   "token_endpoint_auth_method": how, "scope": OAUTH_SCOPE}
+            if name:
+                out["client_name"] = name
+            if how != "none":
+                out.update(client_secret=OAUTH.mac("client-secret", cid), client_secret_expires_at=0)
+            return self.oauth_json(201, out)
+
+        def oauth_back(self, redirect: str, params: dict, base: str, **fields) -> None:
+            fields.setdefault("state", params.get("state"))
+            fields["iss"] = base
+            self.send_response(302)
+            self.send_header("Location", with_query(redirect, fields))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def oauth_authorize(self, method: str, query: str, base: str) -> None:
+            params = self.form() if method == "POST" else \
+                {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+            client = OAUTH.open(params.get("client_id", ""), "client")
+            if not client:
+                return self.oauth_page(400, signin_page("Sign-in link not valid", (
+                    "<h1>This sign-in link isn't valid</h1><p>The app isn't registered with this home base. Remove "
+                    "the connector in the app and add it again.</p>")))
+            regs = [x for x in client.get("r") or [] if isinstance(x, str)]
+            redirect = params.get("redirect_uri") or (regs[0] if len(regs) == 1 else "")
+            if not redirect or not redirect_matches(regs, redirect):
+                return self.oauth_page(400, signin_page("Sign-in link not valid", (
+                    "<h1>This sign-in link isn't valid</h1><p>Its return address isn't the one the app "
+                    "registered.</p>")))
+            res = (params.get("resource") or "").rstrip("/")
+            if params.get("response_type") != "code":
+                return self.oauth_back(redirect, params, base, error="unsupported_response_type",
+                                       error_description="only response_type=code")
+            if not params.get("code_challenge") or params.get("code_challenge_method") != "S256":
+                return self.oauth_back(redirect, params, base, error="invalid_request",
+                                       error_description="PKCE with S256 is required")
+            if res and res not in (base, base + "/everything/mcp"):
+                return self.oauth_back(redirect, params, base, error="invalid_target",
+                                       error_description="this server signs in to %s/everything/mcp" % base)
+            params["redirect_uri"] = redirect
+            if method == "GET":
+                return self.oauth_page(200, signin_form(client, redirect, params))
+            if params.get("action") == "cancel":
+                return self.oauth_back(redirect, params, base, error="access_denied",
+                                       error_description="the person declined")
+            ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            if home.is_locked(ip):
+                return self.oauth_page(429, signin_page("Too many tries", (
+                    "<h1>Too many wrong keys</h1><p>Wait 15 minutes and try again.</p>")))
+            e = everything_conf()
+            if not e.get("agents"):
+                return self.oauth_page(200, signin_form(client, redirect, params, (
+                    "Other agents may not ask Everything right now. Turn on Let Other Agents Ask in the chat page "
+                    "(Settings > Home Base > Everything), then press Connect again.")))
+            key = params.get("key", "").strip()
+            ok = bool(key) and key.isascii() and (home.check("Bearer " + key) == "ok" or bool(
+                key.startswith("mte_") and e.get("key") and hmac.compare_digest(sha_hex(key), e["key"])))
+            if not ok:
+                home.wrong_try(ip)
+                time.sleep(1.0)
+                return self.oauth_page(200, signin_form(client, redirect, params,
+                                                        "That key wasn't accepted. Check it and try again."))
+            code = OAUTH.seal("code", {"c": sha_hex(params["client_id"])[:16], "n": client.get("n") or "",
+                                       "r": redirect, "ch": params["code_challenge"], "j": b64u(os.urandom(9)),
+                                       "exp": int(now()) + OAUTH_CODE_S})
+            log("everything: %s signed in" % (one_line(client.get("n"), 60) or "an app"))
+            return self.oauth_back(redirect, params, base, code=code)
+
+        def oauth_token(self) -> None:
+            form = self.form()
+            cid, secret = form.get("client_id", ""), form.get("client_secret", "")
+            basic = self.headers.get("Authorization") or ""
+            if basic[:6].lower() == "basic ":
+                try:
+                    c, _, s = base64.b64decode(basic[6:].strip()).decode().partition(":")
+                    cid, secret = urllib.parse.unquote_plus(c) or cid, urllib.parse.unquote_plus(s) or secret
+                except (ValueError, UnicodeDecodeError):
+                    return self.oauth_error(401, "invalid_client", "bad Basic credentials")
+            client = OAUTH.open(cid, "client")
+            if not client:
+                return self.oauth_error(401, "invalid_client", "unknown app: register again")
+            if client.get("m", "none") != "none" and not (
+                    secret and secret.isascii() and hmac.compare_digest(secret, OAUTH.mac("client-secret", cid))):
+                return self.oauth_error(401, "invalid_client", "wrong client secret")
+            tag, grant = sha_hex(cid)[:16], form.get("grant_type")
+            if grant == "authorization_code":
+                code = OAUTH.open(form.get("code", ""), "code")
+                if not code or code.get("c") != tag:
+                    return self.oauth_error(400, "invalid_grant", "the code is wrong or expired")
+                if form.get("redirect_uri") and form["redirect_uri"] != code.get("r"):
+                    return self.oauth_error(400, "invalid_grant", "redirect_uri does not match")
+                verifier = form.get("code_verifier", "")
+                if not verifier or not verifier.isascii() or not hmac.compare_digest(
+                        b64u(hashlib.sha256(verifier.encode()).digest()), str(code.get("ch") or "")):
+                    return self.oauth_error(400, "invalid_grant", "PKCE verification failed")
+                if not OAUTH.use_code(str(code.get("j")), float(code.get("exp") or 0)):
+                    return self.oauth_error(400, "invalid_grant", "the code was already used")
+                out = OAUTH.issue(None, code.get("n") or client.get("n") or "", tag)
+            elif grant == "refresh_token":
+                rt = form.get("refresh_token", "")
+                g = OAUTH.app_for_refresh(rt, tag) if rt.isascii() else None
+                out = OAUTH.issue(g["id"], "", tag) if g else {}
+                if not out:
+                    return self.oauth_error(400, "invalid_grant", "the refresh token is wrong, expired or signed out")
+            else:
+                return self.oauth_error(400, "unsupported_grant_type", "use authorization_code or refresh_token")
+            return self.oauth_json(200, out, {"Pragma": "no-cache"})
 
         def push(self, method: str, p: list) -> None:
             if p == [] and method == "GET":
@@ -4422,11 +5080,11 @@ def revoke_old_access(why: str) -> None:
             BROWSER.stop()
         except Exception:  # noqa: BLE001 — not running in this process (the installer)
             pass
-    if everything_conf().get("key") or everything_conf().get("agents"):
-        everything_save(key="", agents=False)
+    if everything_conf().get("key") or everything_conf().get("agents") or everything_conf().get("apps"):
+        everything_save(key="", agents=False, apps=[])
     if push_list():
         push_save([])
-    log("home base: browser key, Everything key and notification devices cleared (%s)" % why)
+    log("home base: browser key, Everything key and sign-ins, and notification devices cleared (%s)" % why)
 
 
 def home_setup(port: int, origins: list, quiet: bool = False) -> None:
@@ -4870,6 +5528,11 @@ def selftest() -> int:
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh":
                 if "?" not in self.path and seen.get("expired"):      # the host's 48 hours are over
                     return self.reply(404, {"error": "unknown task"})
+                if seen.get("agent_slow") == "stopped":
+                    return self.reply(404, {"error": "unknown task"})
+                if seen.get("agent_slow"):
+                    time.sleep(0.2)
+                    return self.reply(200, {"status": "running"})
                 return self.reply(200, {"status": "done"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
                 return self.reply(200, {"status": "done", "answer": seen.get("agent_answer", "agent answer"),
@@ -4897,6 +5560,8 @@ def selftest() -> int:
 
         def do_DELETE(self):
             seen["deleted"].append(self.path)
+            if self.path == "/tasks/v1/agent/tasks/agent_abcdefgh" and seen.get("agent_slow"):
+                seen["agent_slow"] = "stopped"
             return self.reply(200, {"ok": True})
 
     fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
@@ -5363,8 +6028,8 @@ def selftest() -> int:
             sid, iv = r.headers["Mcp-Session-Id"], json.loads(r.read())
         ok(sid and "Everything" in iv["result"]["instructions"], "everything mcp: initialize")
         st, v = emcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, EK, sid)
-        ok([t["name"] for t in v["result"]["tools"]] == ["ask", "check_ask", "list_chats", "get_file"],
-           "everything mcp: its tools")
+        ok([t["name"] for t in v["result"]["tools"]] == ["ask", "check_ask", "cancel_ask", "list_asks", "list_chats",
+                                                         "get_file"], "everything mcp: its tools")
         st, v = emcp({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                       "params": {"name": "list_chats", "arguments": {}}}, EK, sid)
         lst = v["result"]["content"][0]["text"]
@@ -5388,6 +6053,155 @@ def selftest() -> int:
             "id": "ask_0000000000000000", "wait_seconds": 0}}}, EK, sid)
         ok(v["result"]["isError"], "everything mcp: check_ask, unknown id")
         ok(emcp(init, "mte_wrong_key_000000")[0] == 401 and box["home"].fails, "everything mcp: a wrong key is a wrong try")
+        box["home"].fails.clear()
+
+        # what the host's task server offers, through Everything: files, context, model, time limit, stop
+        def etool(name, args, key=None, sid_=None):
+            st, v = emcp({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}}, key or EK, sid if sid_ is None else sid_)
+            return v["result"]["content"][0]["text"], v["result"].get("isError")
+        txt, bad = etool("ask", {"message": "Sum the sales", "chat": "Garden plan", "context": "NOTES-HERE",
+                                 "files": [{"path": "data/a.csv", "content": "x,1\n"},
+                                           {"path": "pic.png", "content": base64.b64encode(b"\x89PNG").decode(),
+                                            "encoding": "base64"}],
+                                 "model": "other", "max_minutes": 5, "wait_seconds": 20})
+        task = seen["tasks"][-1]
+        ok(not bad and [f["path"] for f in task.get("files") or []] == ["CONTEXT.md", "data/a.csv", "pic.png"]
+           and task["files"][0]["content"] == "NOTES-HERE" and task["model"] == "other" and task["max_minutes"] == 5
+           and "[Attached, in the agent's folder: CONTEXT.md, data/a.csv, pic.png]" in task["task"],
+           "everything mcp: files and context go in the agent's folder, with the model and time limit asked for")
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok("[Attached, in the agent's folder:" in g["messages"][-2]["content"] and "NOTES-HERE" not in json.dumps(g)
+           and "NOTES-HERE" not in ASKS.read_text(), "everything mcp: the chat says what was attached, not the contents")
+        ok(etool("ask", {"message": "x", "files": [{"path": "../up.txt", "content": "x"}]})[1]
+           and etool("ask", {"message": "x", "context": "c", "tools": False})[1]
+           and etool("ask", {"message": "x", "files": [{"path": "a", "content": "!!", "encoding": "base64"}]})[1],
+           "everything mcp: a path out of the folder, files without tools and bad base64 are refused")
+        txt, bad = etool("ask", {"message": "x", "chat": "Garden plan", "model": "not-a-model", "wait_seconds": 20})
+        ok(bad and "can't use the model" in txt, "everything mcp: a model the key can't use is an error")
+        n_jobs = len(seen["jobs"])
+        txt, bad = etool("ask", {"message": "Scratch work", "chat": "Everything", "tools": True, "wait_seconds": 20})
+        ok(not bad and "Answered in Everything" in txt and len(seen["jobs"]) == n_jobs
+           and seen["tasks"][-1]["session"] == EVERYTHING_ID, "everything mcp: chat \"Everything\" keeps it out of the other chats")
+        seen["agent_slow"] = True
+        txt, bad = etool("ask", {"message": "A long job", "chat": "Garden plan", "tools": True, "wait_seconds": 1})
+        slow = re.search(r"(ask_[a-f0-9]{16})", txt).group(1)
+        n_garden = len(http("GET", hb + "/api/chats/conv-garden01", H)[1]["messages"])
+        txt, bad = etool("cancel_ask", {"id": slow})
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
+        ok(not bad and txt.startswith("Stopped by Claude Code") and seen["agent_slow"] == "stopped"
+           and len(http("GET", hb + "/api/chats/conv-garden01", H)[1]["messages"]) == n_garden
+           and e["messages"][-1]["status"] == "error" and "stopped by Claude Code" in e["messages"][-1]["error"],
+           "everything mcp: cancel_ask stops the host task; Everything shows it stopped, the chat gets nothing: %s" % txt)
+        seen.pop("agent_slow")
+        txt, _ = etool("list_asks", {"limit": 3})
+        ok(slow in txt and "stopped" in txt and "from Claude Code" in txt and txt.count("\n") == 2,
+           "everything mcp: list_asks")
+
+        # claude.ai signs in (OAuth) instead of sending a key
+        import http.client as httpclient
+
+        def raw(method, path, body=None, headers=None):
+            c = httpclient.HTTPConnection("127.0.0.1", box["port"], timeout=30)
+            data = body if isinstance(body, (bytes, type(None))) else \
+                urllib.parse.urlencode(body).encode() if isinstance(body, dict) and not (headers or {}).get("json") \
+                else json.dumps(body).encode()
+            hd = {k: v for k, v in (headers or {}).items() if k != "json"}
+            if data is not None:
+                hd.setdefault("Content-Type", "application/json" if (headers or {}).get("json")
+                              else "application/x-www-form-urlencoded")
+            c.request(method, path, body=data, headers=hd)
+            r = c.getresponse()
+            out = (r.status, {k.lower(): v for k, v in r.getheaders()}, r.read())
+            c.close()
+            return out
+        st, hd, _ = raw("POST", "/everything/mcp", json.dumps(init).encode(), {"Content-Type": "application/json"})
+        ok(st == 401 and 'resource_metadata="%s/.well-known/oauth-protected-resource/everything/mcp"' % hb
+           in hd.get("www-authenticate", ""), "everything sign-in: a request without a key is told where to sign in")
+        conn = httpclient.HTTPConnection("127.0.0.1", box["port"], timeout=30)
+        conn.request("POST", "/everything/mcp", body=json.dumps(init).encode(), headers={"Content-Type": "application/json"})
+        r1 = conn.getresponse()
+        r1.read()
+        conn.request("GET", "/.well-known/oauth-authorization-server")
+        r2 = conn.getresponse()
+        r2.read()
+        conn.close()
+        ok(r1.status == 401 and r2.status == 200,
+           "everything sign-in: a refused request's unread body doesn't spoil the next one on the connection")
+        prm = json.loads(raw("GET", "/.well-known/oauth-protected-resource/everything/mcp")[2])
+        asm = json.loads(raw("GET", "/.well-known/oauth-authorization-server")[2])
+        ok(prm["resource"] == hb + "/everything/mcp" and prm["authorization_servers"] == [hb]
+           and asm["token_endpoint"] == hb + "/oauth/token" and asm["code_challenge_methods_supported"] == ["S256"]
+           and raw("GET", "/.well-known/oauth-authorization-server", None, {"Host": "evil.example.com"})[0] == 404,
+           "everything sign-in: metadata, only for this home base's own address")
+        redir = "https://claude.ai/api/mcp/auth_callback"
+        ok(raw("POST", "/oauth/register", {"redirect_uris": ["javascript:alert(1)"]}, {"json": 1})[0] == 400,
+           "everything sign-in: a bad return address is refused")
+
+        def sign_in(name="Claude", key=KEY):
+            st, _, b = raw("POST", "/oauth/register", {"client_name": name, "redirect_uris": [redir]}, {"json": 1})
+            cid = json.loads(b)["client_id"]
+            verifier = b64u(os.urandom(32))
+            q = {"client_id": cid, "redirect_uri": redir, "response_type": "code", "state": "S1",
+                 "code_challenge": b64u(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256",
+                 "resource": hb + "/everything/mcp"}
+            st, hd, b = raw("POST", "/oauth/authorize", dict(q, key=key, action="connect"))
+            loc = urllib.parse.urlsplit(hd.get("location", ""))
+            got = dict(urllib.parse.parse_qsl(loc.query))
+            return cid, verifier, q, st, got, b
+        cid, verifier, q, st, got, _ = sign_in()
+        page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))[2].decode()
+        ok(st == 302 and got.get("code") and got.get("state") == "S1" and got.get("iss") == hb
+           and "<b>Claude</b>" in page and "Your mtplx key" in page,
+           "everything sign-in: the page names the app; the owner's key signs in")
+        tok = lambda form: (lambda r: (r[0], json.loads(r[2] or b"{}")))(raw("POST", "/oauth/token", form))
+        base_form = {"grant_type": "authorization_code", "client_id": cid, "code": got["code"], "redirect_uri": redir}
+        st1, _ = tok(dict(base_form, code_verifier="wrong" * 10))
+        st2, t1 = tok(dict(base_form, code_verifier=verifier))
+        st3, _ = tok(dict(base_form, code_verifier=verifier))
+        ok(st1 == 400 and st2 == 200 and t1["access_token"].startswith("mtea_") and t1["refresh_token"].startswith("mter_")
+           and st3 == 400, "everything sign-in: PKCE checked, tokens given once")
+        conf_text = HB_CONF.read_text()
+        ok(t1["access_token"] not in conf_text and t1["refresh_token"] not in conf_text
+           and sha_hex(t1["access_token"]) in conf_text, "everything sign-in: only the tokens' hashes are kept")
+        cinit = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-ai", "version": "0.1"}}}
+        rq = urllib.request.Request(hb + "/everything/mcp", data=json.dumps(cinit).encode(), method="POST",
+                                    headers={"Authorization": "Bearer " + t1["access_token"],
+                                             "Content-Type": "application/json"})
+        with urllib.request.urlopen(rq) as r:
+            csid = r.headers["Mcp-Session-Id"]
+        txt, bad = etool("ask", {"message": "Any frost tonight?", "chat": "Garden plan", "wait_seconds": 20},
+                         t1["access_token"], csid)
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        ok(not bad and g["messages"][-2]["desk"]["via"] == "Claude", "everything sign-in: claude.ai asks, shown as Claude")
+        apps = http("GET", hb + "/api/everything", H)[1]["apps"]
+        ok(len(apps) == 1 and apps[0]["app"] == "Claude", "everything sign-in: the page lists the app")
+        st, t2 = tok({"grant_type": "refresh_token", "client_id": cid, "refresh_token": t1["refresh_token"]})
+        st_old = emcp(init, t1["access_token"])[0]
+        st_again, t3 = tok({"grant_type": "refresh_token", "client_id": cid, "refresh_token": t1["refresh_token"]})
+        st_other = tok({"grant_type": "refresh_token", "client_id": sign_in("Other")[0],
+                        "refresh_token": t3.get("refresh_token", "")})[0]
+        ok(st == 200 and t2["refresh_token"] != t1["refresh_token"] and emcp(init, t2["access_token"])[0] == 401
+           and st_old == 401 and st_again == 200 and emcp(init, t3["access_token"])[0] == 200 and st_other == 400,
+           "everything sign-in: a refresh replaces the tokens (the old refresh works for a short while, for its app only)")
+        http("PUT", hb + "/api/everything", H, {"agents": False})
+        _, _, _, st, got, b = sign_in("Third")
+        ok(st == 200 and b"Turn on Let Other Agents Ask" in b and emcp(init, t3["access_token"])[0] == 403,
+           "everything sign-in: off means no new sign-ins, and signed-in apps are refused")
+        http("PUT", hb + "/api/everything", H, {"agents": True})
+        _, _, _, st, got, b = sign_in("Third", "mtr_wrong_key_123456")
+        ok(st == 200 and b"Check it and try again" in b and box["home"].fails, "everything sign-in: a wrong key is a wrong try")
+        box["home"].fails.clear()
+        _, _, _, st, got, _ = sign_in("Fourth", EK)
+        ok(st == 302 and got.get("code"), "everything sign-in: the Everything key works too")
+        app_id = http("GET", hb + "/api/everything", H)[1]["apps"][-1]["id"]
+        st, v = http("DELETE", hb + "/api/everything/apps/" + app_id, H)
+        ok(st == 200 and not v["apps"] and emcp(init, t3["access_token"])[0] == 401
+           and tok({"grant_type": "refresh_token", "client_id": cid, "refresh_token": t3["refresh_token"]})[0] == 400,
+           "everything sign-in: signed out from the page, its tokens stop working")
+        cid, verifier, q, st, got, _ = sign_in()
+        tok(dict(base_form, client_id=cid, code=got["code"], code_verifier=verifier))   # left signed in for the rekey
         box["home"].fails.clear()
 
         cut = "ask_" + "0" * 15 + "1"
@@ -5757,8 +6571,10 @@ def selftest() -> int:
         ok(c.get("owner") == H2 and "next_owner" not in c and not HB_NEXT_KEY.exists()
            and c.get("prev_owners") == [H], "rekey: saved")
         ok(not (c.get("browser") or {}).get("key") and not (c.get("browser") or {}).get("on") and not push_list()
-           and not (c.get("everything") or {}).get("key") and not (c.get("everything") or {}).get("agents"),
-           "rekey: the old key's browser key, Everything key and notification devices are cleared (audit H5)")
+           and not (c.get("everything") or {}).get("key") and not (c.get("everything") or {}).get("agents")
+           and not (c.get("everything") or {}).get("apps"),
+           "rekey: the old key's browser key, Everything key and sign-ins, and notification devices are cleared "
+           "(audit H5)")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires
         NEW2, NEW3, NEW4 = "mtr_" + "M" * 40, "mtr_" + "P" * 40, "mtr_" + "Q" * 40
         os.environ["MTPLX_KEY"] = NEW
