@@ -14,7 +14,7 @@ its own installers: `mtplx-homebase-install.sh` (macOS) and `mtplx-homebase-inst
 
 ## What you get
 
-Six local MTPLX models run on the host via a FIFO RAM queue/router
+Three local MTPLX chat models run on the host via a FIFO RAM queue/router
 (port 8100), exposed over Tailscale. You run your own OpenCode locally, so
 only prompts and token streams cross the wire (~1.2 MB/s upload).
 
@@ -22,11 +22,13 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 
 | Provider ID | Model | Access |
 |---|---|---|
-| `mtplx-qwen4ou` | Qwen4 35B-A3B OpenUncensored (the default) | restricted |
-| `mtplx-qwen4` | Qwen4 35B-A3B | every key |
+| `mtplx-qwen48` | Qwen4 35B-A3B 8-bit (the default) | every key |
 | `mtplx-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
-| `mtplx-qwen48` | Qwen4 35B-A3B 8-bit | every key |
 | `mtplx-inkling` | Inkling 2 Mini | every key |
+
+The 6-bit `mtplx-qwen4` and `mtplx-qwen4ou` were retired on 2026-12-14. Re-run the
+installer with `--update` to drop them from OpenCode; until then the host answers them with
+their 8-bit successors (`mtplx-qwen48` and `mtplx-qwen4ou8`).
 
 The installer only writes the models your key may use (the host's `/v1/models`
 answers with exactly those). A *restricted* model needs your key to be granted

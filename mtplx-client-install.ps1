@@ -217,7 +217,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
                 if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
                 if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
                 if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
-                    # baseURL looks like https://host.ts.net/mtplx-qwen4ou/v1 -
+                    # baseURL looks like https://host.ts.net/mtplx-qwen48/v1 -
                     # strip the provider suffix to recover the base origin.
                     # only what was not given: -Update -Key NEW keeps NEW (audit 2026-12-11, I5)
                     if (-not $Base) { $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), '' }
@@ -671,7 +671,7 @@ if ($true) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen48"]);
+const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -746,7 +746,7 @@ export default MTPLXSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen48"];
+const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -801,7 +801,7 @@ export default {
 //
 // The MTPLX installer replaces __MTPLX_BASE__ and __MTPLX_KEY__ when it writes
 // this file. Left in place, the commands say so and the header is not sent.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -820,10 +820,34 @@ function readState() {
 }
 
 function writeResumable(on) {
-  const state = readState();
-  state.resumable = on;
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + "\n");
+  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12).
+  // They write this file too: it is written only if it did not change since it was read, else read
+  // again, as the memory plugin's updateFile does (plausible list: a save between could be lost).
+  for (let i = 0; i < 8; i++) {
+    let text = "", mtime = -1;
+    try {
+      text = readFileSync(STATE_FILE, "utf8");
+      mtime = statSync(STATE_FILE).mtimeMs;
+    } catch {}
+    let state = {};
+    try {
+      state = JSON.parse(text || "{}") || {};
+    } catch {}
+    state.resumable = on;
+    const tmp = `${STATE_FILE}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    let now = -1;
+    try {
+      now = statSync(STATE_FILE).mtimeMs;
+    } catch {}
+    if (now === mtime) {
+      renameSync(tmp, STATE_FILE);
+      return;
+    }
+    rmSync(tmp, { force: true });
+  }
+  throw new Error("the settings file kept changing; try again");
 }
 
 const isOn = () => readState().resumable === true;
@@ -926,7 +950,6 @@ export async function setupResumable(ctx, providerIDs) {
     });
   });
 }
-
 '@
     $resumable = $resumable.Replace("__MTPLX_BASE__", $Base).Replace("__MTPLX_KEY__", $Key)
     if ($resumable -match '__MTPLX_(BASE|KEY)__') {
@@ -1034,6 +1057,49 @@ const jobStatus = async (api, jobId, signal) =>
     })
   ).json();
 
+// A blip (a dropped connection, the router restarting: no answer, or a 5xx/429) is retried with
+// backoff until `deadline`; a refusal (another 4xx) is not. Before 2026-12-13 one blip during a
+// long wait ended the tool call, and the clip that finished on the host was never saved (review Q3).
+const isBlip = (e, signal) => {
+  if (signal?.aborted) return false;
+  const m = /^HTTP (\d+)/.exec(String(e?.message || ""));
+  return !m || Number(m[1]) >= 500 || Number(m[1]) === 429;
+};
+
+const pollStatus = async (api, jobId, context, deadline) => {
+  for (let wait = 2000; ; wait = Math.min(wait * 2, 60000)) {
+    try {
+      return await jobStatus(api, jobId, context.signal);
+    } catch (e) {
+      if (!isBlip(e, context.signal) || Date.now() + wait > deadline) throw e;
+      try {
+        await context.progress({ status: "Lost touch with the host; trying again…" });
+      } catch {
+        /* progress is best effort */
+      }
+      await sleep(wait);
+    }
+  }
+};
+
+// A finished job's file, with a few tries through blips.
+const fetchResult = async (url, signal) => {
+  for (let i = 0, wait = 2000; ; i++, wait *= 2) {
+    try {
+      const res = await request(url, { headers: { Authorization: `Bearer ${KEY}` }, signal });
+      return Buffer.from(await res.arrayBuffer());
+    } catch (e) {
+      if (!isBlip(e, signal) || i >= 5) throw e;
+      await sleep(wait);
+    }
+  }
+};
+
+const lostTouch = (api, jobId, e) =>
+  `Lost touch with the MTPLX host while waiting for job ${jobId} ` +
+  `(${String(e?.message || e).slice(0, 200)}). The job keeps going there: check it ` +
+  `later with GET ${api}/v1/jobs/${jobId}.`;
+
 // Ask the host to stop a queued or running job; returns the updated job.
 const cancelJob = async (api, jobId, signal) =>
   request(`${api}/v1/jobs/${jobId}/cancel`, {
@@ -1094,11 +1160,12 @@ const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") =>
     try {
       const table = (await routerModelTable(both)) || [];
       // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then Qwen4 35B-A3B (unrestricted, so it
-      // works for every key). Anything else on this machine is not asked.
+      // (resident, no memory shuffle), then Qwen4 35B-A3B 8-bit (unrestricted, so it
+      // works for every key; the default since 2026-12-14). Anything else on this
+      // machine is not asked.
       const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx-qwen4") ||
-        { prefix: "mtplx-qwen4", id: "mtplx-qwen4-35b-a3b" };
+        table.find((p) => p.prefix === "mtplx-qwen48") ||
+        { prefix: "mtplx-qwen48", id: "mtplx-qwen4-35b-a3b-8bit" };
       const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -1456,7 +1523,11 @@ export default Plugin.define({
                   : `Waiting for ${modelLabel} (${pos === 0 ? "next in" : pos} in front of the queue)…`,
             });
             await sleep(IMG_POLL_MS);
-            status = await jobStatus(IMG_API, job.job_id, context.signal);
+            try {
+              status = await pollStatus(IMG_API, job.job_id, context, deadline);
+            } catch (e) {
+              return { content: lostTouch(IMG_API, job.job_id, e) };
+            }
           }
 
           if (status.status === "cancelled") {
@@ -1480,11 +1551,7 @@ export default Plugin.define({
             "png",
           );
           await mkdir(path.dirname(outPath), { recursive: true });
-          const imgRes = await request(`${IMG_API}/v1/jobs/${job.job_id}/image`, {
-            headers: { Authorization: `Bearer ${KEY}` },
-            signal: context.signal,
-          });
-          await writeFile(outPath, Buffer.from(await imgRes.arrayBuffer()));
+          await writeFile(outPath, await fetchResult(`${IMG_API}/v1/jobs/${job.job_id}/image`, context.signal));
 
           return {
             content:
@@ -1508,8 +1575,8 @@ export default Plugin.define({
               "To refine this image, call generate_image again with " +
               "references=[this file] and a prompt describing only the change; " +
               "save to a new path so every version survives. " +
-              `Generated by ${status.model === "qwen" ? "Qwen Image 2.1 turbo" : "MiniMax H3-Image"} on the MTPLX host.` +
-              noteText(""),
+              `Generated by ${status.model === "qwen" ? "Qwen Image 2.1 turbo" : "MiniMax H3-Image"} on the MTPLX host.`,
+            // (the notes are in the noteText above once; they were here a second time: review Q24)
           };
         },
       });
@@ -1681,7 +1748,12 @@ export default Plugin.define({
                   : `Waiting for the upscaler (${pos === 0 ? "next in" : pos} in front of the queue)…`,
             });
             await new Promise((r) => setTimeout(r, status.status === "running" ? 5000 : 10000));
-            status = await request(`${IMG_API}/v1/jobs/${job.job_id}`).then((r) => r.json());
+            try {
+              // with the key: without it every poll was a 401 and the tool failed
+              status = await pollStatus(IMG_API, job.job_id, context, deadline);
+            } catch (e) {
+              return { content: lostTouch(IMG_API, job.job_id, e) };
+            }
           }
           if (status.status !== "done") {
             return {
@@ -1695,11 +1767,7 @@ export default Plugin.define({
             "png",
           );
           await mkdir(path.dirname(outPath), { recursive: true });
-          const imgRes = await request(`${IMG_API}/v1/jobs/${job.job_id}/image`, {
-            headers: { Authorization: `Bearer ${KEY}` },
-            signal: context.signal,
-          });
-          await writeFile(outPath, Buffer.from(await imgRes.arrayBuffer()));
+          await writeFile(outPath, await fetchResult(`${IMG_API}/v1/jobs/${job.job_id}/image`, context.signal));
           return {
             content:
               `Upscaled ${scale}x saved to ${outPath} from ${srcPath}. ` +
@@ -1865,7 +1933,11 @@ export default Plugin.define({
                   : `Waiting for H3-Video (${pos === 0 ? "next in" : pos} in front of the queue)…`,
             });
             await sleep(VID_POLL_MS);
-            status = await jobStatus(VID_API, job.job_id, context.signal);
+            try {
+              status = await pollStatus(VID_API, job.job_id, context, deadline);
+            } catch (e) {
+              return { content: lostTouch(VID_API, job.job_id, e) };
+            }
           }
 
           if (status.status !== "done") {
@@ -1882,11 +1954,7 @@ export default Plugin.define({
             "mp4",
           );
           await mkdir(path.dirname(outPath), { recursive: true });
-          const vidRes = await request(`${VID_API}/v1/jobs/${job.job_id}/video`, {
-            headers: { Authorization: `Bearer ${KEY}` },
-            signal: context.signal,
-          });
-          await writeFile(outPath, Buffer.from(await vidRes.arrayBuffer()));
+          await writeFile(outPath, await fetchResult(`${VID_API}/v1/jobs/${job.job_id}/video`, context.signal));
 
           // Companion first-frame PNG (host-extracted): a still a vision
           // model can check the clip with, instead of the whole MP4.
@@ -2179,7 +2247,11 @@ export default Plugin.define({
                   : `Waiting for TRELLIS.2 (${pos === 0 ? "next in" : pos} in front of the queue)…`,
             });
             await sleep(T3D_POLL_MS);
-            status = await jobStatus(T3D_API, job.job_id, context.signal);
+            try {
+              status = await pollStatus(T3D_API, job.job_id, context, deadline);
+            } catch (e) {
+              return { content: lostTouch(T3D_API, job.job_id, e) };
+            }
           }
 
           if (status.status !== "done") {
@@ -2195,11 +2267,7 @@ export default Plugin.define({
             "glb",
           );
           await mkdir(path.dirname(outPath), { recursive: true });
-          const res = await request(`${T3D_API}/v1/jobs/${job.job_id}/model`, {
-            headers: { Authorization: `Bearer ${KEY}` },
-            signal: context.signal,
-          });
-          await writeFile(outPath, Buffer.from(await res.arrayBuffer()));
+          await writeFile(outPath, await fetchResult(`${T3D_API}/v1/jobs/${job.job_id}/model`, context.signal));
 
           return {
             content:
@@ -3067,8 +3135,6 @@ def load():
 provs = {}
 for prefix, name, display_key in [
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "Inkling-2-Mini-MTPLX-Optimized-Quality"),
-    ("mtplx-qwen4",     "MTPLX (Qwen4 35B-A3B)","Qwen4-35B-A3B-oQ6e"),
-    ("mtplx-qwen4ou",   "MTPLX (Qwen4 35B-A3B OpenUncensored)","Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
     ("mtplx-qwen48",    "MTPLX (Qwen4 35B-A3B 8-bit)","Qwen4-35B-A3B-oQ8e-mtp"),
 ]:
@@ -3105,15 +3171,14 @@ if not provs:
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
     "mtplx-inkling": 196608,
-    "mtplx-qwen4": 458752,
-    "mtplx-qwen4ou": 458752,
     "mtplx-qwen4ou8": 458752,
     "mtplx-qwen48": 458752,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
 # --update deletes them from an old config (see the clean-up loop below).
-RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"])
+RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u",
+                         "mtplx-qwen4", "mtplx-qwen4ou"])   # the 6-bit Qwen4 packs, retired 2026-12-14
 
 # Models that read text only (no vision tower): OpenCode must not send them images.
 TEXT_ONLY = set()
@@ -3156,11 +3221,11 @@ for pid in [p for p in providers if (p in CONTEXT or p in RETIRED_PROVIDERS) and
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-# Default model: Qwen4 OpenUncensored when the key may use it (restricted class), else
-# Qwen4 35B-A3B (unrestricted: every key), else the first model the key may use.
+# Default model: Qwen4 35B-A3B 8-bit (unrestricted: every key; owner, 2026-12-14: "make
+# qwen48 default"), else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["mtplx-qwen4ou", "mtplx-qwen4", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-inkling"]
+PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
@@ -3497,8 +3562,7 @@ if ($NoVerify) {
     Write-Output "All done. Next:"
     Write-Output "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
     Write-Output "         opencode"
-    Write-Output "  2. It starts on Qwen4 OpenUncensored (Qwen4 35B-A3B if your key does not"
-    Write-Output "     have the restricted class); switch with /models."
+    Write-Output "  2. It starts on Qwen4 35B-A3B 8-bit; switch with /models."
     Write-Output "  3. Ask it to generate an image (generate_image, ~1 min) or a"
     Write-Output "     5-second clip (generate_video, ~2.5 h on the host — confirm"
     Write-Output "     before firing one; the tool waits and saves the MP4 locally)."

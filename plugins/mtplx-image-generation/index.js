@@ -187,11 +187,12 @@ const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") =>
     try {
       const table = (await routerModelTable(both)) || [];
       // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then Qwen4 35B-A3B (unrestricted, so it
-      // works for every key). Anything else on this machine is not asked.
+      // (resident, no memory shuffle), then Qwen4 35B-A3B 8-bit (unrestricted, so it
+      // works for every key; the default since 2026-12-14). Anything else on this
+      // machine is not asked.
       const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx-qwen4") ||
-        { prefix: "mtplx-qwen4", id: "mtplx-qwen4-35b-a3b" };
+        table.find((p) => p.prefix === "mtplx-qwen48") ||
+        { prefix: "mtplx-qwen48", id: "mtplx-qwen4-35b-a3b-8bit" };
       const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
         method: "POST",
         headers: {

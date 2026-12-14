@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Copy the memory plugin and mtplx-assist.py into the installers that carry them.
+"""Copy the plugins and mtplx-assist.py into the installers that carry them.
 
-  plugins/mtplx-memory/  ->  mtplx-client-install.sh and .ps1     (everyone; off until /memory on)
-  mtplx-assist.py        ->  mtplx-homebase-install.sh and .ps1   (only the home base setup)
+  plugins/mtplx-memory/                      ->  mtplx-client-install.sh and .ps1 (off until /memory on)
+  plugins/mtplx-image-generation/index.js    ->  mtplx-client-install.sh and .ps1
+  plugins/mtplx-session-headers/resumable.js ->  mtplx-client-install.sh and .ps1
+  mtplx-assist.py                            ->  mtplx-homebase-install.sh and .ps1 (the home base)
+
+The image plugin and resumable.js were copied by hand until 2026-12-14, and their copies in the
+installers had fallen behind (the audit's H12 write and the review's Q3/Q24 fixes never shipped).
 
 The installers carry these files as text between ">>> ..." and "<<< ..." markers, and the
 copies must stay byte-identical. After editing a source file, run:
@@ -16,9 +21,13 @@ R = Path(__file__).resolve().parent
 idx = (R / "plugins/mtplx-memory/index.js").read_text("utf-8")
 pkg = (R / "plugins/mtplx-memory/package.json").read_text("utf-8")
 assist = (R / "mtplx-assist.py").read_text("utf-8")
-for name, text in (("index.js", idx), ("package.json", pkg), ("mtplx-assist.py", assist)):
+img = (R / "plugins/mtplx-image-generation/index.js").read_text("utf-8")
+resum = (R / "plugins/mtplx-session-headers/resumable.js").read_text("utf-8")
+for name, text in (("index.js", idx), ("package.json", pkg), ("mtplx-assist.py", assist),
+                   ("image index.js", img), ("resumable.js", resum)):
     assert text.endswith("\n"), name
-    for bad in ("MTPLX_MEM_INDEX", "MTPLX_MEM_PKG", "MTPLX_ASSIST"):
+    for bad in ("MTPLX_MEM_INDEX", "MTPLX_MEM_PKG", "MTPLX_ASSIST", "MTPLX_IMG_INDEX",
+                "MTPLX_PLUGIN_RESUMABLE"):
         assert not re.search(r"^%s$" % bad, text, re.M), (name, bad)
     assert not re.search(r"^'@", text, re.M), name
 
@@ -30,6 +39,14 @@ def replace_block(src, start, end, block, anchor):
     assert src.count(anchor) == 1, anchor
     k = src.index(anchor) + len(anchor)
     return src[:k] + block + src[k:]
+
+
+def between(src, start, end, text):
+    """src with the text between `start` and the next `end` (which starts a line) replaced."""
+    assert src.count(start) == 1, start
+    i = src.index(start) + len(start)
+    j = src.index(end, i - 1) + 1
+    return src[:i] + text + src[j:]
 
 
 def once(src, old, new):
@@ -83,6 +100,9 @@ sh = once(sh, "#   6. Verifies the connection to the host\n",
           "# it remembers what you ask it to, in ~/.mtplx/memory on this Mac. A home base (memory,\n"
           "# chats and schedules shared by all your devices) is a separate setup on one always-on\n"
           "# Mac: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the client repo.\n")
+sh = between(sh, "cat > \"$IMAGE_PLUGIN_DIR/index.js\" <<'MTPLX_IMG_INDEX'\n", "\nMTPLX_IMG_INDEX\n", img)
+sh = between(sh, "cat > \"$PLUGIN_DIR/resumable.js\" <<'MTPLX_PLUGIN_RESUMABLE'\n",
+             "\nMTPLX_PLUGIN_RESUMABLE\n", resum)
 sh_path.write_text(sh, "utf-8")
 
 # ---------------------------------------------------------------- client, Windows (.ps1)
@@ -128,6 +148,8 @@ ps = once(ps, "      5. Logs Tailscale in (prints a URL you click exactly once)\
           "    OpenCode: it remembers what you ask it to, in ~/.mtplx/memory on this PC.\n"
           "    /memory home <address> uses your home base instead (set up separately, on a\n"
           "    Mac or a Windows PC: mtplx-homebase-install.ps1).\n")
+ps = between(ps, "    $imgIndex = @'\n", "\n'@\n", img)
+ps = between(ps, "    $resumable = @'\n", "\n'@\n", resum)
 ps_path.write_text(ps, "utf-8")
 
 # ---------------------------------------------------------------- home base (.sh)

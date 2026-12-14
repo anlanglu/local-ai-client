@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-14-0105
+# Version: 2026-12-14-0118
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-14-0105"
+HOMEBASE_INSTALLER_VERSION="2026-12-14-0118"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -317,9 +317,16 @@ CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
-PREFERRED = ["mtplx-qwen4-35b-a3b-openuncensored", "mtplx-qwen4-35b-a3b",
-             "mtplx-qwen4-35b-a3b-openuncensored-8bit", "mtplx-qwen4-35b-a3b-8bit",
+PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit",
              "mtplx-inkling-2-mini-optimized-quality"]       # as the chat page's PREFERRED
+# The 6-bit Qwen4 packs were retired 2026-12-14; a schedule, request or chat that still names
+# one runs on its 8-bit successor (same base model and access class), as the router does.
+SUCCESSOR = {"mtplx-qwen4-35b-a3b": "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
+
+
+def current_model(mid: str) -> str:
+    return SUCCESSOR.get(mid, mid) if isinstance(mid, str) else mid
 SECRET = re.compile(r"mtr_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                     r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|"
                     r"\b(password|passwd|passcode|pin)\s*[:=]", re.I)
@@ -1759,6 +1766,7 @@ def pick_model(base: str, key: str, wanted: str) -> str:
         raise Fail("the host answered %d for its model list" % st)
     ids = [m.get("id") for m in v.get("data", [])]
     if wanted:
+        wanted = current_model(wanted) if wanted not in ids else wanted
         if wanted not in ids:
             raise Fail("your key may not use %s (choose one of: %s)" % (wanted, ", ".join(ids)))
         return wanted
@@ -3185,8 +3193,11 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
            and not (here and dict_or_empty(m.get("desk")).get("chat"))]
     tools = a["tools"] if a["tools"] is not None else (own[-1].get("kind") == "agent" if own else True)
     if a.get("model") and a["model"] not in ids:
+        a["model"] = current_model(a["model"])
+    if a.get("model") and a["model"] not in ids:
         raise Fail("your key can't use the model %s; it can use: %s" % (a["model"], ", ".join(ids)))
-    model = a.get("model") or (conv.get("model") if conv.get("model") in ids else default)
+    cm = current_model(conv.get("model"))
+    model = a.get("model") or (cm if cm in ids else default)
     minutes = a.get("minutes") or AGENT_MINUTES
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
@@ -6777,7 +6788,7 @@ def selftest() -> int:
             if p == "/v1/key-requests":
                 return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
-                return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b"}, {"id": "other"}]})
+                return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b-8bit"}, {"id": "other"}]})
             if p == "/v1/chat/jobs/cj1":
                 return self.reply(200, {"status": "done"})
             if p == "/v1/chat/jobs/cj1/result":
@@ -6969,7 +6980,7 @@ def selftest() -> int:
         body, session = seen["jobs"][-1]
         ok(body["messages"][0]["role"] == "system" and "Prefers short answers" in body["messages"][0]["content"]
            and "raised beds" in body["messages"][0]["content"], "profile and matching note in the system message")
-        ok(session == "sched-" + s["id"] and body["model"] == "mtplx-qwen4-35b-a3b", "session id and model")
+        ok(session == "sched-" + s["id"] and body["model"] == "mtplx-qwen4-35b-a3b-8bit", "session id and model")
         ok("the answer" in Path(r["result"]).read_text(), "result saved")
         ok("/v1/chat/jobs/cj1" in seen["deleted"], "job deleted after reading")
         ok(load_schedules()[0]["last_status"] == "done", "last status recorded")
@@ -7212,7 +7223,7 @@ def selftest() -> int:
                     break
             return v
         t0 = int(now() * 1000)
-        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "mtplx-qwen4-35b-a3b", "updated": t0,
+        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "mtplx-qwen4-35b-a3b-8bit", "updated": t0,
                   "active": t0, "memory": {"text": "MEMORY-FOR-GARDEN", "save": True},
                   "messages": [{"id": "g1", "role": "user", "content": "What should I plant in bed 2?"},
                                {"id": "g2", "role": "assistant", "content": "Tomatoes.", "status": "done",
@@ -7241,7 +7252,7 @@ def selftest() -> int:
         ok(task["inherit"] == ["agent_chat0001"] and "What should I plant in bed 2?" in task["task"]
            and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
            and task["system"] == "MEMORY-FOR-GARDEN" and task["session"] == "conv-garden01"
-           and task["model"] == "mtplx-qwen4-35b-a3b",
+           and task["model"] == "mtplx-qwen4-35b-a3b-8bit",
            "everything: it runs as that chat would: tools, history, files, memory, model")
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
