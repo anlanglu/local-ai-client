@@ -318,7 +318,8 @@ DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
 PREFERRED = ["mtplx-qwen4-35b-a3b-openuncensored", "mtplx-qwen4-35b-a3b",
-             "mtplx-qwen4-35b-a3b-openuncensored-8bit", "mtplx-inkling-2-mini-optimized-quality"]
+             "mtplx-qwen4-35b-a3b-openuncensored-8bit", "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-inkling-2-mini-optimized-quality"]       # as the chat page's PREFERRED
 SECRET = re.compile(r"mtr_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                     r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|"
                     r"\b(password|passwd|passcode|pin)\s*[:=]", re.I)
