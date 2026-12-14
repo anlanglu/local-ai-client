@@ -2817,7 +2817,7 @@ class Asks:
             return self.chat_locks.setdefault(cid, threading.Lock())
 
     def start(self, text: str, chat: str = "", tools=None, via: str = "", model: str = "", minutes=None,
-              files=None, context: str = "") -> dict:
+              files=None, context: str = "", agent: bool = False) -> dict:
         self.load()
         text = str(text or "").strip()
         if not text:
@@ -2841,11 +2841,12 @@ class Asks:
         via = one_line(via, 40)
         ask = {"id": uuid.uuid4().hex, "role": "user", "content": text, "images": [], "desk": {"via": via}}
         reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": "", "reasoning": "", "status": "working",
-                 "kind": "chat" if tools is False else "agent", "model": "", "started": ms(t),
+                 "kind": "chat" if tools is False and not agent else "agent", "model": "", "started": ms(t),
                  "desk": {"ask": aid, "stage": "queued", "chat": None}}
         everything_add([ask, reply])
         a = {"id": aid, "status": "queued", "text": text, "via": via, "want": str(chat or "")[:200],
-             "tools": tools if isinstance(tools, bool) else None, "chat": None, "started": t,
+             "tools": tools if isinstance(tools, bool) and not agent else None, "agent": bool(agent),
+             "chat": None, "started": t,
              "model": one_line(model, 100), "minutes": minutes, "upload": upload, "job": "",
              "ask_msg": ask, "reply": reply}
         with self.changed:
@@ -2990,7 +2991,11 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     msgs = [m for m in conv.get("messages") or [] if isinstance(m, dict)]
     own = [m for m in msgs if m.get("role") == "assistant" and m.get("status") == "done"
            and not (here and dict_or_empty(m.get("desk")).get("chat"))]
-    tools = a["tools"] if a["tools"] is not None else (own[-1].get("kind") == "agent" if own else True)
+    # An AI agent's request (through the connector) always runs with tools (owner, 2026-12-14: "I would like the
+    # Claude requests to have tools on. Otherwise the usability is significantly reduced"); the person's own,
+    # from the chat page, as asked, or the way the chat last answered.
+    tools = (True if a.get("agent") else a["tools"] if a["tools"] is not None
+             else (own[-1].get("kind") == "agent" if own else True))
     if a.get("model") and a["model"] not in ids:
         a["model"] = current_model(a["model"])
     if a.get("model") and a["model"] not in ids:
@@ -3030,7 +3035,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         if a.get("upload"):
             body["files"] = a["upload"]
         st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body, timeout=180)
-        if st == 403 and a["tools"] is None and not a.get("upload"):
+        if st == 403 and (a["tools"] is None or a.get("agent")) and not a.get("upload"):
             tools = False               # this key may not use Tools: a plain reply, as the chat page would
         elif st != 202:
             raise Fail("the task server did not take the task (%d: %s)" % (st, err_text(v)))
@@ -3073,10 +3078,10 @@ EVERYTHING_RULES = (
     "their saved memory and the files its agent made in those chats. Send it a request with ask, in plain words, "
     "as the person would write it: it is filed into the chat it belongs to (or answered in Everything when none "
     "fits) and answered there with that chat's history, so you get the answer they would get in that chat. The "
-    "request and the answer are saved in that chat, where the person sees them. With tools it is a full agent on the "
-    "mtplx host (shell, files, web search) and can do work as well as answer: send material it needs with files or "
-    "context. An answer that uses tools can take minutes: ask waits up to 45 seconds, then gives an id for "
-    "check_ask.")
+    "request and the answer are saved in that chat, where the person sees them. It answers as a full agent on the "
+    "mtplx host (shell, files, web search, the person's connected servers), so it can do work as well as answer: "
+    "send material it needs with files or context. An answer can take minutes: ask waits up to 45 seconds, then "
+    "gives an id for check_ask.")
 
 
 def everything_tools() -> list:
@@ -3092,17 +3097,11 @@ def everything_tools() -> list:
              "chat": {"type": "string", "description": "Optional: the title of the chat to use (see list_chats), "
                                                        "instead of letting Everything choose, or \"Everything\" to "
                                                        "keep it out of the other chats."},
-             "tools": {"type": "boolean", "description": "Optional: true for the agent with tools (shell, files, web "
-                                                         "search), false for a quick plain reply that can't read or "
-                                                         "change anything: no logging, notes or files. By default it "
-                                                         "runs the way that chat's last reply did, so leave it out "
-                                                         "for a request that records or changes something."},
              "context": {"type": "string", "description": "Optional: material the request needs (documents, code, "
-                                                           "data). It is saved as CONTEXT.md in the agent's folder, "
-                                                           "so the request runs with tools."},
+                                                           "data). It is saved as CONTEXT.md in the agent's folder."},
              "files": {"type": "array", "maxItems": ASK_FILES_MAX,
                        "description": "Optional: files to put in the agent's folder before it starts (20 MB in all, "
-                                      "with context). The request runs with tools.",
+                                      "with context).",
                        "items": {"type": "object", "required": ["path", "content"], "properties": {
                            "path": {"type": "string", "description": "Relative path, e.g. data/sales.csv"},
                            "content": {"type": "string", "description": "The file's text (or base64)."},
@@ -3285,12 +3284,10 @@ class EverythingMCP:
             wait = float(args.get("wait_seconds", 45))
         except (TypeError, ValueError):
             wait = 45.0
-        if name == "ask":
-            tools = args.get("tools")
-            a = asks().start(str(args.get("message") or ""), str(args.get("chat") or ""),
-                             tools if isinstance(tools, bool) else None, via, model=str(args.get("model") or ""),
-                             minutes=args.get("max_minutes"), files=args.get("files"),
-                             context=str(args.get("context") or ""))
+        if name == "ask":               # always with tools: a "tools" an older caller still sends is ignored
+            a = asks().start(str(args.get("message") or ""), str(args.get("chat") or ""), None, via,
+                             model=str(args.get("model") or ""), minutes=args.get("max_minutes"),
+                             files=args.get("files"), context=str(args.get("context") or ""), agent=True)
             return ask_reply(asks().wait(a["id"], wait))
         if name == "check_ask":
             return ask_reply(asks().wait(str(args.get("id") or ""), wait))
@@ -7102,7 +7099,7 @@ def selftest() -> int:
         job, sess = seen["jobs"][-1]
         ok(v["status"] == "done" and v["kind"] == "chat" and job["messages"][-1]["content"].endswith(
             "Log 2 L of water" + NO_TOOLS_NOTE) and "never say or suggest you did it" in job["messages"][-1]["content"],
-           "everything: tools false from an agent: the plain reply knows it can't log anything")
+           "everything: Tools off from the chat page: the plain reply knows it can't log anything")
         seen["agent_403"] = False
 
         seen["agent_answer"] = 'Basil added.\n<remember note="Garden">Basil next to the tomatoes</remember>'
@@ -7208,9 +7205,22 @@ def selftest() -> int:
         ok("[Attached, in the agent's folder:" in g["messages"][-2]["content"] and "NOTES-HERE" not in json.dumps(g)
            and "NOTES-HERE" not in ASKS.read_text(), "everything mcp: the chat says what was attached, not the contents")
         ok(etool("ask", {"message": "x", "files": [{"path": "../up.txt", "content": "x"}]})[1]
-           and etool("ask", {"message": "x", "context": "c", "tools": False})[1]
            and etool("ask", {"message": "x", "files": [{"path": "a", "content": "!!", "encoding": "base64"}]})[1],
-           "everything mcp: a path out of the folder, files without tools and bad base64 are refused")
+           "everything mcp: a path out of the folder and bad base64 are refused")
+        st, v = emcp({"jsonrpc": "2.0", "id": 8, "method": "tools/list"}, EK, sid)
+        ask_tool = [t for t in v["result"]["tools"] if t["name"] == "ask"][0]
+        ok("tools" not in ask_tool["inputSchema"]["properties"], "everything mcp: ask has no tools option")
+        n_tasks, n_jobs = len(seen["tasks"]), len(seen["jobs"])
+        txt, bad = etool("ask", {"message": "Log the 2027 estimate", "chat": "taxes", "tools": False,
+                                 "wait_seconds": 20})
+        ok(not bad and len(seen["tasks"]) == n_tasks + 1 and len(seen["jobs"]) == n_jobs
+           and seen["tasks"][-1]["session"] == "conv-taxes001",
+           "everything mcp: an agent's request runs with tools, even in a plain chat and with an old tools false")
+        seen["agent_403"] = True
+        txt, bad = etool("ask", {"message": "Due when?", "chat": "taxes", "wait_seconds": 20})
+        seen["agent_403"] = False
+        ok(not bad and len(seen["jobs"]) == n_jobs + 1 and seen["jobs"][-1][0]["messages"][-1]["content"].endswith(
+            "Due when?" + NO_TOOLS_NOTE), "everything mcp: a key without Tools still gets a plain reply, told so")
         txt, bad = etool("ask", {"message": "x", "chat": "Garden plan", "model": "not-a-model", "wait_seconds": 20})
         ok(bad and "can't use the model" in txt, "everything mcp: a model the key can't use is an error")
         n_jobs = len(seen["jobs"])

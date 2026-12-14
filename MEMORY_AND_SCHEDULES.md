@@ -408,7 +408,7 @@ mtplx key updates it there by itself; on your other computers, put the new key i
 
 | Tool | What it does |
 |---|---|
-| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. `chat`: a chat's name, to skip the filing. `tools`: `true` or `false`, instead of the way that chat last answered. `files` and `context`: material for the agent's folder (20 MB in all; the request then runs with Tools). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit (20 by default, 120 at most). |
+| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. It always runs with Tools, so it can log, edit files and look things up. `chat`: a chat's name, to skip the filing. `files` and `context`: material for the agent's folder (20 MB in all). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit (20 by default, 120 at most). |
 | `check_ask` | The answer to a request `ask` gave an id for, or how far it has got. |
 | `cancel_ask` | Stops a request that is still working. Nothing is added to its chat; Everything shows it as stopped. |
 | `list_asks` | Recent requests: id, status, the chat each went to and who sent it. |
