@@ -2,7 +2,7 @@
 #
 # mtplx-client-install.sh
 #
-# Version: 2026-12-12-0100
+# Version: 2026-12-13-2305
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
 # Run this on each remote person's Mac. It does everything a remote user needs
@@ -18,7 +18,7 @@
 #      installed on this machine)
 #   4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your key can use
 #      point at the host's Tailscale URL with your personal API key, and adds
-#      the host's ComfyUI MCP server (mcp.servers.comfyui — Sean's agent-kit
+#      the host's ComfyUI MCP server (mcp.servers.comfyui — S.'s agent-kit
 #      tools, served by the host over streamable HTTP)
 #   5. Logs Tailscale in (prints a URL you click exactly once)
 #   6. Verifies the connection to the host
@@ -91,7 +91,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-12-0100"
+INSTALLER_VERSION="2026-12-13-2305"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -101,9 +101,11 @@ usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --base)          BASE="${2:-}"; shift 2 ;;
-    --key)           KEY="${2:-}"; shift 2 ;;
-    --hostname)      HOSTNAME="${2:-}"; shift 2 ;;
+    --base|--key|--hostname)
+      # a flag without its value said nothing and stopped (shift 2 failed): review Q25
+      [ $# -ge 2 ] && [ -n "$2" ] || { err "$1 needs a value"; usage; exit 2; }
+      if [ "$1" = "--base" ]; then BASE="$2"; elif [ "$1" = "--key" ]; then KEY="$2"; else HOSTNAME="$2"; fi
+      shift 2 ;;
     --fresh)         FRESH=1; shift ;;
     --skip-tailscale) SKIP_TS=1; shift ;;
     --skip-opencode)  SKIP_OC=1; shift ;;
@@ -120,7 +122,10 @@ if [ -z "$HOSTNAME" ]; then
   HOSTNAME="$(scutil --get ComputerName 2>/dev/null || hostname -s 2>/dev/null || echo mtplx-client)"
 fi
 # Normalise: tailscale wants a DNS-ish label.
-HOSTNAME="$(printf '%s' "$HOSTNAME" | tr ' -' '--' | tr '[:upper:]' '[:lower:]')"
+# Letters, digits and dashes only: a name like "Kim's Mac" kept its apostrophe, which tailscale
+# refuses (plausible list); as the Windows installer does.
+HOSTNAME="$(printf '%s' "$HOSTNAME" | tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -e 's/[^a-z0-9-]/-/g' -e 's/--*/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-63)"
+[ -n "$HOSTNAME" ] || HOSTNAME="mtplx-client"
 
 # ---------------------------------------------------------------------------
 # --update mode: read base + key from existing config if not provided
@@ -229,8 +234,12 @@ for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "
             # baseURL is like https://host.ts.net/mtplx-qwen4ou/v1 — strip provider suffix
             # to get the base origin
             base_origin = re.sub(r'/mtplx(-\w+)?(/v1)?$', '', base_url)
-            print(f'FOUND_BASE="{base_origin}"')
-            print(f'FOUND_KEY="{api_key}"')
+            # shell-quoted for the eval below, so a value with quotes or a command substitution
+            # in it stays text: review Q25. Keep quotes and parens out of this heredoc, which
+            # bash 3.2 parses inside the command substitution.
+            import shlex
+            print("FOUND_BASE=" + shlex.quote(base_origin))
+            print("FOUND_KEY=" + shlex.quote(api_key))
             break
 MTPLX_READ_CFG
 )"
@@ -2353,6 +2362,8 @@ function atomicWrite(file, text) {
 // Read, change and write a file the home base may write at the same moment. Node cannot take its
 // file lock (flock), so: write only if the file did not change since it was read, else start over
 // (audit H12: a fact saved here and one saved from the chat page could lose one of the two).
+// true: written; false: `change` wanted no write; "busy": it lost every race, nothing was written
+// (that was false too, and save/forget then reported what the last try meant to do: review Q23).
 function updateFile(file, change) {
   for (let i = 0; i < 8; i++) {
     let text = "", mtime = -1;
@@ -2375,7 +2386,7 @@ function updateFile(file, change) {
     }
     rmSync(tmp, { force: true });
   }
-  return false;
+  return "busy";
 }
 function listNotes() {
   let names = [];
@@ -2411,27 +2422,28 @@ const local = {
   async save(fact, note) {
     let out = null;
     if (!note) {
-      updateFile(PROFILE_FILE, (raw) => {
+      if (updateFile(PROFILE_FILE, (raw) => {
         const cur = String(raw || "").trim();
         if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
         const next = (cur ? cur + "\n" : "") + `- ${fact}`;
         if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
         out = { ok: true, where: "your profile" };
         return next + "\n";
-      });
+      }) === "busy") return { ok: false, busy: true };
       return out || { ok: false, busy: true };
     }
     const found = findNote(listNotes(), note);
     const slug = found ? found.slug : slugify(note);
     const file = path.join(NOTES_DIR, `${slug}.md`);
-    updateFile(file, (raw) => {
-      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).trim(), text: "" });
+    // one line, as the home base and the chat page keep a title: a newline put the rest in the body
+    if (updateFile(file, (raw) => {
+      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).replace(/\s+/g, " ").trim().slice(0, 80), text: "" });
       if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
       const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
       if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
       out = { ok: true, where: `the note "${n.title}"` };
       return noteFile({ ...n, text });
-    });
+    }) === "busy") return { ok: false, busy: true };
     return out || { ok: false, busy: true };
   },
   async forget(match, note) {
@@ -2445,22 +2457,22 @@ const local = {
         return { removed: 1, deleted: n.title };
       }
       let removed = 0;
-      updateFile(file, (raw) => {
+      if (updateFile(file, (raw) => {
         const cur = raw ? parseNote(n.slug, raw) : n;
         const keep = cur.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
         removed = cur.text.split("\n").length - keep.length;
         return removed ? noteFile({ ...cur, text: keep.join("\n") }) : null;
-      });
+      }) === "busy") return { removed: 0, busy: true };
       return { removed };
     }
     if (!m) return { removed: 0 };
     let removed = 0;
-    updateFile(PROFILE_FILE, (raw) => {
+    if (updateFile(PROFILE_FILE, (raw) => {
       const lines = String(raw || "").trim().split("\n");
       const keep = lines.filter((l) => !l.toLowerCase().includes(m));
       removed = lines.length - keep.length;
       return removed ? keep.join("\n").trim() + "\n" : null;
-    });
+    }) === "busy") return { removed: 0, busy: true };
     return { removed };
   },
 };
@@ -2696,6 +2708,7 @@ export default Plugin.define({
             const r = await store().forget(String(input?.match || ""), String(input?.note || ""));
             if (r.missing) return { content: `There is no note called "${r.missing}".` };
             if (r.deleted) return { content: `Deleted the note "${r.deleted}".` };
+            if (r.busy) return { content: "Not removed: memory was being changed elsewhere at the same moment. Try once more." };
             return { content: r.removed ? `Removed ${r.removed} line(s).` : "Nothing matched, so nothing was removed." };
           }),
       });
@@ -2762,11 +2775,10 @@ def http_get(url, headers=None, timeout=15):
     except Exception as exc:
         if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
             raise
-        cmd = ["curl", "-fsS", "-m", str(timeout)]
-        for k, v in (headers or {}).items():
-            cmd += ["-H", f"{k}: {v}"]
-        cmd.append(url)
-        return subprocess.run(cmd, check=True, capture_output=True).stdout
+        # headers (the key) on stdin, not in the command line other users can see in ps (review Q25)
+        cmd = ["curl", "-fsS", "-m", str(timeout)] + (["-H", "@-"] if headers else []) + [url]
+        hdrs = "".join(f"{k}: {v}\n" for k, v in (headers or {}).items()).encode()
+        return subprocess.run(cmd, check=True, capture_output=True, input=hdrs).stdout
 
 base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]
 memory_plugin_path = sys.argv[8] if len(sys.argv) > 8 else ""
@@ -2984,7 +2996,11 @@ if _sub:
     for _name in ("general", "explore"):
         _cur = agents.get(_name)
         if not isinstance(_cur, dict) or _ours(_cur.get("model")):
-            agents[_name] = {"mode": "subagent", "model": _sub_model}
+            # only the model is ours: the person's own settings for the agent stay (review Q22)
+            _new = dict(_cur) if isinstance(_cur, dict) else {}
+            _new.setdefault("mode", "subagent")
+            _new["model"] = _sub_model
+            agents[_name] = _new
     cfg["agents"] = agents
 plugins = cfg.get("plugins", [])
 if plugin_path not in plugins:
@@ -3001,7 +3017,7 @@ if memory_plugin_path and os.path.isdir(memory_plugin_path) and memory_plugin_pa
     plugins.append(memory_plugin_path)
 cfg["plugins"] = plugins
 
-# ComfyUI MCP: Sean's agent kit, served by the HOST over streamable HTTP (the
+# ComfyUI MCP: S.'s agent kit, served by the HOST over streamable HTTP (the
 # kit server itself is stdio-only and pins ComfyUI to loopback, so it cannot
 # run on this machine). Write/refresh ONLY our own server entry — the user's
 # other MCP servers survive the merge.

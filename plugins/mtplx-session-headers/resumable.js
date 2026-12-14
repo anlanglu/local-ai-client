@@ -28,7 +28,7 @@
 //
 // The MTPLX installer replaces __MTPLX_BASE__ and __MTPLX_KEY__ when it writes
 // this file. Left in place, the commands say so and the header is not sent.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -47,13 +47,34 @@ function readState() {
 }
 
 function writeResumable(on) {
-  const state = readState();
-  state.resumable = on;
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12)
-  const tmp = `${STATE_FILE}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, STATE_FILE);
+  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12).
+  // They write this file too: it is written only if it did not change since it was read, else read
+  // again, as the memory plugin's updateFile does (plausible list: a save between could be lost).
+  for (let i = 0; i < 8; i++) {
+    let text = "", mtime = -1;
+    try {
+      text = readFileSync(STATE_FILE, "utf8");
+      mtime = statSync(STATE_FILE).mtimeMs;
+    } catch {}
+    let state = {};
+    try {
+      state = JSON.parse(text || "{}") || {};
+    } catch {}
+    state.resumable = on;
+    const tmp = `${STATE_FILE}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    let now = -1;
+    try {
+      now = statSync(STATE_FILE).mtimeMs;
+    } catch {}
+    if (now === mtime) {
+      renameSync(tmp, STATE_FILE);
+      return;
+    }
+    rmSync(tmp, { force: true });
+  }
+  throw new Error("the settings file kept changing; try again");
 }
 
 const isOn = () => readState().resumable === true;

@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-13-1600
+# Version: 2026-12-13-2305
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-13-1600"
+HOMEBASE_INSTALLER_VERSION="2026-12-13-2305"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -493,7 +493,7 @@ class Locked:
 
 # ---------------------------------------------------------------------- people (a shared home base)
 #
-# One home base can keep several people apart (owner, 2026-12-13: "Grace and I will be sharing a
+# One home base can keep several people apart (owner, 2026-12-13: "[G.] and I will be sharing a
 # home base, but i dont want any of my memory or even opencode sessions contaminating any of her
 # data"): its owner, whose key set it up, and up to PEOPLE_MAX people the owner invited. Each opens
 # it with their own key and sees only their own memory, chats, schedules, Everything and notification
@@ -782,8 +782,9 @@ def seal_all(p: Person) -> int:
         with Locked(p.profile):
             n += reseal(p.profile)
             for f in sorted(p.notes.glob("*.md")) if p.notes.is_dir() else []:
-                if f.name.startswith(".") or SEALED_NOTE.match(f.name):
-                    continue
+                if f.name.startswith(".") or (SEALED_NOTE.match(f.name) and
+                                              read_bytes(f).startswith(SEAL_MAGIC)):
+                    continue            # sealed already: by its contents, not its name (review A8)
                 note_write(f.stem, read_text(f))      # under its sealed name; the plain file goes
                 n += 1
         with Locked(p.chats / "chats"):
@@ -794,7 +795,10 @@ def seal_all(p: Person) -> int:
             n += reseal(p.schedules)
         with Locked(p.push):
             n += reseal(p.push)
-        n += reseal(p.asks) + reseal(p.keyreq_seen)
+        with asks().lock:               # Asks.save writes under it (review A2)
+            n += reseal(p.asks)
+        with Locked(p.keyreq_seen):
+            n += reseal(p.keyreq_seen)
         for f in sorted(p.results.rglob("*")) if p.results.is_dir() else []:
             if f.is_file() and not f.name.startswith("."):
                 n += reseal(f)
@@ -859,7 +863,16 @@ def people_join(invite: str, key: str, port: int = 0) -> Person:
                      and hmac.compare_digest(str(i["hash"]), h) and (i.get("exp") or 0) > now()), None)
     if not valid(conf):
         raise Fail("that invite isn't valid: it may have expired or been used (ask for a new one)")
-    if any(hmac.compare_digest(tok, str(c)) for c in [conf.get("owner") or ""] + [x["code"] for x in people_list()]):
+    def taken(conf) -> bool:
+        """The key is someone's here already: as their key, one they replaced, or one being swapped
+        in (review A5: a replaced key could join again as a second person)."""
+        codes = [conf.get("owner") or ""] + [str(c) for c in conf.get("prev_owners") or []]
+        for x in conf.get("people") or []:
+            if isinstance(x, dict):
+                codes += [str(x.get("code") or ""), str(x.get("next_code") or "")]
+                codes += [str(c) for c in x.get("prev_codes") or []]
+        return any(c and hmac.compare_digest(tok, c) for c in codes)
+    if taken(conf):
         raise Fail("that key already has a place on this home base")
     with as_person(OWNER):
         base = credentials()[0]
@@ -876,6 +889,8 @@ def people_join(invite: str, key: str, port: int = 0) -> Person:
         inv = valid(conf)
         if not inv:
             raise Fail("that invite was used just now")
+        if taken(conf):                     # two joins with one key at once
+            raise Fail("that key already has a place on this home base")
         conf["invites"] = [i for i in conf.get("invites") or [] if i is not inv]
         if len([x for x in conf.get("people") or [] if isinstance(x, dict)]) >= PEOPLE_MAX:
             raise Fail("%d people at most" % PEOPLE_MAX)
@@ -968,28 +983,43 @@ def person_rekey_confirm(p: Person) -> dict:
         person_rekey_cancel(p, "its file is gone")
         raise Fail("no new key is waiting")
     old = p.key()
-    try:
-        st, v = http("GET", credentials()[0] + "/v1/key?prev=" + host_hash(old), new, timeout=15)
-    except (OSError, ValueError) as e:
-        raise Fail("the host could not be reached (%s)" % e)
-    if st != 200:
-        raise Fail("the host does not accept the new key yet (%s)" % err_text(v))
-    if not (isinstance(v, dict) and v.get("prev_replaced")):
-        person_rekey_cancel(p, "the new key is not a replacement for this person's key")
-        raise Fail("the host says that key did not replace your key")
+    if old != new:
+        try:
+            st, v = http("GET", credentials()[0] + "/v1/key?prev=" + host_hash(old), new, timeout=15)
+        except (OSError, ValueError) as e:
+            raise Fail("the host could not be reached (%s)" % e)
+        if st != 200:
+            raise Fail("the host does not accept the new key yet (%s)" % err_text(v))
+        if not (isinstance(v, dict) and v.get("prev_replaced")):
+            person_rekey_cancel(p, "the new key is not a replacement for this person's key")
+            raise Fail("the host says that key did not replace your key")
+    # else: the key file already holds the new key: an earlier try stopped part way (review A4)
+    # Each step leaves a state the next try finishes: the data key opens with either key until the
+    # config names the new one, and only then is the old key's wrapping dropped.
     with DEK_LOCK:
         dek = p.dek()
+        if not dek:
+            raise Fail("this person's data key can't be opened")
+        try:
+            prev = read_bytes(p.dekfile)
+        except OSError:
+            prev = b""
+        both = wrap_dek(dek, new, p.id) + (prev if prev and len(prev) % WRAP_LEN == 0 else b"")
+        atomic_write(p.dekfile, both[:WRAP_LEN * WRAPS_MAX])
         atomic_write(p.keyfile, new + "\n")
-        atomic_write(p.dekfile, wrap_dek(dek, new, p.id))
         _DEKS.pop(p.id, None)
 
         def put(conf):
             x = person_entry(p, conf)
-            x["prev_codes"] = ([x["code"]] + [c for c in x.get("prev_codes") or [] if c != x["code"]])[:3]
-            x["code"] = home_token(new)
+            tok = home_token(new)
+            if x["code"] != tok:
+                x["prev_codes"] = ([x["code"]] + [c for c in x.get("prev_codes") or [] if c != x["code"]])[:3]
+                x["code"] = tok
             x.pop("next_code", None)
             x.pop("next_at", None)
         people_change(put)
+        atomic_write(p.dekfile, wrap_dek(dek, new, p.id))     # the old key no longer opens it
+        _DEKS.pop(p.id, None)
     try:
         p.next_keyfile.unlink()
     except OSError:
@@ -1044,8 +1074,8 @@ def slugify(title: str) -> str:
 def slug_ok(slug) -> bool:
     """A note name that is a plain file name here (on Windows also not a reserved or invalid one)."""
     slug = str(slug or "")
-    if not SLUG_OK.match(slug):
-        return False
+    if not SLUG_OK.match(slug) or SEALED_NOTE.match(slug + ".md"):
+        return False        # n_<24 hex> is how sealed notes are named (review A8)
     return not WINDOWS or not (re.search(r'[<>:"|?*]', slug) or slug[-1] in ". " or WIN_RESERVED.match(slug))
 
 
@@ -1106,7 +1136,7 @@ def note_path(slug: str) -> Path:
 def note_read(f: Path) -> tuple:
     """(name, text) of a note file."""
     text = pread_text(f)
-    if SEALED_NOTE.match(f.name):
+    if SEALED_NOTE.match(f.name) and read_bytes(f).startswith(SEAL_MAGIC):
         slug, _, text = text.partition("\n")
         return slug, text
     return f.stem, text
@@ -1145,6 +1175,9 @@ def list_notes() -> list:
             n = parse_note(slug, text)
             n["updated"] = int(f.stat().st_mtime * 1000)
         except OSError:
+            continue
+        except Fail:        # one sealed file that won't open: the others are still listed (review A3)
+            log("memory: a note file can't be opened (%s); left out" % f.name)
             continue
         if n["slug"] not in out or SEALED_NOTE.match(f.name):
             out[n["slug"]] = n
@@ -1309,10 +1342,29 @@ def strip_jsonc(text: str) -> str:
             j = text.find("*/", i + 2)
             i = n if j < 0 else j + 2
             continue
+        elif c == "," and _closes_next(text, i + 1):
+            pass                # a trailing comma; one inside a string stays (review A7)
         else:
             out.append(c)
         i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return "".join(out)
+
+
+def _closes_next(text: str, i: int) -> bool:
+    """Is the next thing after `i`, past spaces and comments, a } or ]?"""
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            return text[i] in "}]"
+    return False
 
 
 def credentials(owner: bool = False) -> tuple:
@@ -2027,7 +2079,9 @@ def push_endpoint_ok(url: str) -> bool:
     host = (u.hostname or "").lower()
     if PUSH_ALLOW_LOCAL and u.scheme == "http" and host == "127.0.0.1":
         return True
-    return u.scheme == "https" and any(host == h.lstrip(".") or host.endswith(h) for h in PUSH_HOSTS)
+    # the host itself or a name under it: "notfcm.googleapis.com" is neither (review A9)
+    return u.scheme == "https" and any(host == h.lstrip(".") or host.endswith("." + h.lstrip("."))
+                                       for h in PUSH_HOSTS)
 
 
 def push_id(endpoint: str) -> str:
@@ -2102,7 +2156,7 @@ def push_to(subs: list, build) -> dict:
         try:
             st = push_send(s, build(s))
         except Fail as e:
-            log("notification not sent: %s" % e)
+            log("notification not sent: %s" % log_why(e))
             st = 0
         codes.append(st)
         if 200 <= st < 300:
@@ -2110,7 +2164,7 @@ def push_to(subs: list, build) -> dict:
         elif st in (404, 410):
             gone.append(s.get("id"))
         else:
-            log("notification to %s failed (%s)" % (urllib.parse.urlsplit(s.get("endpoint", "")).hostname, st or "unreachable"))
+            log("a notification failed (%s)" % (st or "unreachable"))     # no device names (review Q4)
     for pid in gone:
         push_remove(pid)
     return {"sent": sent, "gone": len(gone), "codes": codes}
@@ -2132,7 +2186,7 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
     try:
         push_to(subs, build)
     except Exception as e:                  # a notification must never break the run
-        log("notifications: %s" % e)
+        log("notifications: %s" % log_why(e))
 
 
 def run_schedule(sid: str) -> dict:
@@ -2185,7 +2239,7 @@ def run_schedule(sid: str) -> dict:
                    else "Failed: " + error)
     except Exception as e:  # noqa: BLE001 — the result could not be saved: the status still is (H6)
         status, error = "error", (error + "; " if error else "") + "could not save the result (%s)" % e
-        log("schedule %s: could not save the result: %s" % (sid, e))
+        log("schedule %s: could not save the result: %s" % (sid, log_why(e)))
     finally:
         update_schedule(sid, last_status=status, last_error=error, last_result=str(out_dir / "result.md"))
     return {"status": status, "error": error, "result": str(out_dir / "result.md")}
@@ -2253,7 +2307,11 @@ def chat_list() -> dict:
     for f in me().chats.glob("*.json"):
         if f.name == "deleted.json":
             continue
-        c = pread_json(f, None)
+        try:
+            c = pread_json(f, None)
+        except Fail:        # one sealed file that won't open: the others are still listed (review A3)
+            log("chats: %s can't be opened; left out" % f.stem)
+            continue
         if isinstance(c, dict):
             out.append({"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
                         "created": c.get("created", 0), "live": c.get("live") or None,
@@ -2275,6 +2333,12 @@ def chat_put(cid: str, conv: dict) -> dict:
     kept, at the end, and the copy is marked newer ("merged") so the device fetches it."""
     if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
         raise Fail("bad chat")
+    for k in ("updated", "created", "active"):
+        v = conv.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v != v):
+            raise Fail("a chat's %s is a number" % k)      # "123" was a 500 here (plausible list)
+    if not isinstance(conv.get("messages", []), list):
+        raise Fail("a chat's messages are a list")
     merged = False
     with Locked(me().chats / "chats"):
         cur = pread_json(chat_path(cid), None)
@@ -2424,7 +2488,10 @@ def light_chat(f: Path) -> Optional[dict]:
     hit = LIGHT.get(str(f))
     if hit and hit[0] == stamp:
         return hit[1]
-    c = pread_json(f, None)
+    try:
+        c = pread_json(f, None)
+    except Fail:            # a sealed file that won't open is left out of the filing (review A3)
+        c = None
     if not isinstance(c, dict) or c.get("id") != f.stem or not c.get("messages"):
         light = None
     else:
@@ -2449,8 +2516,13 @@ def desk_chats() -> list:
         c = light_chat(f)
         if c and c["id"] not in gone:
             out.append(c)
-    out.sort(key=lambda c: (not c.get("pinned"), -(c.get("active") or c.get("updated") or 0)))
+    out.sort(key=lambda c: (not c.get("pinned"), -(stamp(c.get("active")) or stamp(c.get("updated")))))
     return out
+
+
+def stamp(v) -> float:
+    """A time from a chat file: a number, or 0 for anything else (a file from an older page)."""
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else 0.0
 
 
 def chat_title(c: dict) -> str:
@@ -2584,7 +2656,7 @@ def agent_task_text(conv: dict, text: str, via: str) -> str:
         if m.get("role") == "user":
             lines.append("[person]\n" + (user_text(m) or "(sent pictures)"))
         elif m.get("content") and m.get("status") != "error":
-            mine = [str(f.get("path")) for f in ((m.get("agent") or {}).get("files") or [])
+            mine = [str(f.get("path")) for f in (dict_or_empty(m.get("agent")).get("files") or [])
                     if isinstance(f, dict) and f.get("new") is not False]
             made = "\n(files you made: %s)" % ", ".join(mine) if mine else ""
             lines.append("[assistant: you, earlier]\n" + SCHED_TAG_RE.sub("", clean_reply(m["content"])).strip()
@@ -2845,7 +2917,7 @@ def stop_job(job: str) -> None:
         path = "/tasks/v1/agent/tasks/" if kind == "agent" else "/v1/chat/jobs/"
         http("DELETE", base + path + urllib.parse.quote(jid), key, timeout=30)
     except (Fail, OSError, ValueError) as e:
-        log("everything: could not stop %s: %s" % (job, e))
+        log("everything: could not stop %s: %s" % (job, log_why(e)))
 
 
 class Asks:
@@ -2884,7 +2956,7 @@ class Asks:
                 pwrite(self.person.asks, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply", "upload")}
                                                      for a in keep], ensure_ascii=False))
         except (OSError, Fail) as e:
-            log("everything: could not save the requests: %s" % e)
+            log("everything: could not save the requests: %s" % log_why(e))
 
     def recover(self) -> None:
         """At start: a request still in progress was cut off by the restart."""
@@ -3007,7 +3079,7 @@ class Asks:
                         d = m.get("desk") if isinstance(m, dict) else None
                         if m.get("role") == "assistant" and isinstance(d, dict) and d.get("stage") == "done" \
                                 and m.get("status") == "done" and d.get("text"):
-                            recent.append((d["text"], (d.get("chat") or {}).get("id") or ""))
+                            recent.append((d["text"], dict_or_empty(d.get("chat")).get("id") or ""))
                     target = desk_route(base, key, default, a["text"], chats[:ROUTE_CHATS], recent[-3:])
                 self.stopped(a)
                 where = {"id": target["id"], "title": chat_title(target)} if target else None
@@ -3021,18 +3093,22 @@ class Asks:
                         raise Fail("the chat “%s” was deleted just now" % chat_title(target))
                     self.stopped(a)
                     r = answer_in(base, key, conv, a, ids, default, chats if not target else None)
-                self.stopped(a)
-                self.finish(a, target, r)
+                    self.stopped(a)
+                    # filed before the chat's next request reads it (review A1: a second request
+                    # in the same chat was answered without the first one's exchange)
+                    self.finish(a, target, r)
             except Exception as e:      # noqa: BLE001 — every request ends, with its reason
                 err = str(e) if isinstance(e, Fail) else "could not reach the host (%s)" % e \
                     if isinstance(e, (OSError, ValueError)) else "it failed (%s: %s)" % (type(e).__name__, e)
                 if a.get("cancel"):
                     err = "stopped by %s" % a["cancel"]
-                log("everything: %s failed: %s" % (aid, err))
+                log("everything: %s failed: %s" % (aid, log_why(e) if not a.get("cancel") else "stopped"))
                 try:
                     a["reply"] = dict(a["reply"], status="error", error=err, ended=ms(now()),
                                       desk=dict(a["reply"]["desk"], stage="done"))
                     everything_set(a["ask_msg"], a["reply"])
+                except Exception as e2:  # noqa: BLE001 — e.g. the person was removed meanwhile (review Q29)
+                    log("everything: %s: could not record the failure: %s" % (aid, log_why(e2)))
                 finally:
                     self.set(aid, status="error", error=err, ended=now(), upload=[])
 
@@ -3086,10 +3162,10 @@ class Asks:
             final["memOps"] = ops
         a["reply"] = final
         everything_set(a["ask_msg"], final)
-        files = [{"path": f.get("path"), "size": f.get("size")} for f in ((r.get("agent") or {}).get("files") or [])
+        files = [{"path": f.get("path"), "size": f.get("size")} for f in (dict_or_empty(r.get("agent")).get("files") or [])
                  if isinstance(f, dict) and f.get("new") is not False]
         self.set(a["id"], status="done", answer=strip_tags(r["content"])[:100000], kind=r["kind"], files=files,
-                 task=(r.get("agent") or {}).get("id") or "", ended=now(), upload=[],
+                 task=dict_or_empty(r.get("agent")).get("id") or "", ended=now(), upload=[],
                  chat=filed and {"id": filed["id"], "title": filed["title"]} or
                  {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
 
@@ -3105,7 +3181,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     here = chats is not None
     msgs = [m for m in conv.get("messages") or [] if isinstance(m, dict)]
     own = [m for m in msgs if m.get("role") == "assistant" and m.get("status") == "done"
-           and not (here and (m.get("desk") or {}).get("chat"))]
+           and not (here and dict_or_empty(m.get("desk")).get("chat"))]
     tools = a["tools"] if a["tools"] is not None else (own[-1].get("kind") == "agent" if own else True)
     if a.get("model") and a["model"] not in ids:
         raise Fail("your key can't use the model %s; it can use: %s" % (a["model"], ", ".join(ids)))
@@ -3126,14 +3202,14 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         # its history keeps the requests filed elsewhere, so a follow-up here has them, marked as such
         view = dict(conv, messages=[
             dict(m, content="[Answered in the chat “%s”]\n%s" % (m["desk"]["chat"].get("title"), m.get("content") or ""))
-            if m.get("role") == "assistant" and isinstance((m.get("desk") or {}).get("chat"), dict) else m
+            if m.get("role") == "assistant" and isinstance(dict_or_empty(m.get("desk")).get("chat"), dict) else m
             for m in msgs])
     else:
         system = chat_system(conv, summary=not tools)
-        memory = bool((conv.get("memory") or {}).get("save"))
+        memory = bool(dict_or_empty(conv.get("memory")).get("save"))
         view = conv
     if tools:
-        prev = next((m for m in reversed(own) if m.get("kind") == "agent" and (m.get("agent") or {}).get("id")
+        prev = next((m for m in reversed(own) if m.get("kind") == "agent" and dict_or_empty(m.get("agent")).get("id")
                      and TASK_ID.match(str(m["agent"]["id"]))), None)
         body = {"task": agent_task_text(view, a["text"], a["via"]), "model": model,
                 "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
@@ -3278,7 +3354,7 @@ def ask_reply(a: Optional[dict]) -> dict:
 def everything_list() -> str:
     lines = []
     for c in desk_chats()[:100]:
-        t = dt.datetime.fromtimestamp((c.get("active") or c.get("updated") or 0) / 1000).strftime("%Y-%m-%d")
+        t = dt.datetime.fromtimestamp((stamp(c.get("active")) or stamp(c.get("updated"))) / 1000).strftime("%Y-%m-%d")
         lines.append("- %s (last active %s%s): %s" % (chat_title(c), t, ", pinned" if c.get("pinned") else "",
                                                      one_line(chat_card(c), 200) or "no requests yet"))
     return "\n".join(lines) or "No chats yet."
@@ -3294,7 +3370,7 @@ def everything_asks(limit: int) -> str:
         t = dt.datetime.fromtimestamp(a.get("started") or 0).strftime("%Y-%m-%d %H:%M")
         status = "stopped" if a.get("cancel") and a.get("status") == "error" else a.get("status")
         lines.append("- %s (%s, %s, in %s, from %s): %s" % (
-            a["id"], t, status, (a.get("chat") or {}).get("title") or "no chat yet",
+            a["id"], t, status, dict_or_empty(a.get("chat")).get("title") or "no chat yet",
             a.get("via") or "the chat page", one_line(a.get("text"), 100)))
     return "\n".join(lines) or "No requests in the last 48 hours."
 
@@ -3348,7 +3424,8 @@ class EverythingMCP:
     def handle(self, msg, session: str, app: str = ""):
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, ""
-        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params")
+        params = params if isinstance(params, dict) else {}         # review B4
         if mid is None:
             return None, ""
         new = ""
@@ -3357,8 +3434,8 @@ class EverythingMCP:
                 v = params.get("protocolVersion")
                 new = uuid.uuid4().hex
                 with self.lock:
-                    if len(self.sessions) > 500:
-                        self.sessions.clear()
+                    while len(self.sessions) >= 500:    # the oldest goes, not all (review B5)
+                        self.sessions.pop(next(iter(self.sessions)))
                     # an app that signed in goes by the name it signed in with: claude.ai's connector
                     # reaches here from claude.ai, Claude Duet and others, which name themselves variously
                     self.sessions[new] = app or agent_name(params.get("clientInfo"))
@@ -3372,8 +3449,11 @@ class EverythingMCP:
                 res = {"tools": everything_tools()}
             elif method == "tools/call":
                 with self.lock:
-                    via = app or self.sessions.get(session) or "an AI agent"
-                res = self.call(str(params.get("name") or ""), params.get("arguments") or {}, via)
+                    name = self.sessions.pop(session, None)
+                    if name is not None:
+                        self.sessions[session] = name        # in use: the newest again
+                    via = app or name or "an AI agent"
+                res = self.call(str(params.get("name") or ""), dict_or_empty(params.get("arguments")), via)
             elif method in ("resources/list", "resources/templates/list", "prompts/list"):
                 res = {method.split("/")[0] if method != "resources/templates/list" else "resourceTemplates": []}
             elif method == "logging/setLevel":
@@ -4612,7 +4692,14 @@ class Browser:
         if not self.taken():
             raise Fail("take over first")
         do = str(b.get("do") or "")
-        num = lambda k, lo, hi: max(lo, min(hi, int(float(b.get(k) or 0))))  # noqa: E731
+        def num(k, lo, hi):
+            try:
+                v = float(b.get(k) or 0)
+            except (TypeError, ValueError):
+                raise Fail("%s must be a number" % k)     # a 400, not a 500 (review B3)
+            if v != v or v in (float("inf"), float("-inf")):
+                raise Fail("%s must be a number" % k)
+            return max(lo, min(hi, int(v)))
         if do == "tap":
             step = "await page.mouse.click(%d, %d);" % (num("x", 0, 10000), num("y", 0, 10000))
         elif do == "type":
@@ -4665,7 +4752,8 @@ class Browser:
     def handle(self, msg: dict):
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
-        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params")
+        params = params if isinstance(params, dict) else {}         # review B4
         if mid is None:
             return None                             # a notification
         try:
@@ -4679,7 +4767,7 @@ class Browser:
             elif method == "tools/list":
                 res = {"tools": self.tool_list()}
             elif method == "tools/call":
-                res = self.call(str(params.get("name") or ""), params.get("arguments") or {})
+                res = self.call(str(params.get("name") or ""), dict_or_empty(params.get("arguments")))
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}}
         except Fail as e:
@@ -4711,7 +4799,7 @@ def push_browser_ok_owner(p: dict) -> None:
     try:
         push_to(subs, build)
     except Exception as e:
-        log("notifications: %s" % e)
+        log("notifications: %s" % log_why(e))
 
 
 def browser_setup() -> str:
@@ -4819,7 +4907,7 @@ class Home:
             try:
                 run_schedule(sid)
             except Exception as e:          # never let one task stop the scheduler
-                log("schedule %s failed: %s" % (sid, e))
+                log("schedule %s failed: %s" % (sid, log_why(e)))
             finally:
                 with self.lock:
                     self.running.discard(job)
@@ -4862,6 +4950,8 @@ class Home:
         return next((k for k in self._saved_keys() if hmac.compare_digest(home_token(k), self.owner)), "")
 
     def rekey_start(self, new_key: str) -> dict:
+        # a new key is always one the chat page just made, in the host's format (mtplx_keys.KEY_RE);
+        # KEY_OK is wider on purpose: it still takes older keys (review Q30)
         if not re.match(r"^mtr_[A-Za-z0-9_-]{32,64}$", new_key or ""):
             raise Fail("that is not a new key")
         if not me().owner:
@@ -4991,7 +5081,7 @@ class Home:
                 try:
                     self.approver_one()
                 except Exception as e:      # noqa: BLE001 — one person's trouble never stops the others'
-                    log("home base: %s" % e)
+                    log("home base: %s" % log_why(e))
 
     def approver_one(self) -> None:
         subs = push_list()
@@ -5008,8 +5098,9 @@ class Home:
         if st != 200:
             return
         waiting = [r for r in v.get("requests") or [] if isinstance(r, dict) and r.get("status") == "pending"]
-        seen = set(pread_json(me().keyreq_seen, {}).get("ids") or [])
-        pwrite(me().keyreq_seen, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
+        with Locked(me().keyreq_seen):      # seal_all reseals it under this lock (review A2)
+            seen = set(pread_json(me().keyreq_seen, {}).get("ids") or [])
+            pwrite(me().keyreq_seen, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
         for r in waiting:
             if r["id"] in seen:
                 continue
@@ -5023,7 +5114,7 @@ class Home:
             try:
                 push_to(subs, build)
             except Exception as e:
-                log("notifications: %s" % e)
+                log("notifications: %s" % log_why(e))
 
     def tick(self) -> None:
         for job in (self.rekey_tick, self.approver_tick):
@@ -5031,14 +5122,14 @@ class Home:
                 with as_person(OWNER):
                     job()
             except Exception as e:
-                log("home base: %s" % e)
+                log("home base: %s" % log_why(e))
         t = now()
         for p in people_all():
             with as_person(p):
                 try:
                     items = load_schedules()
                 except Exception as e:      # noqa: BLE001 — one person's trouble never stops the others'
-                    log("scheduler: %s" % e)
+                    log("scheduler: %s" % log_why(e))
                     continue
                 for s in items:
                     if not s.get("enabled", True) or s.get("last_status") == "running" and (p.id, s["id"]) in self.running:
@@ -5059,18 +5150,43 @@ class Home:
                         if s.get("last_status") == "running":
                             update_schedule(s["id"], last_status="error", last_error="the home base restarted mid-run")
                 except Exception as e:      # noqa: BLE001
-                    log("scheduler: %s" % e)
+                    log("scheduler: %s" % log_why(e))
         while True:
             try:
                 self.tick()
             except Exception as e:
-                log("scheduler: %s" % e)
+                log("scheduler: %s" % log_why(e))
             time.sleep(20)
 
 
 def log(msg: str) -> None:
     sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     sys.stderr.flush()
+
+
+def dict_or_empty(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def client_of(handler) -> str:
+    """Who is asking, for the wrong-key lockout: Tailscale serve/funnel names the real client in
+    X-Forwarded-For. The last entry is the one the proxy in front of us added; an entry before it
+    would be the client's own claim (review Q31; Tailscale sets one value today, so both agree)."""
+    xff = handler.headers.get("X-Forwarded-For") or ""
+    last = xff.split(",")[-1].strip() if xff else ""
+    return last or handler.client_address[0]
+
+
+def log_why(e) -> str:
+    """An error as the log says it. The log is the owner's file: for anyone else's work it gives
+    only the kind of error, never a chat title, a file name or their text (review Q4: on a shared
+    home base the owner's homebase.log showed another person's chat titles)."""
+    p = getattr(_CTX, "person", None)
+    if p is None or p is OWNER:
+        return one_line(str(e), 300) or type(e).__name__
+    if isinstance(e, OSError) and e.errno:
+        return "%s (errno %d)" % (type(e).__name__, e.errno)
+    return "Fail" if isinstance(e, Fail) else type(e).__name__
 
 
 def log_to_file() -> None:
@@ -5129,16 +5245,21 @@ def make_handler(home: Home):
                 self.send_header("Connection", "close")
             super().end_headers()
 
-        def body(self):
+        def body(self, any_json: bool = False):
+            """The request's JSON: an object, unless any_json (an MCP batch is a list). A list or a
+            number where the route reads fields was a 500 (review B4); now it is a 400."""
             n = int(self.headers.get("Content-Length") or 0)
             if n > CHAT_MAX:
                 raise Fail("too large")
             data = self.rfile.read(n)
             self.body_read = True
             try:
-                return json.loads(data or b"{}")
+                v = json.loads(data or b"{}")
             except ValueError:
                 raise Fail("body must be JSON")
+            if not any_json and not isinstance(v, dict):
+                raise Fail("the body must be a JSON object")
+            return v
 
         def do_OPTIONS(self):
             origin = self.headers.get("Origin", "")
@@ -5187,7 +5308,7 @@ def make_handler(home: Home):
                     return self.send(404, {"error": "not found"})
                 # tailscale serve/funnel is the only thing that can reach 127.0.0.1 here, and it
                 # names the real client in X-Forwarded-For
-                client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+                client = client_of(self)
                 if home.is_locked(client):
                     return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
                 if parts == ["api", "join"] and method == "POST":
@@ -5210,7 +5331,8 @@ def make_handler(home: Home):
             except (BrokenPipeError, ConnectionResetError):
                 return None
             except Exception as e:  # noqa: BLE001 — always an answer, never a dropped request (H9)
-                log("home base: %s %s failed: %s: %s" % (method, u.path[:80], type(e).__name__, e))
+                # the route, not the path: a note's name is in its path (review Q4)
+                log("home base: %s %s failed: %s" % (method, "/".join(u.path.split("/")[:4])[:60], type(e).__name__))
                 try:
                     return self.send(500, {"error": "the home base could not do that"})
                 except OSError:
@@ -5353,7 +5475,7 @@ def make_handler(home: Home):
 
         def browser_mcp(self, method: str) -> None:
             """The browser as an MCP server for the host's agent, opened with the browser key only."""
-            client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            client = client_of(self)
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
             b = browser_conf()
@@ -5377,7 +5499,7 @@ def make_handler(home: Home):
                 return self.send(200, {})
             if method != "POST":
                 return self.send(405, {"error": "use POST"})
-            msg = self.body()
+            msg = self.body(any_json=True)
             out = [r for r in (BROWSER.handle(m) for m in msg) if r] if isinstance(msg, list) else BROWSER.handle(msg)
             if not out:
                 self.send_response(202)
@@ -5484,7 +5606,7 @@ def make_handler(home: Home):
                     raise Fail("no earlier page asked for")
                 msgs, older = oc_page(sid, cursor)
                 return self.send(200, {"messages": msgs, "older": older})
-            if len(p) == 6 and p[2] == "messages" and OC_MID.match(p[3]) and p[4] == "files" and p[5].isdigit() \
+            if len(p) == 6 and p[2] == "messages" and OC_MID.match(p[3]) and p[4] == "files" and re.fullmatch(r"[0-9]{1,6}", p[5]) \
                     and method == "GET":
                 kind, data = oc_file(sid, p[3], int(p[5]))
                 self.send_response(200)
@@ -5524,7 +5646,7 @@ def make_handler(home: Home):
         def everything_mcp(self, method: str) -> None:
             """Everything as an MCP server for the owner's other AI agents, opened with an Everything key, an
             app's sign-in, or the owner's own mtplx key (OpenCode on their computers already holds it)."""
-            client = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            client = client_of(self)
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
             auth = self.headers.get("Authorization", "")
@@ -5568,7 +5690,7 @@ def make_handler(home: Home):
                 return self.send(200, {})
             if method != "POST":
                 return self.send(405, {"error": "use POST"})
-            msg, session = self.body(), self.headers.get("Mcp-Session-Id", "")
+            msg, session = self.body(any_json=True), self.headers.get("Mcp-Session-Id", "")
             new, name = "", (app or {}).get("app") or ""
             if isinstance(msg, list):
                 out = []
@@ -5688,6 +5810,9 @@ def make_handler(home: Home):
             name = re.sub(r"[\x00-\x1f]", "", str(meta.get("client_name") or ""))[:80]
             issued = int(now())
             cid = OAUTH.seal("client", {"n": name, "r": uris, "m": how, "t": issued})
+            if len(cid) > 8000:             # OAUTH.open refuses longer ones (review B2)
+                return self.oauth_error(400, "invalid_redirect_uri",
+                                        "the redirect_uris are too long together: register fewer or shorter")
             out = {"client_id": cid, "client_id_issued_at": issued, "redirect_uris": uris,
                    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
                    "token_endpoint_auth_method": how, "scope": OAUTH_SCOPE}
@@ -5724,7 +5849,8 @@ def make_handler(home: Home):
             if params.get("response_type") != "code":
                 return self.oauth_back(redirect, params, base, error="unsupported_response_type",
                                        error_description="only response_type=code")
-            if not params.get("code_challenge") or params.get("code_challenge_method") != "S256":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", str(params.get("code_challenge") or "")) \
+                    or params.get("code_challenge_method") != "S256":       # RFC 7636 (review B2)
                 return self.oauth_back(redirect, params, base, error="invalid_request",
                                        error_description="PKCE with S256 is required")
             if res and res not in (base, base + "/everything/mcp"):
@@ -5736,7 +5862,7 @@ def make_handler(home: Home):
             if params.get("action") == "cancel":
                 return self.oauth_back(redirect, params, base, error="access_denied",
                                        error_description="the person declined")
-            ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+            ip = client_of(self)
             if home.is_locked(ip):
                 return self.oauth_page(429, signin_page("Too many tries", (
                     "<h1>Too many wrong keys</h1><p>Wait 15 minutes and try again.</p>")))
@@ -5946,13 +6072,13 @@ def serve(port: Optional[int] = None, ready=None) -> None:
         try:
             seal_owner()                # a sealing pass a restart cut off is finished now
         except Exception as e:  # noqa: BLE001 — never keep the home base from starting
-            log("home base: sealing: %s" % e)
+            log("home base: sealing: %s" % log_why(e))
     for p in people_all():
         with as_person(p):
             try:
                 asks().recover()
             except Exception as e:  # noqa: BLE001 — never keep the home base from starting
-                log("everything: %s" % e)
+                log("everything: %s" % log_why(e))
     SERVING[0] = True                   # from now on, work that says no person is a bug (see me())
     threading.Thread(target=home.scheduler, daemon=True).start()
     log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
@@ -6196,6 +6322,7 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     conf = read_json(HB_CONF, {})
     if conf.get("owner") and conf.get("owner") not in (home_token(key), host_hash(key)):
         revoke_old_access("set up again with a different key")
+        conf = read_json(HB_CONF, {})   # as the revoke left it, or it would be written back (review B1)
     conf.update({"owner": home_token(key), "auth": 2, "port": port, "host": base,
                  "origins": sorted(set(origins or conf.get("origins") or DEFAULT_ORIGINS)),
                  "created": conf.get("created") or now()})
@@ -6381,6 +6508,8 @@ def main(argv: list) -> int:
             port, origins, quiet, i = DEFAULT_PORT, [], False, 1
             while i < len(rest):
                 if rest[i] == "--port" and i + 1 < len(rest):
+                    if not re.fullmatch(r"[0-9]{1,5}", rest[i + 1]) or not 1 <= int(rest[i + 1]) <= 65535:
+                        raise Fail("--port takes a number from 1 to 65535")      # review B6
                     port = int(rest[i + 1])
                     i += 1
                 elif rest[i] == "--origin" and i + 1 < len(rest):
@@ -6717,6 +6846,10 @@ def selftest() -> int:
         ok(slugify("我的 花园") == "我的-花园", "slugify keeps CJK")
         ok(score("my garden layout", {"title": "Garden", "text": "tomatoes on the left"}) >= 3, "title match")
         ok(score("天气预报", {"title": "天气", "text": ""}) >= 3, "CJK bigram match")
+        ok(json.loads(strip_jsonc('{"a": "x, }y", "b": [1, /* c */ ], }')) == {"a": "x, }y", "b": [1]},
+           "A7: a comma inside a string is kept; trailing ones past comments go")
+        ok(push_endpoint_ok("https://fcm.googleapis.com/x") and not push_endpoint_ok("https://notfcm.googleapis.com/x")
+           and push_endpoint_ok("https://web.push.apple.com/x"), "A9: push hosts match whole names")
         ok(json.loads(strip_jsonc('{"a": "x//y", /* c */ "b": [1,], // z\n}')) == {"a": "x//y", "b": [1]},
            "jsonc strip keeps // in strings")
 
@@ -7920,11 +8053,11 @@ def selftest() -> int:
         globals()["push_to"] = lambda subs, build: sent.extend(build(x) for x in subs) or {}
         try:
             seen["approver"] = True
-            seen["reqs"] = [{"id": "kr_aaaaaaaa1", "name": "Grace", "check": "3F9-A21", "status": "pending"},
+            seen["reqs"] = [{"id": "kr_aaaaaaaa1", "name": "Robin", "check": "3F9-A21", "status": "pending"},
                             {"id": "kr_bbbbbbbb2", "name": "Old", "check": "000-000", "status": "approved"}]
             hk = Home({"owner": H})
             hk.approver_tick()
-            ok(len(sent) == 1 and "Grace" in sent[0]["title"] and "3F9-A21" in sent[0]["body"]
+            ok(len(sent) == 1 and "Robin" in sent[0]["title"] and "3F9-A21" in sent[0]["body"]
                and sent[0]["url"] == "/chat.html#key-requests", "key requests: an approver hears of a new one")
             hk.approver_at = 0
             hk.approver_tick()
@@ -7945,7 +8078,7 @@ def selftest() -> int:
         except Fail:
             can_seal = False
         if not can_seal:
-            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Grace"})
+            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Robin"})
             ok(st == 400 and "installer" in v["error"], "sharing: refused without the cryptography package")
             print("selftest: sharing checks skipped (no cryptography package; set MTPLX_PYLIB)")
         else:
@@ -7967,9 +8100,9 @@ def selftest() -> int:
                "sharing: before anyone joins, the owner's files are plain, as they always were")
             ok(http("GET", hb + "/api/people", H)[1] == {"people": [], "invites": [], "sealed": False, "max": PEOPLE_MAX},
                "sharing: nobody else yet")
-            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Grace"})
+            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Robin"})
             INV = v.get("invite", "")
-            ok(st == 200 and INV.startswith("mti_") and v["name"] == "Grace" and INV not in json.dumps(read_json(HB_CONF, {})),
+            ok(st == 200 and INV.startswith("mti_") and v["name"] == "Robin" and INV not in json.dumps(read_json(HB_CONF, {})),
                "sharing: an invite, kept only as its hash")
             ok(http("POST", hb + "/api/people/invite", H, {"name": ""})[0] == 400, "sharing: an invite needs a name")
             join = lambda inv, key, xf="198.51.100.40": http("POST", hb + "/api/join", "", {"invite": inv, "key": key},
@@ -7981,12 +8114,12 @@ def selftest() -> int:
             ok(st == 400 and "already has a place" in v["error"], "sharing: the owner's own key can't join twice")
             ok(not OWNER.dekfile.exists(), "sharing: nothing is sealed until someone joins")
             st, v = join(INV, GK)
-            ok(st == 200 and v == {"ok": True, "name": "Grace"}, "sharing: Grace joins with the invite and her key")
+            ok(st == 200 and v == {"ok": True, "name": "Robin"}, "sharing: Robin joins with the invite and her key")
             ok(join(INV, GK)[0] == 400, "sharing: an invite works once")
             box["home"].fails.clear()
             ps = http("GET", hb + "/api/people", H)[1]
             gid = ps["people"][0]["id"] if ps["people"] else ""
-            GR = Person(gid, "Grace")
+            GR = Person(gid, "Robin")
             ok(PERSON_ID.match(gid) and ps["sealed"] and ps["invites"] == [] and GR.root.is_dir()
                and read_text(GR.keyfile).strip() == GK and (WINDOWS or GR.keyfile.stat().st_mode & 0o077 == 0),
                "sharing: her place, with her key (readable by this account only)")
@@ -8005,9 +8138,9 @@ def selftest() -> int:
                "sharing: and their chats")
 
             st, v = http("GET", hb + "/api/info", G)
-            ok(st == 200 and v["person"] == {"name": "Grace", "owner": False, "shared": True}
+            ok(st == 200 and v["person"] == {"name": "Robin", "owner": False, "shared": True}
                and "opencode" not in v["features"] and "browser" not in v["features"] and "people" not in v["features"]
-               and "everything" in v["features"], "sharing: Grace's key opens it, for her")
+               and "everything" in v["features"], "sharing: Robin's key opens it, for her")
             ok(http("GET", hb + "/api/info", GK)[0] == 200, "sharing: her raw key works too")
             ok(http("GET", hb + "/api/memory", G)[1] == {"profile": "", "notes": []}, "sharing: none of the owner's memory")
             ok(all(c["id"] != "ownerchat01" for c in http("GET", hb + "/api/chats", G)[1]["chats"])
@@ -8015,15 +8148,36 @@ def selftest() -> int:
             ok(http("POST", hb + "/api/memory/save", G, {"fact": "likes otters"})[0] == 200
                and "otters" in http("GET", hb + "/api/memory", G)[1]["profile"]
                and "otters" not in http("GET", hb + "/api/memory", H)[1]["profile"], "sharing: her memory is hers")
-            GC = {"id": "gracechat01", "title": "Grace chat", "created": 1, "updated": 5,
-                  "messages": [{"id": "g1", "role": "user", "content": "grace chat badger"}]}
-            ok(http("PUT", hb + "/api/chats/gracechat01", G, GC)[0] == 200
-               and http("GET", hb + "/api/chats/gracechat01", G)[1].get("title") == "Grace chat"
-               and http("GET", hb + "/api/chats/gracechat01", H)[0] == 404
-               and all(c["id"] != "gracechat01" for c in http("GET", hb + "/api/chats", H)[1]["chats"]),
+            GC = {"id": "robinchat01", "title": "Robin chat", "created": 1, "updated": 5,
+                  "messages": [{"id": "g1", "role": "user", "content": "robin chat badger"}]}
+            ok(http("PUT", hb + "/api/chats/robinchat01", G, GC)[0] == 200
+               and http("GET", hb + "/api/chats/robinchat01", G)[1].get("title") == "Robin chat"
+               and http("GET", hb + "/api/chats/robinchat01", H)[0] == 404
+               and all(c["id"] != "robinchat01" for c in http("GET", hb + "/api/chats", H)[1]["chats"]),
                "sharing: her chats are hers")
-            ok(not everywhere(b"otters") and not everywhere(b"badger") and (GR.chats / "gracechat01.json").exists()
-               and read_bytes(GR.chats / "gracechat01.json").startswith(SEAL_MAGIC), "sharing: her files are sealed")
+            ok(not everywhere(b"otters") and not everywhere(b"badger") and (GR.chats / "robinchat01.json").exists()
+               and read_bytes(GR.chats / "robinchat01.json").startswith(SEAL_MAGIC), "sharing: her files are sealed")
+            # review A3: one sealed file that won't open leaves the others listed
+            bad = OWNER.chats / "badchat0001.json"
+            atomic_write(bad, SEAL_MAGIC + os.urandom(80))
+            st, v = http("GET", hb + "/api/chats", H)
+            ok(st == 200 and any(c["id"] == "ownerchat01" for c in v["chats"]),
+               "A3: a chat that won't open is left out, the rest still listed: %s" % st)
+            bad.unlink()
+            # review A5: a key the person replaced can't join again as someone new
+            old_gk = "mtr_" + "r" * 40
+            people_change(lambda conf: person_entry(GR, conf).update(prev_codes=[home_token(old_gk)]))
+            st, v = http("POST", hb + "/api/people/invite", H, {"name": "Again"})
+            st, v = join(v.get("invite", ""), old_gk)
+            ok(st == 400 and "already has a place" in v.get("error", ""), "A5: a replaced key can't join again: %s" % v)
+            people_change(lambda conf: person_entry(GR, conf).pop("prev_codes", None))
+            box["home"].fails.clear()
+            # review B4: a body that is not a JSON object is a 400, not a 500
+            ok(http("POST", hb + "/api/memory/save", G, [1, 2])[0] == 400, "B4: a list body is refused with 400")
+            # review Q4: the log names no title of hers, only the kind of error
+            with as_person(GR):
+                ok(log_why(Fail("no chat is called “secret plans”")) == "Fail", "Q4: her errors are logged by kind only")
+            ok("secret plans" in log_why(Fail("no chat is called “secret plans”")), "Q4: the owner's keep their detail")
             saved = read_bytes(PROFILE)
             shutil.copy(GR.profile, PROFILE)    # her sealed profile put in the owner's place
             st, v = http("GET", hb + "/api/memory", H)
@@ -8035,7 +8189,7 @@ def selftest() -> int:
             ok(http("POST", hb + "/api/people/invite", G, {"name": "Eve"})[0] == 403, "sharing: only the owner invites")
 
             n_by = len(seen.get("by", []))
-            st, s3 = http("POST", hb + "/api/schedules", G, {"when": "daily 08:00", "task": "Grace's brief", "name": "Grace brief"})
+            st, s3 = http("POST", hb + "/api/schedules", G, {"when": "daily 08:00", "task": "Robin's brief", "name": "Robin brief"})
             ok(st == 200 and all(x["id"] != s3["id"] for x in http("GET", hb + "/api/schedules", H)[1]["schedules"]),
                "sharing: her schedules are hers")
             http("POST", hb + "/api/schedules/%s/run" % s3["id"], G)
@@ -8044,22 +8198,22 @@ def selftest() -> int:
             ok(ran == [GK], "sharing: her schedule ran on the host with her key: %s" % ran)
             ok(all(c.get("scheduled", {}) is None or (c.get("scheduled") or {}).get("id") != s3["id"]
                    for c in http("GET", hb + "/api/chats", H)[1]["chats"]), "sharing: its result went to her chats only")
-            ok(not everywhere(b"Grace's brief"), "sharing: her schedule is sealed on disk")
+            ok(not everywhere(b"Robin's brief"), "sharing: her schedule is sealed on disk")
 
             st, v = http("POST", hb + "/api/everything/key", G)
             GEK = v.get("new_key", "")
             http("PUT", hb + "/api/everything", G, {"agents": True})
             ok(GEK.startswith("mte_") and EK != GEK, "sharing: her own Everything key")
             txt, bad = etool("list_chats", {}, GEK, "")
-            ok(not bad and "Grace chat" in txt and "Owner chat" not in txt, "sharing: her Everything sees only her chats")
+            ok(not bad and "Robin chat" in txt and "Owner chat" not in txt, "sharing: her Everything sees only her chats")
             txt, bad = etool("list_chats", {}, GK, "")
-            ok(not bad and "Grace chat" in txt and "Owner chat" not in txt, "sharing: so does her own key there")
+            ok(not bad and "Robin chat" in txt and "Owner chat" not in txt, "sharing: so does her own key there")
 
-            dev = {"endpoint": "http://127.0.0.1:9/push/grace", "keys": {"p256dh": b64u(b"\x04" + os.urandom(64)),
+            dev = {"endpoint": "http://127.0.0.1:9/push/robin", "keys": {"p256dh": b64u(b"\x04" + os.urandom(64)),
                                                                           "auth": b64u(os.urandom(16))}}
-            ok(http("POST", hb + "/api/push/subscribe", G, {"subscription": dev, "label": "Grace's phone"})[0] == 200
+            ok(http("POST", hb + "/api/push/subscribe", G, {"subscription": dev, "label": "Robin's phone"})[0] == 200
                and len(http("GET", hb + "/api/push", G)[1]["devices"]) == 1
-               and all(d["label"] != "Grace's phone" for d in http("GET", hb + "/api/push", H)[1]["devices"]),
+               and all(d["label"] != "Robin's phone" for d in http("GET", hb + "/api/push", H)[1]["devices"]),
                "sharing: her notification devices are hers")
 
             box["noone"] = None
@@ -8087,7 +8241,7 @@ def selftest() -> int:
             ok(st == 200 and v["done"] and read_text(GR.keyfile).strip() == GK2, "sharing: her new key is saved: %s" % v)
             st, v = http("GET", hb + "/api/info", G)
             ok(st == 401 and v.get("replaced") and "otters" in http("GET", hb + "/api/memory", G2)[1]["profile"]
-               and http("GET", hb + "/api/chats/gracechat01", G2)[0] == 200,
+               and http("GET", hb + "/api/chats/robinchat01", G2)[0] == 200,
                "sharing: her old code is told it was replaced; her sealed files open with the new key")
             ok(not http("GET", hb + "/api/push", G2)[1]["devices"] and not http("GET", hb + "/api/everything", G2)[1]["key"],
                "sharing: her old key's Everything key and devices are cleared")

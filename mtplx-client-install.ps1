@@ -18,7 +18,7 @@
       4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your
          key can use point at the host's Tailscale URL with your personal API
          key, and adds the host's ComfyUI MCP server (mcp.servers.comfyui —
-         Sean's agent-kit tools, served by the host over streamable HTTP)
+         S.'s agent-kit tools, served by the host over streamable HTTP)
       5. Logs Tailscale in (prints a URL you click exactly once)
 
     It also installs the mtplx-memory plugin, off until you run /memory on in
@@ -2527,6 +2527,8 @@ function atomicWrite(file, text) {
 // Read, change and write a file the home base may write at the same moment. Node cannot take its
 // file lock (flock), so: write only if the file did not change since it was read, else start over
 // (audit H12: a fact saved here and one saved from the chat page could lose one of the two).
+// true: written; false: `change` wanted no write; "busy": it lost every race, nothing was written
+// (that was false too, and save/forget then reported what the last try meant to do: review Q23).
 function updateFile(file, change) {
   for (let i = 0; i < 8; i++) {
     let text = "", mtime = -1;
@@ -2549,7 +2551,7 @@ function updateFile(file, change) {
     }
     rmSync(tmp, { force: true });
   }
-  return false;
+  return "busy";
 }
 function listNotes() {
   let names = [];
@@ -2585,27 +2587,28 @@ const local = {
   async save(fact, note) {
     let out = null;
     if (!note) {
-      updateFile(PROFILE_FILE, (raw) => {
+      if (updateFile(PROFILE_FILE, (raw) => {
         const cur = String(raw || "").trim();
         if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
         const next = (cur ? cur + "\n" : "") + `- ${fact}`;
         if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
         out = { ok: true, where: "your profile" };
         return next + "\n";
-      });
+      }) === "busy") return { ok: false, busy: true };
       return out || { ok: false, busy: true };
     }
     const found = findNote(listNotes(), note);
     const slug = found ? found.slug : slugify(note);
     const file = path.join(NOTES_DIR, `${slug}.md`);
-    updateFile(file, (raw) => {
-      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).trim(), text: "" });
+    // one line, as the home base and the chat page keep a title: a newline put the rest in the body
+    if (updateFile(file, (raw) => {
+      const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).replace(/\s+/g, " ").trim().slice(0, 80), text: "" });
       if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
       const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
       if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
       out = { ok: true, where: `the note "${n.title}"` };
       return noteFile({ ...n, text });
-    });
+    }) === "busy") return { ok: false, busy: true };
     return out || { ok: false, busy: true };
   },
   async forget(match, note) {
@@ -2619,22 +2622,22 @@ const local = {
         return { removed: 1, deleted: n.title };
       }
       let removed = 0;
-      updateFile(file, (raw) => {
+      if (updateFile(file, (raw) => {
         const cur = raw ? parseNote(n.slug, raw) : n;
         const keep = cur.text.split("\n").filter((l) => !l.toLowerCase().includes(m));
         removed = cur.text.split("\n").length - keep.length;
         return removed ? noteFile({ ...cur, text: keep.join("\n") }) : null;
-      });
+      }) === "busy") return { removed: 0, busy: true };
       return { removed };
     }
     if (!m) return { removed: 0 };
     let removed = 0;
-    updateFile(PROFILE_FILE, (raw) => {
+    if (updateFile(PROFILE_FILE, (raw) => {
       const lines = String(raw || "").trim().split("\n");
       const keep = lines.filter((l) => !l.toLowerCase().includes(m));
       removed = lines.length - keep.length;
       return removed ? keep.join("\n").trim() + "\n" : null;
-    });
+    }) === "busy") return { removed: 0, busy: true };
     return { removed };
   },
 };
@@ -2870,6 +2873,7 @@ export default Plugin.define({
             const r = await store().forget(String(input?.match || ""), String(input?.note || ""));
             if (r.missing) return { content: `There is no note called "${r.missing}".` };
             if (r.deleted) return { content: `Deleted the note "${r.deleted}".` };
+            if (r.busy) return { content: "Not removed: memory was being changed elsewhere at the same moment. Try once more." };
             return { content: r.removed ? `Removed ${r.removed} line(s).` : "Nothing matched, so nothing was removed." };
           }),
       });
@@ -3170,7 +3174,11 @@ if _sub:
     for _name in ("general", "explore"):
         _cur = agents.get(_name)
         if not isinstance(_cur, dict) or _ours(_cur.get("model")):
-            agents[_name] = {"mode": "subagent", "model": _sub_model}
+            # only the model is ours: the person's own settings for the agent stay (review Q22)
+            _new = dict(_cur) if isinstance(_cur, dict) else {}
+            _new.setdefault("mode", "subagent")
+            _new["model"] = _sub_model
+            agents[_name] = _new
     cfg["agents"] = agents
 plugins = cfg.get("plugins", [])
 if plugin_path not in plugins:
@@ -3187,7 +3195,7 @@ if memory_plugin_path and os.path.isdir(memory_plugin_path) and memory_plugin_pa
     plugins.append(memory_plugin_path)
 cfg["plugins"] = plugins
 
-# ComfyUI MCP: Sean's agent kit, served by the HOST over streamable HTTP (the
+# ComfyUI MCP: S.'s agent kit, served by the HOST over streamable HTTP (the
 # kit server itself is stdio-only and pins ComfyUI to loopback, so it cannot
 # run on this machine). Write/refresh ONLY our own server entry — the user's
 # other MCP servers survive the merge.

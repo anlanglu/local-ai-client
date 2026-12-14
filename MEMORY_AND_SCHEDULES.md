@@ -520,7 +520,7 @@ owner's sign-ins.
 
 1. The owner: chat page → Settings → **Home Base** → **People** → type the person's name → **Make an
    Invite**. Send them the code it shows. It works once, within 24 hours. On the home base itself,
-   `mtplx-assist home invite Grace` does the same.
+   `mtplx-assist home invite Robin` does the same.
 2. The other person, on their own device: open the chat page, sign in with **their own** key, go to
    Settings → **Home Base**, enter the home base's address and press **Connect**. The page says the
    home base doesn't know their key yet and asks for the invite code. They enter it and press **Join**.
