@@ -2967,8 +2967,11 @@ class Asks:
                 log("everything: the chat %s was deleted meanwhile; the answer stays in Everything" % target["id"])
         final = dict(reply, id=a["reply"]["id"],
                      desk=dict(a["reply"]["desk"], stage="done", chat=filed, text=one_line(a["text"], 200)))
-        if ops and not filed:
-            final["memOps"] = ops
+        # Everything shows what the answer saved or removed too (owner, 2026-12-14: a meal filed into "health"
+        # saved a memory there, but Everything, where they read the answer, showed none). Undo stays in the
+        # chat it was filed in, so Everything's copy is marked read-only ("ro") and has no Undo.
+        if ops:
+            final["memOps"] = [dict(o, ro=True) for o in ops] if filed else ops
         a["reply"] = final
         everything_set(a["ask_msg"], final)
         files = [{"path": f.get("path"), "size": f.get("size")} for f in (dict_or_empty(r.get("agent")).get("files") or [])
@@ -7110,8 +7113,12 @@ def selftest() -> int:
         ops = g["messages"][-1].get("memOps") or []
         ok(v["answer"] == "Basil added." and ops and ops[0]["done"]
            and "Basil next to the tomatoes" in find_note(list_notes(), "Garden")["text"]
-           and not http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1].get("memOps"),
-           "everything: memory tags are applied once, shown under the answer in its chat")
+           and not ops[0].get("ro"),
+           "everything: memory tags are applied once, shown under the answer in its chat, with Undo")
+        eops = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1].get("memOps") or []
+        ok(len(eops) == len(ops) and all(o.get("ro") for o in eops) and eops[0]["text"] == ops[0]["text"]
+           and len(find_note(list_notes(), "Garden")["text"].split("Basil next to the tomatoes")) == 2,
+           "everything: its copy shows the same change, read-only (Undo is in the chat), applied only once")
         seen.pop("agent_answer")
         ok(len(real_tags("Sure.\n<remember>Likes basil</remember>", MEM_TAG_RE)) == 1
            and not real_tags("Use `<remember>x</remember>` like this", MEM_TAG_RE)
