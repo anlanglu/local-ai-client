@@ -2476,6 +2476,13 @@ def agent_task_text(conv: dict, text: str, via: str) -> str:
     return t + new_message_intro(via) + text
 
 
+# A plain reply in a chat whose work the agent does (its logs, notes, charts) is told it has no tools: one
+# filed with tools off (owner, 2026-12-14: an agent sent a dinner with tools false, and the plain reply said
+# "Logged in health-log.md" without being able to). In the new message, not the system prompt, so the chat's
+# cached prefix still matches. The chat page (chat.js NO_TOOLS_NOTE) sends the same words.
+NO_TOOLS_NOTE = ("\n\n[This reply runs without tools: you can't open or change files (such as the logs and notes this chat keeps), run code, look anything up or change schedules. If the request needs any of that, begin your reply with \"Not done: this needs Tools turned on.\" and never say or suggest you did it.]")
+
+
 def plain_messages(conv: dict, system: str, text: str, via: str) -> list:
     body = []
     for m in chat_history(conv):
@@ -2496,6 +2503,8 @@ def plain_messages(conv: dict, system: str, text: str, via: str) -> list:
     while keep and keep[0]["role"] != "user":
         keep.pop(0)
     new = text if not via else new_message_intro(via) + text
+    if any(isinstance(m, dict) and m.get("kind") == "agent" for m in conv.get("messages") or []):
+        new += NO_TOOLS_NOTE
     return ([{"role": "system", "content": system}] if system else []) + keep + [{"role": "user", "content": new}]
 
 
@@ -3084,8 +3093,10 @@ def everything_tools() -> list:
                                                        "instead of letting Everything choose, or \"Everything\" to "
                                                        "keep it out of the other chats."},
              "tools": {"type": "boolean", "description": "Optional: true for the agent with tools (shell, files, web "
-                                                         "search), false for a quick plain reply. By default it runs "
-                                                         "the way that chat's last reply did."},
+                                                         "search), false for a quick plain reply that can't read or "
+                                                         "change anything: no logging, notes or files. By default it "
+                                                         "runs the way that chat's last reply did, so leave it out "
+                                                         "for a request that records or changes something."},
              "context": {"type": "string", "description": "Optional: material the request needs (documents, code, "
                                                            "data). It is saved as CONTEXT.md in the agent's folder, "
                                                            "so the request runs with tools."},
@@ -7082,6 +7093,16 @@ def selftest() -> int:
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Water today?", "chat": "Garden plan"})
         v = ask_done(a["id"])
         ok(v["status"] == "done" and v["kind"] == "chat", "everything: a key without Tools gets a plain reply")
+        job, sess = seen["jobs"][-1]
+        ok(job["messages"][-1]["content"] == "Water today?" + NO_TOOLS_NOTE,
+           "everything: a plain reply in a chat the agent works in is told it has no tools")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Log 2 L of water", "chat": "Garden plan",
+                                                              "tools": False, "via": "Claude"})
+        v = ask_done(a["id"])
+        job, sess = seen["jobs"][-1]
+        ok(v["status"] == "done" and v["kind"] == "chat" and job["messages"][-1]["content"].endswith(
+            "Log 2 L of water" + NO_TOOLS_NOTE) and "never say or suggest you did it" in job["messages"][-1]["content"],
+           "everything: tools false from an agent: the plain reply knows it can't log anything")
         seen["agent_403"] = False
 
         seen["agent_answer"] = 'Basil added.\n<remember note="Garden">Basil next to the tomatoes</remember>'
