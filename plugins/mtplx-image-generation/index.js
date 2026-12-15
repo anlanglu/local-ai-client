@@ -269,6 +269,11 @@ const resolveOutput = (wantPath, defaultDir, prefix, ext) => {
 const COMFY_API = `${BASE}/comfy`;
 const COMFY_OUT_DIR = path.join(os.homedir(), ".mtplx", "comfy-out");
 const COMFY_HANDLE = /^(job|upload):([A-Za-z0-9-]{4,40})\/([^/\\]{1,200})$/;
+// Studio (the host's MLX media tools at /studio/mcp: speech, sound, music, text in images, video).
+// Its files work like the ComfyUI kit's: handles in, sealed results out (host STUDIO.md).
+const STUDIO_API = `${BASE}/studio`;
+const STUDIO_OUT_DIR = path.join(os.homedir(), ".mtplx", "studio-out");
+const STUDIO_HANDLE = /^job:(?:st_)?([a-f0-9]{16})\/([A-Za-z0-9._-]{1,120})$/;
 const safeName = (name) =>
   path.basename(String(name)).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "file";
 const comfyFetch = async (url, init = {}) =>
@@ -1445,6 +1450,142 @@ export default Plugin.define({
             };
           } catch (e) {
             return { content: `Upload failed: ${String(e.message || e).slice(0, 300)}` };
+          }
+        },
+      });
+
+      editor.add({
+        name: "studio_upload",
+        description:
+          "Send a local file to the host so the `studio` tools can use it: audio or video to " +
+          "transcribe (transcribe, look_at_video, smooth_video), an image or PDF to read " +
+          "(read_text), or a voice recording to copy (speak's reference_audio). Studio cannot " +
+          "read files on this machine; this uploads the file sealed to your key and returns a " +
+          "handle like upload:<id>/<file> to pass as that argument. Results of earlier studio " +
+          "jobs (job:<id>/<file>) work the same way, no upload needed.",
+        input: {
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "Local file (audio, video, image or PDF; up to 200 MB). ~ is expanded.",
+            },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return { content: "The MTPLX client is not installed: re-run the installer." };
+          }
+          try {
+            const file = path.resolve(
+              os.homedir(),
+              String(input.path || "").trim().replace(/^~/, os.homedir()),
+            );
+            const data = await readFile(file);
+            if (data.length > 200 * 1024 * 1024) throw new Error("larger than 200 MB");
+            const res = await comfyFetch(
+              `${STUDIO_API}/v1/uploads?name=${encodeURIComponent(safeName(file))}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: data,
+                signal: context.signal,
+              },
+            );
+            const out = await res.json();
+            return {
+              content:
+                `Uploaded ${path.basename(file)} (${out.bytes} bytes), sealed to your key. ` +
+                `Handle: ${out.handle}\nPass it to the studio tool as the file argument. ` +
+                "The host deletes uploads after 24 hours.",
+            };
+          } catch (e) {
+            return { content: `Upload failed: ${String(e.message || e).slice(0, 300)}` };
+          }
+        },
+      });
+
+      editor.add({
+        name: "studio_download",
+        description:
+          "Save the result files of a studio job (speech, sound, music, transcripts, read " +
+          "text, smoothed video) onto THIS machine. The studio tools return links and handles " +
+          "like job:<id>/<file> because results are kept sealed on the host; call this with " +
+          "the job id (all its files) or one handle to download them with your key and get " +
+          "the local paths. Do it soon after the job is done: the host deletes results about " +
+          "an hour after you download them (48 hours at the latest).",
+        input: {
+          type: "object",
+          properties: {
+            job_id: { type: "string", description: "Job id (st_…) from a studio tool or get_job; every file." },
+            handle: { type: "string", description: "One file, as job:<id>/<file> (instead of job_id)." },
+            output_dir: {
+              type: "string",
+              description:
+                "Folder to save into (absolute, or relative to the home directory; ~ is " +
+                "expanded). Default ~/.mtplx/studio-out/.",
+            },
+          },
+          additionalProperties: false,
+        },
+        options: { codemode: false },
+        execute: async (input, context) => {
+          if (!installed) {
+            return { content: "The MTPLX client is not installed: re-run the installer." };
+          }
+          const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
+          const dir = want
+            ? path.resolve(os.homedir(), want.replace(/^~/, os.homedir()))
+            : STUDIO_OUT_DIR;
+          let files = [];
+          try {
+            if (typeof input.handle === "string" && input.handle) {
+              const m = STUDIO_HANDLE.exec(input.handle.trim());
+              if (!m) throw new Error("handle must look like job:<id>/<file>");
+              files = [{ job: `st_${m[1]}`, name: m[2] }];
+            } else if (typeof input.job_id === "string" && input.job_id) {
+              const hex = input.job_id.trim().replace(/^st_/, "").replace(/[^a-f0-9]/g, "");
+              const id = `st_${hex}`;
+              const res = await comfyFetch(`${STUDIO_API}/v1/jobs/${id}`, { signal: context.signal });
+              const info = await res.json();
+              if (info.status !== "done") {
+                return {
+                  content: `Job ${id} is ${info.status || "not finished"}${info.error ? `: ${info.error}` : ""}; ` +
+                    "it has no files yet. Wait for it with get_job, then call this again.",
+                };
+              }
+              files = (info.files || []).map((f) => ({ job: id, name: f.name }));
+            } else {
+              return { content: "Give a job_id or a handle." };
+            }
+            if (!files.length) return { content: "That job has no files (its answer is in the tool result)." };
+            await mkdir(dir, { recursive: true });
+            const saved = [];
+            for (const f of files) {
+              const res = await comfyFetch(
+                `${STUDIO_API}/v1/jobs/${f.job}/files/${encodeURIComponent(f.name)}`,
+                { signal: context.signal },
+              );
+              let dest = path.join(dir, safeName(f.name));
+              if (existsSync(dest)) {
+                const ext = path.extname(dest);
+                dest = path.join(dir, `${path.basename(dest, ext)}-${f.job}${ext}`);
+              }
+              await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+              saved.push(dest);
+            }
+            return {
+              content:
+                `Saved ${saved.length} file${saved.length === 1 ? "" : "s"}:\n` +
+                saved.join("\n") +
+                "\nTell the user where they are. They are decrypted copies on this machine; " +
+                "the host keeps the sealed originals for about an hour.",
+            };
+          } catch (e) {
+            return { content: `Download failed: ${String(e.message || e).slice(0, 300)}` };
           }
         },
       });
