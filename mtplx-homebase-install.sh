@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-15-0805"
+HOMEBASE_INSTALLER_VERSION="2026-12-15-1300"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -284,6 +284,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -1820,6 +1821,112 @@ def chat_job(base: str, key: str, model: str, messages: list, session: str, dead
         http("DELETE", "%s/v1/chat/jobs/%s" % (base, jid), key, timeout=30)
 
 
+LIVE_READ_S = 90            # the host sends a keepalive every 15 s while a reply waits in its queue
+LIVE_TRIES = 5              # a dropped stream is sent again this many times
+LIVE_WAIT_S = 3600          # as long as the host keeps a waiting chat: a running video can hold the
+                            # memory 15-35 minutes, and the old 15-minute limit failed a request (2026-12-15)
+QUEUE_NOTICE_ID = "chatcmpl-mtplx-queued-"     # the router's "you are queued" chunk (a plain chat)
+
+
+def live_job_id(base: str, key: str, resume: str) -> str:
+    """The host's job id for a live chat (so cancel_ask can stop it), or ""."""
+    st, v = http("GET", base + "/v1/chat/jobs?limit=50", key, timeout=30)
+    if st == 200 and isinstance(v, dict):
+        for j in v.get("data") or []:
+            if isinstance(j, dict) and j.get("resume") == resume:
+                return str(j.get("id") or "")
+    return ""
+
+
+def live_chat(base: str, key: str, model: str, messages: list, session: str, deadline: float,
+              max_tokens: int = 8000, on_id=None) -> dict:
+    """One plain reply someone is waiting for (an Everything request), sent as the chat page sends
+    one: a streamed chat with x-mtplx-resume, which the host runs as a job with its reader attached.
+    So the host counts it as a chat, not background work: media jobs wait while it is queued or
+    running and for 2 minutes after it (the gap before the agent's first model call). A background
+    chat job (chat_job) didn't: on 2026-12-15 a 92 GB video took the memory 1.4 s after Everything
+    chose the chat, and the agent's first call waited 17 minutes behind the video. A dropped stream
+    is sent again with the same resume key; the host reattaches it to the same reply, from the start."""
+    resume = "hb-" + uuid.uuid4().hex
+    data = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True,
+                       "stream_options": {"include_usage": True}}).encode("utf-8")
+    h = {"User-Agent": "mtplx-assist/" + VERSION, "x-mtplx-client": "mtplx-assist",
+         "Authorization": "Bearer " + key, "Content-Type": "application/json",
+         "Accept": "text/event-stream", "x-mtplx-resume": resume, "x-mtplx-session-id": session}
+    started, jid, tries = now(), "", 0
+    try:
+        while True:
+            if now() > deadline:
+                raise Fail("gave up after waiting %s" % fmt_dur(now() - started))
+            text, reasoning, usage, finish, error, done = [], [], {}, "", None, False
+            try:
+                req = urllib.request.Request(base + "/v1/chat/completions", data=data, method="POST", headers=h)
+                with urllib.request.urlopen(req, timeout=LIVE_READ_S) as r:
+                    if not jid:
+                        jid = live_job_id(base, key, resume)
+                        if jid and on_id:
+                            on_id("chat:" + jid)
+                    for line in r:
+                        if now() > deadline:
+                            raise Fail("gave up after waiting %s" % fmt_dur(now() - started))
+                        line = line.strip()
+                        if not line.startswith(b"data:"):
+                            continue                        # ": keepalive" while it waits
+                        payload = line[5:].strip()
+                        if payload == b"[DONE]":
+                            done = True
+                            break
+                        try:
+                            obj = json.loads(payload)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if obj.get("error"):
+                            error = obj["error"]
+                            break
+                        if str(obj.get("id") or "").startswith(QUEUE_NOTICE_ID):
+                            continue
+                        if isinstance(obj.get("usage"), dict):
+                            usage = obj["usage"]
+                        for c in obj.get("choices") or []:
+                            d = c.get("delta") or {}
+                            text.append(d.get("content") or "")
+                            reasoning.append(d.get("reasoning_content") or d.get("reasoning") or "")
+                            finish = c.get("finish_reason") or finish
+            except urllib.error.HTTPError as e:
+                raise Fail("the host did not take the request (%d: %s)" % (e.code, err_text(http_error_body(e))))
+            except (OSError, HTTPException) as e:
+                tries += 1
+                if tries > LIVE_TRIES:
+                    raise Fail("lost the connection to the host (%s)" % log_why(e))
+                time.sleep(min(10, 2 * tries))
+                continue
+            if error is not None:
+                kind = error.get("type", "") if isinstance(error, dict) else ""
+                if kind == "job_restarted" and tries < LIVE_TRIES:
+                    tries += 1
+                    continue
+                raise Fail("the reply failed: %s" % err_text({"error": error}))
+            if not done and not finish:                     # cut off mid-stream: read it again
+                tries += 1
+                if tries > LIVE_TRIES:
+                    raise Fail("the reply was cut off before it finished")
+                time.sleep(min(10, 2 * tries))
+                continue
+            return {"content": "".join(text), "reasoning": "".join(reasoning), "usage": usage, "finish": finish}
+    finally:
+        if jid:
+            http("DELETE", "%s/v1/chat/jobs/%s" % (base, jid), key, timeout=30)
+
+
+def http_error_body(e) -> dict:
+    try:
+        return json.loads(e.read())
+    except (ValueError, OSError):
+        return {"error": "HTTP %d" % e.code}
+
+
 def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: float) -> dict:
     messages = ([{"role": "system", "content": system}] if system else []) + \
                [{"role": "user", "content": s["task"]}]
@@ -2572,9 +2679,9 @@ def desk_route(base: str, key: str, model: str, text: str, chats: list, recent: 
     if went:
         prompt += "\n\nThe latest requests, oldest first:\n" + "\n".join(went)
     prompt += "\n\nThe new request:\n" + text[:4000]
-    out = chat_job(base, key, model, [{"role": "system", "content": ROUTE_RULES},
-                                      {"role": "user", "content": prompt}],
-                   "everything-route", now() + 900, max_tokens=4000)
+    out = live_chat(base, key, model, [{"role": "system", "content": ROUTE_RULES},
+                                       {"role": "user", "content": prompt}],
+                    "everything-route", now() + LIVE_WAIT_S, max_tokens=4000)
     ans = re.sub(r"<think>[\s\S]*?</think>", "", out["content"])
     m = re.search(r"\{[^{}]*\}", ans)
     try:
@@ -3320,8 +3427,8 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         sys_plain = system
     else:
         sys_plain = chat_system(conv, summary=True)
-    out = chat_job(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
-                   conv.get("id") or EVERYTHING_ID, now() + 1800, on_id=lambda j: asks().started_job(a, j))
+    out = live_chat(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
+                    conv.get("id") or EVERYTHING_ID, now() + LIVE_WAIT_S, on_id=lambda j: asks().started_job(a, j))
     return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
             "usage": out["usage"], "finish": out["finish"], "memory": memory}
 
@@ -6867,6 +6974,8 @@ def selftest() -> int:
                 return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
                 return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b-8bit"}, {"id": "other"}]})
+            if p == "/v1/chat/jobs":                  # live_chat looks for its job here
+                return self.reply(200, {"object": "list", "data": [{"id": "cj1", "resume": seen.get("resume", "")}]})
             if p == "/v1/chat/jobs/cj1":
                 return self.reply(200, {"status": "done"})
             if p == "/v1/chat/jobs/cj1/result":
@@ -6911,7 +7020,34 @@ def selftest() -> int:
             seen.setdefault("by", []).append((self.path, (self.headers.get("Authorization") or "")[7:]))
             if self.path == "/v1/chat/jobs":
                 seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
+                seen.setdefault("bg_jobs", []).append(body)
                 return self.reply(202, {"id": "cj1"})
+            if self.path == "/v1/chat/completions":
+                rk = self.headers.get("x-mtplx-resume") or ""
+                again = rk and rk == seen.get("resume")
+                seen["resume"] = rk
+                seen.setdefault("live", []).append((rk, body.get("stream"), again))
+                if not again:                            # a resend reattaches: still one reply
+                    seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                ans = seen.get("job_answer", " the answer ")
+                frames = [b": keepalive\n\n",
+                          b'data: {"id": "chatcmpl-mtplx-queued-1", "choices": [{"delta": {"content": "[mtplx] Queued"}}]}\n\n',
+                          b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "hm"}}]}).encode() + b"\n\n",
+                          b"data: " + json.dumps({"choices": [{"delta": {"content": ans[:3]}}]}).encode() + b"\n\n"]
+                if seen.get("live_drop") and not again:  # the connection drops halfway
+                    self.wfile.write(b"".join(frames))
+                    return
+                if seen.get("live_error"):
+                    self.wfile.write(b'data: {"error": {"message": "job cancelled", "type": "job_cancelled"}}\n\n')
+                    return
+                frames += [b"data: " + json.dumps({"choices": [{"delta": {"content": ans[3:]}, "finish_reason": "stop"}]}).encode() + b"\n\n",
+                           b'data: {"choices": [], "usage": {"completion_tokens": 3}}\n\n', b"data: [DONE]\n\n"]
+                self.wfile.write(b"".join(frames))
+                return
             if self.path == "/tasks/v1/agent/tasks":
                 if seen.get("agent_403"):
                     return self.reply(403, {"error": "this key may not use the agent"})
@@ -7317,6 +7453,7 @@ def selftest() -> int:
         seen["job_answer"] = '<think>the garden one</think>{"chat": %d, "why": "garden"}' % (order.index("conv-garden01") + 1)
         seen["jobs"].clear()
         seen["tasks"].clear()
+        seen["bg_jobs"] = []
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Add basil next to the tomatoes"})
         ok(st == 202 and a["id"].startswith("ask_") and a["conv"]["id"] == EVERYTHING_ID
            and a["conv"]["messages"][-1]["status"] == "working", "everything: a request shows in Everything at once")
@@ -7359,6 +7496,24 @@ def selftest() -> int:
            and len(seen["jobs"]) == n + 1 and sess == "conv-taxes001" and job["messages"][0]["content"] == "Answer in one line."
            and job["messages"][1]["content"] == "When are estimated taxes due?" and job["messages"][-1]["content"] == "And the April one?",
            "everything: a chat named by the caller, plain like its last reply, with its history and instructions")
+        lv = seen.get("live", [])
+        ok(len(lv) >= 3 and all(rk.startswith("hb-") and stream is True for rk, stream, _ in lv[-3:])
+           and not seen.get("bg_jobs") and "/v1/chat/jobs/cj1" in seen["deleted"],
+           "everything: filing and a plain reply are live chats (x-mtplx-resume), not background jobs, "
+           "so media waits for them; the job is deleted after reading")
+        seen["live_drop"] = True
+        n = len(seen["jobs"])
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And the June one?", "chat": "taxes"})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and v["answer"].strip() == "the answer" and len(seen["jobs"]) == n + 1
+           and seen["live"][-1][2] and seen["live"][-1][0] == seen["live"][-2][0],
+           "everything: a dropped stream is sent again with the same resume key, and the reply is whole: %s" % v)
+        seen["live_drop"] = False
+        seen["live_error"] = True
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And the Sept one?", "chat": "taxes"})
+        v = ask_done(a["id"])
+        ok(v["status"] == "error" and "job cancelled" in v["error"], "everything: an error in the stream fails the request")
+        seen["live_error"] = False
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "x", "chat": "no such chat at all"})
         v = ask_done(a["id"])
         ok(v["status"] == "error" and "no chat is called" in v["error"]
