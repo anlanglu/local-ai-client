@@ -2,7 +2,7 @@
 #
 # mtplx-homebase-install.sh
 #
-# Version: 2026-12-14-2037
+# Version: 2026-12-14-2358
 #
 # Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
 # your memory, chat history and schedules for all your devices, and runs schedules at any hour.
@@ -56,7 +56,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-14-2037"
+HOMEBASE_INSTALLER_VERSION="2026-12-14-2358"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -1758,7 +1758,9 @@ def remove_schedule(sid: str) -> bool:
     return True
 
 
-def pick_model(base: str, key: str, wanted: str) -> str:
+def pick_model(base: str, key: str, wanted: str, chat: str = "") -> str:
+    """`wanted` must be usable (a schedule that names a model); `chat`, the model of the chat a run posts
+    into, is used when the key may; then the person's default."""
     st, v = http("GET", base + "/v1/models", key, timeout=30)
     if st in (401, 403):
         raise Fail("the host did not accept your key")
@@ -1770,12 +1772,13 @@ def pick_model(base: str, key: str, wanted: str) -> str:
         if wanted not in ids:
             raise Fail("your key may not use %s (choose one of: %s)" % (wanted, ", ".join(ids)))
         return wanted
-    for m in PREFERRED:
-        if m in ids:
-            return m
-    if not ids:
+    chat = current_model(chat) if chat else ""
+    if chat and chat in ids:
+        return chat
+    m = default_model(ids)
+    if not m:
         raise Fail("your key may not use any chat model")
-    return ids[0]
+    return m
 
 
 def chat_job(base: str, key: str, model: str, messages: list, session: str, deadline: float,
@@ -2209,7 +2212,7 @@ def run_schedule(sid: str) -> dict:
     home = is_home_base()
     try:
         base, key = credentials()
-        model = pick_model(base, key, s.get("model") or "")
+        model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
         use_memory = home or state().get("memory") is True
         system = memory_block(read_profile(), memory_search(s["task"], 3, 3)) if use_memory else ""
         deadline = started + 3 * 3600
@@ -2813,9 +2816,12 @@ def everything_add(msgs: list) -> dict:
     return everything_change(add)
 
 
-def everything_set(ask: dict, reply: dict) -> None:
-    """Put this version of a request's reply in the Everything chat (both again if they are gone)."""
+def everything_set(ask: dict, reply: dict, model: str = "") -> None:
+    """Put this version of a request's reply in the Everything chat (both again if they are gone). With
+    `model` (an answer given in Everything), Everything keeps it if it had no model yet."""
     def put(cur):
+        if model and not cur.get("model"):
+            cur["model"] = model
         msgs = list(cur.get("messages") or [])
         i = next((k for k, m in enumerate(msgs) if isinstance(m, dict) and m.get("id") == reply["id"]), -1)
         if i >= 0:
@@ -2827,12 +2833,15 @@ def everything_set(ask: dict, reply: dict) -> None:
     everything_change(put)
 
 
-def chat_append(cid: str, msgs: list) -> bool:
-    """Add messages the home base made to the end of a chat. False when the chat is gone."""
+def chat_append(cid: str, msgs: list, model: str = "") -> bool:
+    """Add messages the home base made to the end of a chat. False when the chat is gone. A chat with no
+    model yet keeps `model`, the one it was answered with, so a later default doesn't change it."""
     with Locked(me().chats / "chats"):
         cur = pread_json(chat_path(cid), None)
         if not isinstance(cur, dict) or cid in chats_deleted():
             return False
+        if model and not cur.get("model"):
+            cur["model"] = model
         cur["messages"] = list(cur.get("messages") or []) + msgs
         cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
         cur["updated"] = max(ms(now()), (cur.get("updated") or 0) + 1)
@@ -2870,6 +2879,49 @@ def everything_save(**change) -> dict:
         e.update(change)
         return dict(e)
     return everything_conf_change(put)
+
+
+MODEL_ID = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
+
+
+def prefs() -> dict:
+    """This person's choices from the chat page; for now the default model, for new chats and for chats
+    that have no model yet (owner, 2026-12-14: each chat keeps its own model). Kept like Everything's
+    settings: the owner's in homebase.json, someone invited has theirs (sealed) in their folder."""
+    conf = read_json(HB_CONF, {}) if me().owner else pread_json(me().settings, {})
+    p = conf.get("prefs") if isinstance(conf, dict) else None
+    return dict(p) if isinstance(p, dict) else {}
+
+
+def prefs_save(**change) -> dict:
+    path = HB_CONF if me().owner else me().settings
+    with Locked(path):
+        conf = read_json(HB_CONF, {}) if me().owner else pread_json(path, {})
+        p = dict(conf.get("prefs") or {})
+        p.update(change)
+        conf["prefs"] = p
+        if me().owner:
+            atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+        else:
+            pwrite(path, json.dumps(conf, indent=2) + "\n")
+    return p
+
+
+def default_model(ids: list) -> str:
+    """The model for a chat that has none yet: this person's default from the chat page when the key may
+    use it (a retired one: its successor), else the first preferred one the key may use."""
+    want = current_model(prefs().get("default_model") or "")
+    if want and want in ids:
+        return want
+    return next((m for m in PREFERRED if m in ids), ids[0] if ids else "")
+
+
+def chat_model(cid: str) -> str:
+    """A chat's own model: "" when it has none or there is no such chat."""
+    if not cid or not CHAT_ID.match(cid):
+        return ""
+    c = pread_json(chat_path(cid), None)
+    return str(c.get("model") or "") if isinstance(c, dict) else ""
 
 
 def everything_key_person(tok: str) -> Optional[Person]:
@@ -3081,7 +3133,7 @@ class Asks:
                 if st in (401, 403):
                     raise Fail("the host did not accept your key")
                 ids = [m.get("id") for m in (v.get("data") or [])] if st == 200 else []
-                default = next((m for m in PREFERRED if m in ids), ids[0] if ids else "")
+                default = default_model(ids)
                 if not default:
                     raise Fail("your key may not use any chat model")
                 chats = desk_chats()
@@ -3171,7 +3223,7 @@ class Asks:
             ask = {"id": uuid.uuid4().hex, "role": "user", "content": a["text"], "images": [],
                    "desk": {"via": a["via"], "from": EVERYTHING_ID}}
             mine = dict(reply, memOps=ops) if ops else reply
-            if chat_append(target["id"], [ask, mine]):
+            if chat_append(target["id"], [ask, mine], model=r["model"]):
                 filed = {"id": target["id"], "title": chat_title(target), "msg": reply["id"]}
             else:
                 log("everything: the chat %s was deleted meanwhile; the answer stays in Everything" % target["id"])
@@ -3183,7 +3235,7 @@ class Asks:
         if ops:
             final["memOps"] = [dict(o, ro=True) for o in ops] if filed else ops
         a["reply"] = final
-        everything_set(a["ask_msg"], final)
+        everything_set(a["ask_msg"], final, model="" if target else r["model"])
         files = [{"path": f.get("path"), "size": f.get("size")} for f in (dict_or_empty(r.get("agent")).get("files") or [])
                  if isinstance(f, dict) and f.get("new") is not False]
         self.set(a["id"], status="done", answer=strip_tags(r["content"])[:100000], kind=r["kind"], files=files,
@@ -5374,7 +5426,7 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             mine = me()
             if p == ["info"] and method == "GET":
-                feats = ["memory", "chats", "schedules", "push", "sched-chat", "everything"]
+                feats = ["memory", "chats", "schedules", "push", "sched-chat", "everything", "prefs"]
                 if mine.owner:
                     feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -5392,6 +5444,8 @@ def make_handler(home: Home):
                 return self.chats(method, p[1:])
             if p[:1] == ["schedules"]:
                 return self.schedules(method, p[1:])
+            if p == ["prefs"]:
+                return self.prefs_route(method)
             if p[:1] == ["push"]:
                 return self.push(method, p[1:])
             if p[:1] == ["browser"]:
@@ -5409,6 +5463,18 @@ def make_handler(home: Home):
                 if p == ["rekey", "cancel"]:
                     home.rekey_cancel()
                     return self.send(200, {"pending": False})
+            return self.send(404, {"error": "not found"})
+
+        def prefs_route(self, method: str) -> None:
+            """The chat page's default model for this person ("" = the usual one)."""
+            if method == "GET":
+                return self.send(200, {"default_model": prefs().get("default_model") or ""})
+            if method == "PUT":
+                b = self.body()
+                m = b.get("default_model") if isinstance(b, dict) else None
+                if not isinstance(m, str) or (m and not MODEL_ID.match(m)):
+                    return self.send(400, {"error": "default_model must be a model id, or empty"})
+                return self.send(200, {"default_model": prefs_save(default_model=m).get("default_model") or ""})
             return self.send(404, {"error": "not found"})
 
         def people(self, method: str, p: list) -> None:
@@ -7298,6 +7364,41 @@ def selftest() -> int:
            and http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1]["status"] == "error",
            "everything: an unknown chat name is an error, shown in Everything")
         ok(http("POST", hb + "/api/everything/asks", H, {"message": "  "})[0] == 400, "everything: an empty request refused")
+
+        # each chat keeps its own model; the page's default is for chats that have none (owner, 2026-12-14)
+        ok("prefs" in http("GET", hb + "/api/info", H)[1]["features"]
+           and http("GET", hb + "/api/prefs", H)[1] == {"default_model": ""}, "prefs: offered, no default at first")
+        ok(http("PUT", hb + "/api/prefs", H, {"default_model": "bad id!"})[0] == 400
+           and http("PUT", hb + "/api/prefs", H, {"default_model": 5})[0] == 400, "prefs: a bad model id refused")
+        ok(http("PUT", hb + "/api/prefs", H, {"default_model": "other"})[1] == {"default_model": "other"}
+           and http("GET", hb + "/api/prefs", H)[1]["default_model"] == "other", "prefs: the default is kept")
+        ok(read_json(HB_CONF, {}).get("prefs", {}).get("default_model") == "other", "prefs: in homebase.json for the owner")
+        t1 = int(now() * 1000)
+        http("PUT", hb + "/api/chats/conv-recipe001", H, {"id": "conv-recipe001", "title": "Recipes", "updated": t1,
+                                                          "active": t1, "messages": [
+            {"id": "r1", "role": "user", "content": "Pasta tonight?"},
+            {"id": "r2", "role": "assistant", "content": "Yes.", "status": "done", "kind": "chat"}]})
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Soup for four?", "chat": "Recipes",
+                                                                "tools": False})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and seen["jobs"][-1][0]["model"] == "other"
+           and http("GET", hb + "/api/chats/conv-recipe001", H)[1].get("model") == "other",
+           "prefs: a chat with no model is answered with the default, and keeps it")
+        http("PUT", hb + "/api/prefs", H, {"default_model": ""})
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And for six?", "chat": "Recipes", "tools": False})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and seen["jobs"][-1][0]["model"] == "other",
+           "prefs: a new default doesn't change a chat that has its model")
+        ok(http("GET", hb + "/api/chats/conv-taxes001", H)[1].get("model") == "mtplx-qwen4-35b-a3b-8bit",
+           "prefs: a chat Everything answered first keeps the model it was answered with")
+        b_, k_ = credentials()
+        ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "mtplx-qwen4-35b-a3b-8bit"
+           and pick_model(b_, k_, "", "not-allowed") == "mtplx-qwen4-35b-a3b-8bit"
+           and chat_model("conv-recipe001") == "other" and chat_model("../x") == "",
+           "prefs: a schedule without a model uses its chat's model, else the default")
+        prefs_save(default_model="other")
+        ok(pick_model(b_, k_, "", "") == "other", "prefs: a schedule with no chat and no model uses the default")
+        prefs_save(default_model="")
 
         seen["agent_403"] = True
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Water today?", "chat": "Garden plan"})
