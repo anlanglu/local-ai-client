@@ -360,9 +360,10 @@ what it filed in other chats stays there.
 Someone is waiting for an Everything request, so the host treats it as a live chat, not as
 background work (unlike a schedule): the step that picks the chat and a plain reply both go to the
 host the way the chat page sends a reply. Image, video and 3D jobs wait while it is queued or running
-and for 2 minutes after, which covers the gap before the agent's first step. A media job that is
-already running can't be paused, though, so a request can still wait for it to finish (a video can
-take 15-35 minutes). Everything waits up to an hour, as long as the host keeps a waiting chat.
+and for 2 minutes after, which covers the gap before the agent's first step. A video that is
+already running steps aside when a chat needs its memory and carries on afterwards, so a request
+waits seconds for it, not the 15-35 minutes a video takes. Everything waits up to an hour, as long
+as the host keeps a waiting chat.
 
 **Which model answers.** Each chat keeps its own model: change it at the top of that chat, and only
 that chat changes. New chats start with the **Default Model for New Chats** (Settings → Chat). With a
