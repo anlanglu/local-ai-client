@@ -204,6 +204,8 @@ the schedule ran them rather than you.
   shows your pinned chats first, then recent ones.
 - A schedule you ask for in a chat sends its results to that chat, unless you ask for each
   result in a chat of its own.
+- A schedule that doesn't name a model runs on the model of the chat its results go to, else
+  on your default model (Settings → Chat).
 - If you delete that chat, the next result makes a new chat, and the schedule goes back to
   "a new chat each time".
 - If you are typing in that chat when a result arrives, nothing is lost: the result appears
@@ -345,7 +347,7 @@ someone who has read all your chats:
 1. Your home base reads a short card for each chat (its name, its first and latest requests, and
    the start of its summary) and asks a model which chat the request belongs in. A follow-up
    usually goes where the request before it went.
-2. The request runs in that chat as if you had typed it there: with that chat's memory,
+2. The request runs in that chat as if you had typed it there: with that chat's model, memory,
    instructions, history and files, and with Tools if that chat's last reply used them.
 3. The request and the answer are added to that chat, so it stays complete on all your devices.
    Everything shows the answer too, with **Filed in "…"**: tap it to open that chat.
@@ -354,6 +356,13 @@ someone who has read all your chats:
 
 Pictures can't go through Everything yet: send them in their chat. Deleting Everything empties it;
 what it filed in other chats stays there.
+
+**Which model answers.** Each chat keeps its own model: change it at the top of that chat, and only
+that chat changes. New chats start with the **Default Model for New Chats** (Settings → Chat). With a
+home base that default is kept there, so it is the same on every device, and Everything uses it
+for a chat that has no model yet, including Everything itself. A chat keeps the model it was first
+answered with, so changing the default later doesn't change it. An AI agent's request can still
+name a model for that one request (`ask`'s `model`).
 
 ### Let your other AI agents ask it
 
