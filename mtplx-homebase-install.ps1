@@ -3,7 +3,7 @@
 .SYNOPSIS
     Makes an always-on Windows PC of yours your MTPLX home base.
 .DESCRIPTION
-    Version: 2026-12-14-2358
+    Version: 2026-12-15-0805
 
     The home base keeps your memory, chat history and schedules for all your
     devices, and runs schedules at any hour. This is the Windows version of
@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-14-2358"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-15-0805"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -445,7 +445,8 @@ HB_NEXT_KEY = HOME / "homebase.next-key"      # a new key while it is being swap
 KEYREQ_SEEN = HOME / "key-requests-seen.json"  # key requests already announced to an approver
 LOGS = HOME / "logs"
 PYLIB = Path(os.environ.get("MTPLX_PYLIB") or (HOME / "pylib"))    # `cryptography`, for notifications
-PROFILE_MAX, NOTE_MAX, FACT_MAX = 1600, 4000, 500
+PROFILE_MAX, NOTE_MAX = 1600, 4000
+FACT_MAX = NOTE_MAX          # no limit of its own (owner, 2026-12-15): a fact only has to fit where it goes
 CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
@@ -1346,7 +1347,7 @@ def memory_save(fact: str, note: str = "") -> dict:
     if not fact:
         raise Fail("nothing to save")
     if len(fact) > FACT_MAX:
-        raise Fail("that is too long for one fact")
+        raise Fail("that is longer than %d characters, more than any note holds" % NOTE_MAX)
     if SECRET.search(fact):
         raise Fail("memory never keeps passwords, keys or other secrets")
     with Locked(me().profile):

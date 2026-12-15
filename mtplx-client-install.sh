@@ -92,7 +92,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-14-2358"
+INSTALLER_VERSION="2026-12-15-0805"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2881,7 +2881,7 @@ export default Plugin.define({
             const fact = String(input?.fact || "").replace(/\s+/g, " ").trim();
             const note = String(input?.note || "").trim();
             if (!fact) return { content: "Nothing to save." };
-            if (fact.length > 500) return { content: "That is too long for one fact: save a shorter one." };
+            if (fact.length > NOTE_MAX) return { content: `Not saved: that is longer than ${NOTE_MAX} characters, more than any note holds.` };
             if (SECRET.test(fact)) return { content: "Not saved: memory never keeps passwords, keys or other secrets." };
             const r = await store().save(fact, note);
             if (!r.ok) {
