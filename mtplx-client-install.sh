@@ -92,7 +92,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-15-1300"
+INSTALLER_VERSION="2026-12-16-0755"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -226,7 +226,7 @@ except Exception:
 
 providers = cfg.get("providers", {})
 # the models that exist, then removed ones: an old config may hold only those
-for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"]:
+for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"]:
     if pid in providers:
         settings = providers[pid].get("settings", {})
         base_url = settings.get("baseURL", "")
@@ -501,7 +501,7 @@ MTPLX_FILL
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48"]);
+const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -575,7 +575,7 @@ cat > "$PLUGIN_DIR/server.js" <<'MTPLX_PLUGIN_SERVER'
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48"];
+const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -3110,6 +3110,7 @@ for prefix, name, mid_key, display_key in [
     ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "id",  "Inkling-2-Mini-MTPLX-Optimized-Quality"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
     ("mtplx-qwen48",    "MTPLX (Qwen4 35B-A3B 8-bit)","id",  "Qwen4-35B-A3B-oQ8e-mtp"),
+    ("mtplx-gemma4u",   "MTPLX (Gemma 4 26B-A4B Uncensored)","id",  "gemma-4-26B-A4B-it-ultra-uncensored-heretic"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -3139,6 +3140,7 @@ CONTEXT = {
     "mtplx-inkling": 196608,
     "mtplx-qwen4ou8": 458752,
     "mtplx-qwen48": 458752,
+    "mtplx-gemma4u": 262144,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
@@ -3190,7 +3192,7 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # qwen48 default"), else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
+PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-gemma4u", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
