@@ -5,10 +5,12 @@
 # Version: 2026-12-14-2358
 #
 # One-shot installer for the MTPLX *client* side of the shared-models setup.
-# Run this on each remote person's Mac. It does everything a remote user needs
-# to use the six MTPLX models through their own local OpenCode, over Tailscale:
+# Run this on each remote person's Mac or Linux computer (Windows: the .ps1). It does
+# everything a remote user needs to use the MTPLX models through their own local OpenCode,
+# over Tailscale:
 #
-#   1. Installs Tailscale            (brew install --cask tailscale)
+#   1. Installs Tailscale            (brew install --cask tailscale; on Linux Tailscale's own
+#                                     install script, which asks for your password)
 #   2. Installs OpenCode             (official installer, binary in ~/.opencode/bin)
 #   3. Installs two plugins: mtplx-session-headers (routing fixes) and
 #      mtplx-image-generation (`generate_image`, `cancel_image`,
@@ -25,9 +27,10 @@
 #   6. Verifies the connection to the host
 #
 # It also installs the mtplx-memory plugin, off until you run /memory on in OpenCode:
-# it remembers what you ask it to, in ~/.mtplx/memory on this Mac. A home base (memory,
+# it remembers what you ask it to, in ~/.mtplx/memory on this computer. A home base (memory,
 # chats and schedules shared by all your devices) is a separate setup on one always-on
-# Mac: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the client repo.
+# Mac or Linux computer: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the
+# client repo.
 #
 # For subsequent updates (plugin fixes, config tweaks) users can re-run with
 # --update and no arguments — the script reads base + key from their existing
@@ -92,7 +95,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-16-0755"
+INSTALLER_VERSION="2026-12-16-2300"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -299,9 +302,22 @@ info "api key     : ${KEY:0:8}… (omitted)"
 # 0. Preflight
 # ---------------------------------------------------------------------------
 step "Preflight"
-if [ "$(uname -s)" != "Darwin" ]; then
-  err "this installer targets macOS. (The shared host is a Mac; clients should be too for now.)"
-  exit 1
+OS="$(uname -s)"
+case "$OS" in
+  Darwin) OSNAME=macOS ;;
+  Linux)  OSNAME="$( . /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo Linux)" ;;
+  *) err "this installer is for macOS or Linux. On Windows, use mtplx-client-install.ps1."; exit 1 ;;
+esac
+# A fresh Ubuntu desktop has no curl: install it with the system's package manager (asks for
+# the password once). Other systems: the message below says what is missing.
+if [ "$OS" = "Linux" ] && ! command -v curl >/dev/null 2>&1; then
+  for pm in "apt-get install -y" "dnf install -y" "zypper --non-interactive install" "pacman -S --noconfirm"; do
+    if command -v "${pm%% *}" >/dev/null 2>&1; then
+      warn "curl is not installed; installing it: sudo ${pm} curl (you may be asked for your password)"
+      sudo ${pm} curl >/dev/null || true
+      break
+    fi
+  done
 fi
 for tool in curl python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -309,11 +325,11 @@ for tool in curl python3; do
     exit 1
   fi
 done
-ok "macOS + curl + python3 present"
+ok "$OSNAME + curl + python3 present"
 
 # Homebrew (needed for the Tailscale cask).
 need_brew() {
-  if [ "$SKIP_TS" = "1" ]; then return 0; fi
+  if [ "$SKIP_TS" = "1" ] || [ "$OS" != "Darwin" ]; then return 0; fi
   if command -v brew >/dev/null 2>&1; then return 0; fi
   warn "Homebrew not found — installing it (this downloads the installer)."
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
@@ -322,7 +338,8 @@ need_brew() {
   if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi
 }
 need_brew
-if [ "$SKIP_TS" = "1" ]; then info "skipping Homebrew/Tailscale install (--skip-tailscale)"; else ok "Homebrew present"; fi
+if [ "$SKIP_TS" = "1" ]; then info "skipping Homebrew/Tailscale install (--skip-tailscale)"
+elif [ "$OS" = "Darwin" ]; then ok "Homebrew present"; fi
 
 # Make sure the OpenCode binary directory is on PATH for this session.
 export PATH="$HOME/.opencode/bin:$PATH"
@@ -362,7 +379,20 @@ if [ "$SKIP_TS" = "1" ]; then
   info "--skip-tailscale set."
 else
   step "1/5  Install Tailscale"
-  if [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ] || brew list --cask tailscale >/dev/null 2>&1; then
+  if [ "$OS" = "Linux" ]; then
+    if command -v tailscale >/dev/null 2>&1; then
+      ok "Tailscale already installed."
+    else
+      info "curl -fsSL https://tailscale.com/install.sh | sh  (Tailscale's own installer; it asks for your password)"
+      curl -fsSL https://tailscale.com/install.sh | sh || { err "Tailscale's installer failed. Install it from https://tailscale.com/download/linux, or re-run with --skip-tailscale."; exit 1; }
+      ok "Tailscale installed."
+    fi
+    # its daemon is a system service (the install script starts it; this covers one that is off)
+    if ! systemctl is-active --quiet tailscaled 2>/dev/null; then
+      info "starting the Tailscale service: sudo systemctl enable --now tailscaled"
+      sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
+    fi
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ] || brew list --cask tailscale >/dev/null 2>&1; then
     # an App Store or standalone Tailscale counts: brew would refuse to install over it (audit I7)
     ok "Tailscale already installed."
   else
@@ -373,8 +403,10 @@ else
 
   # The cask installs the menu-bar app; launching it starts the local daemon
   # that the `tailscale` CLI talks to.
-  info "launching the Tailscale app so its daemon starts…"
-  open -a Tailscale >/dev/null 2>&1 || true
+  if [ "$OS" = "Darwin" ]; then
+    info "launching the Tailscale app so its daemon starts…"
+    open -a Tailscale >/dev/null 2>&1 || true
+  fi
 
   ts_status() { tailscale status 2>&1 || true; }
   daemon_ready() {
@@ -395,7 +427,10 @@ else
       daemon_ready && { ok "Tailscale daemon is running."; break; }
       sleep 3
     done
-    if ! daemon_ready; then
+    if ! daemon_ready && [ "$OS" = "Linux" ]; then
+      err "the Tailscale service is not running. Start it (sudo systemctl enable --now tailscaled) and re-run."
+      exit 3
+    elif ! daemon_ready; then
       warn "Still not connected. Open the Tailscale menu-bar app, make sure it"
       warn "appears in the top-right of the menu bar, then press Enter to continue."
       read -r -s _ || true
@@ -3281,6 +3316,10 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Tailscale login
 # ---------------------------------------------------------------------------
+if [ "$SKIP_TS" = "1" ]; then
+  step "Tailscale login (skipped)"
+  info "--skip-tailscale set; the host is reachable without it."
+else
 step "5/5  Log in to Tailscale"
 if ! command -v tailscale >/dev/null 2>&1; then
   # The Tailscale cask may place the CLI in several locations.
@@ -3343,7 +3382,15 @@ case "$(ts_state)" in
   1)  # logged out → run `tailscale up`, print the one-time URL, wait
     info "Starting 'tailscale up' — this prints a one-time login URL."
     TS_UP_LOG="$(mktemp -t mtplx-ts-up.XXXXXX)"
-    tailscale up --hostname="$HOSTNAME" >"$TS_UP_LOG" 2>&1 &
+    if [ "$OS" = "Linux" ]; then
+      # Only root may log Tailscale in on Linux. Ask for the password now, in the foreground
+      # (a background sudo cannot ask); --operator lets this account run tailscale afterwards.
+      info "Tailscale needs your password to log this computer in (sudo tailscale up)."
+      sudo -v || { err "sudo was refused; log in yourself: sudo tailscale up --operator=$USER"; exit 3; }
+      sudo -n tailscale up --operator="$USER" --hostname="$HOSTNAME" >"$TS_UP_LOG" 2>&1 &
+    else
+      tailscale up --hostname="$HOSTNAME" >"$TS_UP_LOG" 2>&1 &
+    fi
     UP_PID=$!
     URL=""
     for _ in $(seq 1 30); do
@@ -3359,7 +3406,8 @@ case "$(ts_state)" in
       say "  (If it looks expired, re-run this script — it is idempotent.)"
       say ""
     else
-      warn "No login URL appeared yet; check the Tailscale app in the menu bar."
+      if [ "$OS" = "Linux" ]; then warn "No login URL appeared yet; see: tailscale status"
+      else warn "No login URL appeared yet; check the Tailscale app in the menu bar."; fi
     fi
     info "Waiting for you to complete the login (up to ~10 minutes)…"
     logged=0
@@ -3380,13 +3428,15 @@ case "$(ts_state)" in
     ;;
   2)
     warn "The Tailscale daemon is not reachable yet."
-    warn "Open the Tailscale app (menu-bar icon), give it a moment, then re-run."
+    if [ "$OS" = "Linux" ]; then warn "Start it (sudo systemctl enable --now tailscaled), then re-run."
+    else warn "Open the Tailscale app (menu-bar icon), give it a moment, then re-run."; fi
     exit 3
     ;;
   *)
     ok "Tailscale is already logged in."
     ;;
 esac
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Verify

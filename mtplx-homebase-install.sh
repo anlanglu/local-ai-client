@@ -4,27 +4,31 @@
 #
 # Version: 2026-12-14-2358
 #
-# Makes an always-on Mac of yours your MTPLX *home base* (a Windows PC: the .ps1). It keeps
-# your memory, chat history and schedules for all your devices, and runs schedules at any hour.
+# Makes an always-on Mac or Linux computer of yours your MTPLX *home base* (a Windows PC: the
+# .ps1). It keeps your memory, chat history and schedules for all your devices, and runs
+# schedules at any hour.
 #
 # This is a separate setup from the client installer (mtplx-client-install.sh). Run it
-# only on the one Mac you want as your home base; your other computers and phones just
+# only on the one computer you want as your home base; your other computers and phones just
 # connect to it. Nothing here goes on the shared host, and live chats never pass through
 # the home base: they go straight to the host, as before.
 #
-#   1. Checks this Mac (macOS, the system Python) and your key: from OpenCode's config if
-#      the client installer ran here, otherwise it asks for it once
+#   1. Checks this computer (macOS or Linux, the system Python) and your key: from OpenCode's
+#      config if the client installer ran here, otherwise it asks for it once
 #   2. Installs ~/.mtplx/bin/mtplx-assist (one Python file) and, for notifications on your
 #      phone or computer when a schedule finishes, Python's `cryptography` package from PyPI
-#      into ~/.mtplx/pylib (not with --laptop; if it cannot be downloaded, only that is off);
+#      into ~/.mtplx/pylib (not with --laptop; if it cannot be downloaded, only that is off;
+#      on Linux the system's own copy is used when there is one, e.g. python3-cryptography);
 #      and, if Node.js and Google Chrome are here, the browser the agent can use for you
 #      (Playwright MCP from npm, into ~/.mtplx/browser; off until you turn it on in the chat page)
-#   3. Starts the home base: a launchd job in your account, listening on 127.0.0.1 only
+#   3. Starts the home base: a launchd job in your account (Linux: a systemd user service),
+#      listening on 127.0.0.1 only
 #   4. Makes it reachable from your own tailnet (tailscale serve), after asking; and, only if
 #      you say so, from the internet too (Tailscale Funnel), so a phone needs no Tailscale
-#   5. Checks that it answers, and the power settings an always-on Mac needs
+#   5. Checks that it answers, and the power settings an always-on computer needs (Linux:
+#      also that it starts at boot before anyone logs in, which may ask for your password)
 #
-#   --laptop      no home base: only schedules, run by launchd while this Mac is awake
+#   --laptop      no home base: only schedules, run by launchd while this Mac is awake (Mac only)
 #   --port N      the local port (default 8765)
 #   --no-browser  do not set up the browser
 #   --no-serve    leave Tailscale alone (prints the command to run instead)
@@ -56,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-15-1300"
+HOMEBASE_INSTALLER_VERSION="2026-12-16-2300"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -113,7 +117,7 @@ ours = [p for p in proxies if p.rstrip("/") in ("http://127.0.0.1:" + port, "htt
 print("ours" if ours and len(proxies) == len(ours) and set((cfg.get("TCP") or {}).keys()) <= {"443"} else "busy")
 ' "$PORT"
 }
-funnel_on() {   # "yes" when Tailscale Funnel publishes this Mac's serve config to the internet
+funnel_on() {   # "yes" when Tailscale Funnel publishes this computer's serve config to the internet
   "$TS" serve status --json 2>/dev/null | "$PY" -c '
 import json, sys
 try:
@@ -121,6 +125,19 @@ try:
 except ValueError:
     cfg = {}
 print("yes" if any((cfg.get("AllowFunnel") or {}).values()) else "no")'
+}
+# On Linux only root may change tailscale serve until this account is Tailscale's "operator"
+# (tailscale up --operator=$USER, or tailscale set). Asked once, with sudo, only when needed.
+ts_operator() {
+  [ "$OS" = "Linux" ] || return 0
+  local out
+  out="$("$TS" serve status 2>&1 || true)"
+  printf '%s' "$out" | grep -qiE 'access denied|permission|operator' || return 0
+  if [ "$NO_SERVE" != "1" ] && have_tty && ask_yes "Tailscale lets only root change its settings here. Make your account its operator (sudo tailscale set --operator=$USER)?"; then
+    sudo "$TS" set --operator="$USER" && ok "your account can now run tailscale serve"
+  else
+    info "to let your account run tailscale serve: sudo tailscale set --operator=$USER"
+  fi
 }
 dns_name() {
   "$TS" status --json 2>/dev/null | "$PY" -c '
@@ -131,6 +148,23 @@ except Exception:
     pass'
 }
 have_tty() { { true < /dev/tty; } 2>/dev/null; }   # a terminal we can ask in
+OS="$(uname -s)"
+# ping_ok URL SECONDS: the URL answers (curl when it is here; a fresh Ubuntu has none, so Python)
+ping_ok() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time "$2" "$1" >/dev/null 2>&1
+  else
+    "$PY" -c 'import sys, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=float(sys.argv[2])).read()
+except Exception:
+    sys.exit(1)' "$1" "$2" >/dev/null 2>&1
+  fi
+}
+chrome_here() {
+  if [ "$OS" = "Darwin" ]; then [ -d "/Applications/Google Chrome.app" ]; return; fi
+  [ -x /opt/google/chrome/chrome ] || command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1
+}
 ask_yes() {   # ask_yes "question": default yes; no terminal means no
   [ "$YES" = "1" ] && return 0
   have_tty || return 1
@@ -188,17 +222,33 @@ fi
 say "MTPLX home base setup (version $HOMEBASE_INSTALLER_VERSION)"
 
 # ---------------------------------------------------------------------------
-step "1. This Mac"
+step "1. This computer"
 # ---------------------------------------------------------------------------
-if [ "$(uname -s)" != "Darwin" ]; then
-  err "this installer is for a Mac. On Windows, use mtplx-homebase-install.ps1."
-  exit 1
-fi
+case "$OS" in
+  Darwin) ;;
+  Linux)
+    if [ "$LAPTOP" = "1" ]; then
+      err "--laptop is for a Mac. On Linux, schedules run in a home base: run this again without --laptop."
+      exit 2
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+      err "this Linux has no systemd, which starts the home base. Run 'mtplx-assist home serve' some other way."
+      exit 1
+    fi ;;
+  *)
+    err "this installer is for a Mac or Linux. On Windows, use mtplx-homebase-install.ps1."
+    exit 1 ;;
+esac
 if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
-  err "the system Python is missing. Install Apple's command line tools (xcode-select --install), then run this again."
+  if [ "$OS" = "Darwin" ]; then
+    err "the system Python is missing. Install Apple's command line tools (xcode-select --install), then run this again."
+  else
+    err "/usr/bin/python3 (3.9 or later) is missing. Install it (Ubuntu: sudo apt install python3), then run this again."
+  fi
   exit 1
 fi
-ok "macOS with $("$PY" -c 'import platform; print("Python " + platform.python_version())')"
+if [ "$OS" = "Darwin" ]; then OSNAME=macOS; else OSNAME="$( . /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo Linux)"; fi
+ok "$OSNAME with $("$PY" -c 'import platform; print("Python " + platform.python_version())')"
 mkdir -p "$MTPLX/bin"
 chmod 700 "$MTPLX"
 
@@ -211,8 +261,8 @@ cat > "$1" <<'MTPLX_ASSIST'
 #!/usr/bin/env python3
 """mtplx-assist: schedules and the optional home base for MTPLX.
 
-It is installed by mtplx-homebase-install.sh (a Mac) or mtplx-homebase-install.ps1 (a Windows
-PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
+It is installed by mtplx-homebase-install.sh (a Mac or a Linux computer) or
+mtplx-homebase-install.ps1 (a Windows PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
 memory plugin, which stays off until /memory on.)
 
 Everything here runs on YOUR machines. The shared host only runs models and stores none
@@ -222,7 +272,7 @@ Levels (the same files at every level, so moving up keeps everything):
   none        nothing here is used (the default)
   laptop      `mtplx-homebase-install.sh --laptop`: schedules run by launchd while this
               Mac is awake (a run missed while asleep happens when it wakes). Mac only.
-  home base   the home base installer on an always-on Mac or Windows PC of yours: it runs
+  home base   the home base installer on an always-on Mac, Linux computer or Windows PC of yours: it runs
               `mtplx-assist home serve`, keeps your memory, chat history and schedules,
               and runs schedules at any hour. Your devices reach it over your own
               tailnet. Live chats never pass through it: they go straight to the shared
@@ -234,8 +284,9 @@ Commands
   schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]
   schedule list | remove ID | run ID | results [ID]
   home setup [--port N] [--origin URL ...]   make this computer your home base (a launchd job
-                                             on a Mac, a Task Scheduler task on Windows)
-  home serve                                 the home base server (launchd or Task Scheduler runs it)
+                                             on a Mac, a systemd user service on Linux, a Task
+                                             Scheduler task on Windows)
+  home serve                                 the home base server (launchd, systemd or Task Scheduler runs it)
   home use https://<mac>.<tailnet>.ts.net    send this Mac's schedules to that home base
   home use off                               back to running them on this Mac
   home status | home stop
@@ -260,7 +311,8 @@ Your key comes from the OpenCode config the MTPLX client installer wrote, or fro
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
 shared host. Runs on Python 3.9 or later (a Mac's system Python) with the standard library, except notifications
 to your phone or computer when a schedule finishes (Web Push): they need Python's
-`cryptography` package, which the home base installer puts in ~/.mtplx/pylib.
+`cryptography` package, which the home base installer puts in ~/.mtplx/pylib (on Linux it uses the
+system's own copy, e.g. Ubuntu's python3-cryptography, when there is one).
 """
 import base64
 import calendar
@@ -291,6 +343,8 @@ from typing import Optional
 
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
+LINUX = sys.platform.startswith("linux")
+SD_UNIT = "mtplx-homebase.service"      # the systemd user service that runs the home base on Linux
 if WINDOWS:
     import msvcrt
 else:
@@ -1736,8 +1790,10 @@ def remove_launchd(sid: str) -> None:
 
 def add_schedule(s: dict) -> dict:
     if not is_home_base() and not MAC and not os.environ.get("MTPLX_NO_LAUNCHD"):
-        raise Fail("on Windows, schedules run in a home base: run mtplx-homebase-install.ps1, or "
-                   "`mtplx-assist home use <address>` to use your home base elsewhere")
+        raise Fail("on %s, schedules run in a home base: run %s, or "
+                   "`mtplx-assist home use <address>` to use your home base elsewhere"
+                   % (("Windows", "mtplx-homebase-install.ps1") if WINDOWS else
+                      ("Linux", "mtplx-homebase-install.sh")))
     with Locked(me().schedules):
         items = load_schedules()
         if len(items) >= 50:
@@ -4985,6 +5041,11 @@ def push_browser_ok_owner(p: dict) -> None:
         log("notifications: %s" % log_why(e))
 
 
+# where Google Chrome's packages put it on Linux (Playwright's "chrome" channel looks for the first)
+LINUX_CHROME = [Path("/opt/google/chrome/chrome"), Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/google-chrome-stable")]
+
+
 def browser_setup() -> str:
     """Installs Playwright MCP into ~/.mtplx/browser with npm. Needs Node.js and Google Chrome."""
     node = shutil.which("node") or next((x for x in ("/opt/homebrew/bin/node", "/usr/local/bin/node")
@@ -4994,7 +5055,8 @@ def browser_setup() -> str:
     npm = shutil.which("npm") or str(Path(node).with_name("npm"))
     chrome = ([Path("/Applications/Google Chrome.app")] if MAC else
               [Path(os.environ.get(v, "")) / "Google" / "Chrome" / "Application" / "chrome.exe"
-               for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")] if WINDOWS else [])
+               for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")] if WINDOWS else
+              LINUX_CHROME)
     if chrome and not any(c.exists() for c in chrome):
         raise Fail("the browser needs Google Chrome (https://www.google.com/chrome)")
     BROWSER_DIR.mkdir(parents=True, exist_ok=True)
@@ -6458,6 +6520,72 @@ def win_uninstall() -> None:
             pass
 
 
+def sd_unit_path() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "systemd" / "user" / SD_UNIT
+
+
+def systemctl_user(*args, timeout: float = 60) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["systemctl", "--user", "--no-ask-password"] + list(args), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def linux_unit(script: Path) -> str:
+    """The systemd user service. Like the Mac's launchd job it restarts the server when it stops;
+    the log goes to the same file as on a Mac."""
+    pct = lambda p: str(p).replace("%", "%%")      # % starts a systemd specifier
+    q = lambda p: '"%s"' % pct(p).replace("\\", "\\\\").replace('"', '\\"')   # ExecStart takes quotes
+    return ("[Unit]\n"
+            "Description=MTPLX home base (memory, chats and schedules)\n\n"
+            "[Service]\n"
+            "ExecStart=/usr/bin/python3 %s home serve\n"
+            "WorkingDirectory=%s\n"
+            "Environment=PYTHONUNBUFFERED=1\n"
+            "Restart=always\n"
+            "RestartSec=5\n"
+            "StandardOutput=append:%s\n"
+            "StandardError=append:%s\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n" % (q(script), pct(HOME), pct(LOGS / "homebase.log"), pct(LOGS / "homebase.log")))
+
+
+def linux_install(script: Path) -> tuple:
+    """Write the systemd user service, enable it and (re)start it now: (started, why not)."""
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return True, ""
+    atomic_write(sd_unit_path(), linux_unit(script), 0o644)
+    for args in (("daemon-reload",), ("enable", SD_UNIT), ("restart", SD_UNIT)):
+        r = systemctl_user(*args)
+        if r.returncode != 0:
+            return False, "systemctl --user %s: %s" % (" ".join(args), (r.stderr or r.stdout).strip()[-200:])
+    return True, ""
+
+
+def linux_uninstall() -> None:
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return
+    systemctl_user("disable", "--now", SD_UNIT)
+    try:
+        sd_unit_path().unlink()
+    except FileNotFoundError:
+        pass
+    systemctl_user("daemon-reload")
+
+
+def linux_linger() -> str:
+    """"on" when systemd starts this person's services at boot, before anyone logs in (a home base
+    that is always on needs it), "off", or "" when it can't be told (no loginctl)."""
+    try:
+        r = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    v = r.stdout.strip()
+    return "on" if v == "yes" else "off" if v == "no" else ""
+
+
 def tailscale_info(ts: str, port: int) -> dict:
     """For the Windows installer: this computer's tailnet name, whether `tailscale serve` is free,
     ours (only 127.0.0.1:port, on 443) or busy (other settings, left alone), and whether Funnel puts
@@ -6539,6 +6667,17 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
         print("  tailscale serve --bg http://127.0.0.1:%d" % port)
         print("Then use https://<this PC's name>.<your tailnet>.ts.net as the home base address.")
         return
+    if LINUX:
+        ok, why = linux_install(script)
+        if not ok:
+            log("systemd did not start the home base (%s); see: systemctl --user status %s" % (why, SD_UNIT))
+        if quiet:
+            return
+        print("This computer is now your home base (127.0.0.1:%d, a systemd user service)." % port)
+        print("To reach it from your other devices over your tailnet only, run once:")
+        print("  tailscale serve --bg http://127.0.0.1:%d" % port)
+        print("Then use https://<this computer's name>.<your tailnet>.ts.net as the home base address.")
+        return
     plist = {"Label": HB_LABEL, "ProgramArguments": ["/usr/bin/python3", str(script), "home", "serve"],
              "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
              "StandardOutPath": str(LOGS / "homebase.log"), "StandardErrorPath": str(LOGS / "homebase.log")}
@@ -6558,6 +6697,8 @@ def uninstall() -> None:
     """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
     if WINDOWS:
         win_uninstall()
+    elif LINUX:
+        linux_uninstall()
     else:
         launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     for f in [Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist"), HB_CONF]:
@@ -6588,6 +6729,8 @@ def check_key() -> str:
 def home_stop() -> None:
     if WINDOWS:
         win_uninstall()
+    elif LINUX:
+        linux_uninstall()
     else:
         launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
@@ -6602,7 +6745,7 @@ def home_stop() -> None:
     for s in load_schedules():          # back to the laptop level: launchd runs them
         install_launchd(s)
     print("Home base stopped. Your memory, chats and schedules stay in %s." % HOME +
-          ("" if MAC else " Schedules wait until this PC is a home base again."))
+          ("" if MAC else " Schedules wait until this computer is a home base again."))
 
 
 # ---------------------------------------------------------------------- command line
@@ -8682,7 +8825,9 @@ ok "installed $ASSIST"
 # folder of its own that only mtplx-assist uses. Ready-made builds only (--only-binary).
 has_crypto() { PYTHONPATH="$1" "$PY" -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; }
 if [ "$LAPTOP" != "1" ]; then
-  if has_crypto "$PYLIB"; then
+  if [ ! -d "$PYLIB" ] && has_crypto ""; then
+    ok "notifications: Python's cryptography package is installed on this computer"
+  elif has_crypto "$PYLIB"; then
     ok "notifications: Python's cryptography package is in $PYLIB"
   else
     info "notifications need Python's cryptography package: downloading it from PyPI (about 5 MB)…"
@@ -8696,6 +8841,9 @@ if [ "$LAPTOP" != "1" ]; then
     else
       rm -rf "$PYLIB.new"
       warn "could not install Python's cryptography package (see $MTPLX/logs/pip.log), so notifications are off. Everything else works; run this again later to retry."
+      if [ "$OS" = "Linux" ]; then
+        info "or install your system's copy and run this again (Ubuntu and Debian: sudo apt install python3-cryptography; Fedora: sudo dnf install python3-cryptography)"
+      fi
     fi
   fi
 fi
@@ -8706,8 +8854,12 @@ NODE="$(command -v node || true)"
 [ -z "$NODE" ] && for n in /opt/homebrew/bin/node /usr/local/bin/node; do [ -x "$n" ] && NODE="$n" && break; done
 if [ "$LAPTOP" = "1" ] || [ "$NO_BROWSER" = "1" ]; then
   :
-elif [ -z "$NODE" ] || [ ! -d "/Applications/Google Chrome.app" ]; then
-  info "the browser for the agent needs Node.js (brew install node) and Google Chrome; set them up and run this again to add it."
+elif [ -z "$NODE" ] || ! chrome_here; then
+  if [ "$OS" = "Darwin" ]; then
+    info "the browser for the agent needs Node.js (brew install node) and Google Chrome; set them up and run this again to add it."
+  else
+    info "the browser for the agent needs Node.js and Google Chrome (google.com/chrome); set them up and run this again to add it."
+  fi
 else
   info "setting up the browser for the agent (Playwright MCP from npm, about 20 MB)…"
   mkdir -p "$MTPLX/logs"
@@ -8772,13 +8924,18 @@ if [ -n "${MTPLX_NO_LAUNCHD:-}" ]; then
 else
   up=0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/ping" >/dev/null 2>&1; then up=1; break; fi
+    if ping_ok "http://127.0.0.1:$PORT/api/ping" 2; then up=1; break; fi
     sleep 0.5
   done
-  if [ "$up" = "1" ]; then
+  if [ "$up" = "1" ] && [ "$OS" = "Darwin" ]; then
     ok "running on 127.0.0.1:$PORT (launchd starts it again after a restart, once you log in)"
-  else
+  elif [ "$up" = "1" ]; then
+    ok "running on 127.0.0.1:$PORT (a systemd user service: systemctl --user status mtplx-homebase)"
+  elif [ "$OS" = "Darwin" ]; then
     err "it did not start: see $MTPLX/logs/homebase.log. To start it yourself: launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/com.mtplx.homebase.plist"
+    exit 1
+  else
+    err "it did not start: see $MTPLX/logs/homebase.log and: systemctl --user status mtplx-homebase"
     exit 1
   fi
 fi
@@ -8800,12 +8957,13 @@ else
     case "$(serve_state)" in
       ours) ADDR="https://$NAME"; ok "already served at $ADDR" ;;
       busy)
-        warn "tailscale serve on this Mac already has other settings, so it was left alone."
+        warn "tailscale serve on this computer already has other settings, so it was left alone."
         info "see them with: $TS serve status. A second port works too: $TS serve --bg --https=8443 http://127.0.0.1:$PORT" ;;
       *)
         if [ "$NO_SERVE" = "1" ]; then
           info "--no-serve: when you are ready, run: $SERVE_CMD"
         elif ask_yes "Make it reachable at https://$NAME from your own tailnet devices?"; then
+          ts_operator
           if "$TS" serve --bg "http://127.0.0.1:$PORT"; then
             ADDR="https://$NAME"
             ok "served at $ADDR (your tailnet only; not on the internet)"
@@ -8858,7 +9016,7 @@ if [ -n "$ADDR" ] && [ -z "${MTPLX_NO_LAUNCHD:-}" ]; then
   # which can take a minute or two. Keep trying for up to 2 minutes.
   answered=""; t0=$SECONDS
   while :; do
-    if curl -fsS --max-time 10 "$ADDR/api/ping" >/dev/null 2>&1; then answered=1; break; fi
+    if ping_ok "$ADDR/api/ping" 10; then answered=1; break; fi
     [ $((SECONDS - t0)) -ge 120 ] && break
     [ -z "${waited:-}" ] && { info "waiting for Tailscale's HTTPS certificate (the first time takes up to 2 minutes)..."; waited=1; }
     sleep 5
@@ -8873,6 +9031,50 @@ fi
 # ---------------------------------------------------------------------------
 step "5. Always on"
 # ---------------------------------------------------------------------------
+if [ "$OS" = "Linux" ]; then
+  # starting at boot, before anyone logs in: systemd's "linger" for this account
+  if [ -n "${MTPLX_NO_LAUNCHD:-}" ]; then
+    info "MTPLX_NO_LAUNCHD is set (a test run): start at boot not checked."
+  else
+    linger() { loginctl show-user "$(id -u)" -p Linger --value 2>/dev/null || true; }
+    if [ "$(linger)" != "yes" ]; then loginctl enable-linger >/dev/null 2>&1 || true; fi
+    if [ "$(linger)" != "yes" ] && [ "$YES" != "1" ] && have_tty && ask_yes "Start the home base when this computer starts, before anyone logs in (sudo loginctl enable-linger $USER)?"; then
+      sudo loginctl enable-linger "$USER" || true
+    fi
+    if [ "$(linger)" = "yes" ]; then ok "it starts when this computer starts, before anyone logs in"
+    else warn "it starts only once you log in. To start it at boot: sudo loginctl enable-linger $USER"; fi
+  fi
+  SLEEP_AC="$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 2>/dev/null || true)"
+  # GNOME: a timeout of 0 means it never suspends, whatever the type says
+  SLEEP_T="$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-timeout 2>/dev/null || true)"
+  SLEEP_T="${SLEEP_T##* }"
+  if [ "$(systemctl is-enabled suspend.target 2>/dev/null || true)" = "masked" ] || [ "$SLEEP_AC" = "'nothing'" ] || [ "$SLEEP_T" = "0" ]; then
+    ok "it does not go to sleep when plugged in"
+  elif [ -n "$SLEEP_AC" ]; then
+    warn "this computer sleeps when idle: Settings → Power → Automatic Suspend → off when plugged in"
+  else
+    info "make sure this computer does not sleep when idle (your desktop's power settings)"
+  fi
+  # A laptop: closing the lid suspends it, even plugged in, unless logind is told otherwise
+  if ls /proc/acpi/button/lid/*/state >/dev/null 2>&1 || [ -d /sys/class/power_supply/BAT0 ] || [ -d /sys/class/power_supply/BAT1 ]; then
+    LID="$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager HandleLidSwitchExternalPower 2>/dev/null | awk '{print $2}' | tr -d '"')"
+    if [ "$LID" = "ignore" ] || [ "$LID" = "lock" ]; then
+      ok "closing the lid while plugged in does not suspend it"
+    else
+      warn "closing the lid suspends it, even plugged in. To keep it running with the lid closed:"
+      info "  sudo mkdir -p /etc/systemd/logind.conf.d"
+      info "  printf '[Login]\\nHandleLidSwitchExternalPower=ignore\\n' | sudo tee /etc/systemd/logind.conf.d/10-lid-on-power.conf"
+      info "  sudo systemctl kill -s HUP systemd-logind"
+    fi
+  fi
+  info "starting again after a power failure is a firmware setting (often \"AC power recovery\" in the BIOS)"
+  ROOTDEV="$(findmnt -nvo SOURCE / 2>/dev/null || true)"
+  if [ -n "$ROOTDEV" ] && lsblk -nso FSTYPE "$ROOTDEV" 2>/dev/null | grep -q crypto_LUKS; then
+    ok "the disk is encrypted (LUKS)"
+  else
+    warn "the disk is not encrypted. Your memory and chats are stored here; Linux can encrypt the disk only when it is installed."
+  fi
+else
 PM="$(pmset -g 2>/dev/null || true)"
 SLEEP="$(printf '%s\n' "$PM" | awk '$1 == "sleep" {print $2; exit}')"
 AUTO="$(printf '%s\n' "$PM" | awk '$1 == "autorestart" {print $2; exit}')"
@@ -8885,11 +9087,12 @@ if fdesetup status 2>/dev/null | grep -q "On"; then
 else
   warn "FileVault is off. Your memory and chats are stored on this Mac: turn it on (System Settings → Privacy & Security)."
 fi
+fi
 
 # ---------------------------------------------------------------------------
 step "Done"
 # ---------------------------------------------------------------------------
-SHOWN="${ADDR:-https://${NAME:-<this Mac>.<your tailnet>.ts.net}}"
+SHOWN="${ADDR:-https://${NAME:-<this computer>.<your tailnet>.ts.net}}"
 echo "  Your home base:  $SHOWN"
 if [ -z "$ADDR" ]; then echo "                   (it answers there once tailscale serve is on: step 4)"; fi
 if [ "$PUBLIC_NOW" = "yes" ]; then
@@ -8897,7 +9100,7 @@ if [ "$PUBLIC_NOW" = "yes" ]; then
 fi
 echo "  Chat page:       Settings → Home base → paste the address → Connect"
 echo "  OpenCode on your other computers: /memory home $SHOWN, then /memory on, restart OpenCode"
-echo "  OpenCode on this Mac: just /memory on (it reads the same files)"
+echo "  OpenCode on this computer: just /memory on (it reads the same files)"
 echo "  Schedules:       add them in the chat page, or: $ASSIST schedule add \"daily 08:00\" \"…\""
 echo "  Notifications:   chat page → Settings → Home base → \"Notify this device when a schedule finishes\""
 echo "                   (iPhone: first Share → Add to Home Screen, and use the chat from that icon)"

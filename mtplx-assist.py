@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """mtplx-assist: schedules and the optional home base for MTPLX.
 
-It is installed by mtplx-homebase-install.sh (a Mac) or mtplx-homebase-install.ps1 (a Windows
-PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
+It is installed by mtplx-homebase-install.sh (a Mac or a Linux computer) or
+mtplx-homebase-install.ps1 (a Windows PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
 memory plugin, which stays off until /memory on.)
 
 Everything here runs on YOUR machines. The shared host only runs models and stores none
@@ -12,7 +12,7 @@ Levels (the same files at every level, so moving up keeps everything):
   none        nothing here is used (the default)
   laptop      `mtplx-homebase-install.sh --laptop`: schedules run by launchd while this
               Mac is awake (a run missed while asleep happens when it wakes). Mac only.
-  home base   the home base installer on an always-on Mac or Windows PC of yours: it runs
+  home base   the home base installer on an always-on Mac, Linux computer or Windows PC of yours: it runs
               `mtplx-assist home serve`, keeps your memory, chat history and schedules,
               and runs schedules at any hour. Your devices reach it over your own
               tailnet. Live chats never pass through it: they go straight to the shared
@@ -24,8 +24,9 @@ Commands
   schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]
   schedule list | remove ID | run ID | results [ID]
   home setup [--port N] [--origin URL ...]   make this computer your home base (a launchd job
-                                             on a Mac, a Task Scheduler task on Windows)
-  home serve                                 the home base server (launchd or Task Scheduler runs it)
+                                             on a Mac, a systemd user service on Linux, a Task
+                                             Scheduler task on Windows)
+  home serve                                 the home base server (launchd, systemd or Task Scheduler runs it)
   home use https://<mac>.<tailnet>.ts.net    send this Mac's schedules to that home base
   home use off                               back to running them on this Mac
   home status | home stop
@@ -50,7 +51,8 @@ Your key comes from the OpenCode config the MTPLX client installer wrote, or fro
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
 shared host. Runs on Python 3.9 or later (a Mac's system Python) with the standard library, except notifications
 to your phone or computer when a schedule finishes (Web Push): they need Python's
-`cryptography` package, which the home base installer puts in ~/.mtplx/pylib.
+`cryptography` package, which the home base installer puts in ~/.mtplx/pylib (on Linux it uses the
+system's own copy, e.g. Ubuntu's python3-cryptography, when there is one).
 """
 import base64
 import calendar
@@ -81,6 +83,8 @@ from typing import Optional
 
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
+LINUX = sys.platform.startswith("linux")
+SD_UNIT = "mtplx-homebase.service"      # the systemd user service that runs the home base on Linux
 if WINDOWS:
     import msvcrt
 else:
@@ -1526,8 +1530,10 @@ def remove_launchd(sid: str) -> None:
 
 def add_schedule(s: dict) -> dict:
     if not is_home_base() and not MAC and not os.environ.get("MTPLX_NO_LAUNCHD"):
-        raise Fail("on Windows, schedules run in a home base: run mtplx-homebase-install.ps1, or "
-                   "`mtplx-assist home use <address>` to use your home base elsewhere")
+        raise Fail("on %s, schedules run in a home base: run %s, or "
+                   "`mtplx-assist home use <address>` to use your home base elsewhere"
+                   % (("Windows", "mtplx-homebase-install.ps1") if WINDOWS else
+                      ("Linux", "mtplx-homebase-install.sh")))
     with Locked(me().schedules):
         items = load_schedules()
         if len(items) >= 50:
@@ -4775,6 +4781,11 @@ def push_browser_ok_owner(p: dict) -> None:
         log("notifications: %s" % log_why(e))
 
 
+# where Google Chrome's packages put it on Linux (Playwright's "chrome" channel looks for the first)
+LINUX_CHROME = [Path("/opt/google/chrome/chrome"), Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/google-chrome-stable")]
+
+
 def browser_setup() -> str:
     """Installs Playwright MCP into ~/.mtplx/browser with npm. Needs Node.js and Google Chrome."""
     node = shutil.which("node") or next((x for x in ("/opt/homebrew/bin/node", "/usr/local/bin/node")
@@ -4784,7 +4795,8 @@ def browser_setup() -> str:
     npm = shutil.which("npm") or str(Path(node).with_name("npm"))
     chrome = ([Path("/Applications/Google Chrome.app")] if MAC else
               [Path(os.environ.get(v, "")) / "Google" / "Chrome" / "Application" / "chrome.exe"
-               for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")] if WINDOWS else [])
+               for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")] if WINDOWS else
+              LINUX_CHROME)
     if chrome and not any(c.exists() for c in chrome):
         raise Fail("the browser needs Google Chrome (https://www.google.com/chrome)")
     BROWSER_DIR.mkdir(parents=True, exist_ok=True)
@@ -6248,6 +6260,72 @@ def win_uninstall() -> None:
             pass
 
 
+def sd_unit_path() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "systemd" / "user" / SD_UNIT
+
+
+def systemctl_user(*args, timeout: float = 60) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["systemctl", "--user", "--no-ask-password"] + list(args), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def linux_unit(script: Path) -> str:
+    """The systemd user service. Like the Mac's launchd job it restarts the server when it stops;
+    the log goes to the same file as on a Mac."""
+    pct = lambda p: str(p).replace("%", "%%")      # % starts a systemd specifier
+    q = lambda p: '"%s"' % pct(p).replace("\\", "\\\\").replace('"', '\\"')   # ExecStart takes quotes
+    return ("[Unit]\n"
+            "Description=MTPLX home base (memory, chats and schedules)\n\n"
+            "[Service]\n"
+            "ExecStart=/usr/bin/python3 %s home serve\n"
+            "WorkingDirectory=%s\n"
+            "Environment=PYTHONUNBUFFERED=1\n"
+            "Restart=always\n"
+            "RestartSec=5\n"
+            "StandardOutput=append:%s\n"
+            "StandardError=append:%s\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n" % (q(script), pct(HOME), pct(LOGS / "homebase.log"), pct(LOGS / "homebase.log")))
+
+
+def linux_install(script: Path) -> tuple:
+    """Write the systemd user service, enable it and (re)start it now: (started, why not)."""
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return True, ""
+    atomic_write(sd_unit_path(), linux_unit(script), 0o644)
+    for args in (("daemon-reload",), ("enable", SD_UNIT), ("restart", SD_UNIT)):
+        r = systemctl_user(*args)
+        if r.returncode != 0:
+            return False, "systemctl --user %s: %s" % (" ".join(args), (r.stderr or r.stdout).strip()[-200:])
+    return True, ""
+
+
+def linux_uninstall() -> None:
+    if os.environ.get("MTPLX_NO_LAUNCHD"):
+        return
+    systemctl_user("disable", "--now", SD_UNIT)
+    try:
+        sd_unit_path().unlink()
+    except FileNotFoundError:
+        pass
+    systemctl_user("daemon-reload")
+
+
+def linux_linger() -> str:
+    """"on" when systemd starts this person's services at boot, before anyone logs in (a home base
+    that is always on needs it), "off", or "" when it can't be told (no loginctl)."""
+    try:
+        r = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    v = r.stdout.strip()
+    return "on" if v == "yes" else "off" if v == "no" else ""
+
+
 def tailscale_info(ts: str, port: int) -> dict:
     """For the Windows installer: this computer's tailnet name, whether `tailscale serve` is free,
     ours (only 127.0.0.1:port, on 443) or busy (other settings, left alone), and whether Funnel puts
@@ -6329,6 +6407,17 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
         print("  tailscale serve --bg http://127.0.0.1:%d" % port)
         print("Then use https://<this PC's name>.<your tailnet>.ts.net as the home base address.")
         return
+    if LINUX:
+        ok, why = linux_install(script)
+        if not ok:
+            log("systemd did not start the home base (%s); see: systemctl --user status %s" % (why, SD_UNIT))
+        if quiet:
+            return
+        print("This computer is now your home base (127.0.0.1:%d, a systemd user service)." % port)
+        print("To reach it from your other devices over your tailnet only, run once:")
+        print("  tailscale serve --bg http://127.0.0.1:%d" % port)
+        print("Then use https://<this computer's name>.<your tailnet>.ts.net as the home base address.")
+        return
     plist = {"Label": HB_LABEL, "ProgramArguments": ["/usr/bin/python3", str(script), "home", "serve"],
              "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
              "StandardOutPath": str(LOGS / "homebase.log"), "StandardErrorPath": str(LOGS / "homebase.log")}
@@ -6348,6 +6437,8 @@ def uninstall() -> None:
     """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
     if WINDOWS:
         win_uninstall()
+    elif LINUX:
+        linux_uninstall()
     else:
         launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     for f in [Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist"), HB_CONF]:
@@ -6378,6 +6469,8 @@ def check_key() -> str:
 def home_stop() -> None:
     if WINDOWS:
         win_uninstall()
+    elif LINUX:
+        linux_uninstall()
     else:
         launchctl("bootout", "gui/%d/%s" % (os.getuid(), HB_LABEL))
     path = Path.home() / "Library" / "LaunchAgents" / (HB_LABEL + ".plist")
@@ -6392,7 +6485,7 @@ def home_stop() -> None:
     for s in load_schedules():          # back to the laptop level: launchd runs them
         install_launchd(s)
     print("Home base stopped. Your memory, chats and schedules stay in %s." % HOME +
-          ("" if MAC else " Schedules wait until this PC is a home base again."))
+          ("" if MAC else " Schedules wait until this computer is a home base again."))
 
 
 # ---------------------------------------------------------------------- command line

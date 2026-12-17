@@ -12,15 +12,16 @@ Everything here is off until you turn it on. If you never touch it, nothing chan
 |---|---|---|---|---|
 | **None** (default) | nothing | none | none | each device keeps its own |
 | **Laptop only** | the client installer (memory); `mtplx-homebase-install.sh --laptop` for schedules (Mac only) | files on your computer; the chat page keeps its own in the browser | run while your Mac is awake | each device keeps its own |
-| **Home base** | one always-on Mac or Windows PC of yours, on your own Tailscale, set up with `mtplx-homebase-install.sh` (Mac) or `mtplx-homebase-install.ps1` (Windows) | on that computer | run at any hour | the same on every device |
+| **Home base** | one always-on Mac, Linux computer or Windows PC of yours, on your own Tailscale, set up with `mtplx-homebase-install.sh` (Mac, Linux) or `mtplx-homebase-install.ps1` (Windows) | on that computer | run at any hour | the same on every device |
 
 Two separate installers:
 
 - **The client installer** (`mtplx-client-install.sh` / `.ps1`) goes on every computer you
   use the host from. All it adds for memory is the OpenCode memory plugin, which does
   nothing until you type `/memory on`. It installs no server and no background jobs.
-- **The home base installer** (`mtplx-homebase-install.sh` for a Mac, `mtplx-homebase-install.ps1`
-  for Windows) goes on the one computer you want as your home base, and nowhere else.
+- **The home base installer** (`mtplx-homebase-install.sh` for a Mac or Linux,
+  `mtplx-homebase-install.ps1` for Windows) goes on the one computer you want as your home base,
+  and nowhere else.
 
 Moving up keeps everything: when a browser connects to a home base, the chat page adds that
 browser's memory to it (skipping lines it already has), and the files are the same format at
@@ -80,7 +81,7 @@ With a home base, add schedules in the chat page: ask in a chat with **Tools** o
 at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
 base itself (on Windows, in PowerShell: `python ~\.mtplx\bin\mtplx-assist schedule list`).
 Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it installs
-`mtplx-assist` but starts no home base. On Windows, schedules need a home base. If a Mac
+`mtplx-assist` but starts no home base. On Windows and Linux, schedules need a home base. If a Mac
 with laptop schedules later uses a home base (`mtplx-assist home use <address>`), its schedules
 move to the home base and stop running on the Mac.
 
@@ -110,14 +111,14 @@ runs when it wakes), and macOS shows a notification when the result is ready. A 
 can notify your phone and other devices instead (see "Notifications when a schedule
 finishes" below).
 
-## Home base (an always-on Mac or Windows PC)
+## Home base (an always-on Mac, Linux computer or Windows PC)
 
 You need one computer that stays on, logged in to Tailscale on your own tailnet. Your other
 devices must be on that tailnet too, unless you make the home base public (below). OpenCode
 doesn't have to be installed on it.
 
 1. Download `mtplx-homebase-install.sh` (from the same release as the client installer)
-   and run it on that Mac (Windows: see "A Windows PC as your home base" below):
+   and run it on that Mac (Linux and Windows: see their sections below):
    ```sh
    chmod +x mtplx-homebase-install.sh
    ./mtplx-homebase-install.sh
@@ -143,6 +144,38 @@ doesn't have to be installed on it.
    - OpenCode on the home base Mac itself: just `/memory on`. It reads the same files.
 
 Re-run the installer any time to update `mtplx-assist`; your data stays.
+
+### A Linux computer as your home base
+
+The Mac installer, `mtplx-homebase-install.sh`, also runs on Linux with systemd (tested on
+Ubuntu 26.04 LTS). Run it in a terminal the same way; it takes the same options except
+`--laptop`. What is different on Linux:
+
+- **Python.** It uses the system's `/usr/bin/python3` (3.9 or later). For notifications and
+  sharing it uses the system's own `cryptography` package when there is one (Ubuntu ships
+  `python3-cryptography`); otherwise it tries pip, and if that is missing too it says which
+  package to install.
+- **Starting it.** A systemd user service, `mtplx-homebase`, keeps it running
+  (`systemctl --user status mtplx-homebase`). Its log is `~/.mtplx/logs/homebase.log`.
+- **After a restart** it starts before anyone logs in, if systemd's "linger" is on for your
+  account. The installer turns it on, which may ask for your password
+  (`sudo loginctl enable-linger $USER`); without it, the home base starts once you log in.
+- **Tailscale.** On Linux only root may change `tailscale serve` until your account is
+  Tailscale's operator. The installer offers `sudo tailscale set --operator=$USER` when
+  that is needed (the client installer sets it when it logs Tailscale in).
+- **Power.** It checks GNOME's setting for sleeping when plugged in (Settings → Power →
+  Automatic Suspend). On a laptop, closing the lid suspends it even when plugged in; the
+  installer checks that too and prints the fix: a file
+  `/etc/systemd/logind.conf.d/10-lid-on-power.conf` with `[Login]` and
+  `HandleLidSwitchExternalPower=ignore`, then `sudo systemctl kill -s HUP systemd-logind`
+  (logind rereads it; no restart, no logout). On battery it still suspends. Starting again
+  after a power cut is a BIOS/UEFI setting.
+- **Privacy.** `~/.mtplx` is limited to your account. Linux can encrypt the disk (LUKS) only
+  when it is installed; the installer says whether yours is.
+- **No downloads needed.** A fresh Ubuntu has no `curl`; the installer doesn't need it.
+- **Schedules only in the home base.** There is no `--laptop` level on Linux.
+- **The browser** for the agent works when Node.js and Google Chrome are installed (not yet
+  tried on Linux).
 
 ### A Windows PC as your home base
 

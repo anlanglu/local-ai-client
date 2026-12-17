@@ -97,9 +97,10 @@ sh = once(sh, "#   6. Verifies the connection to the host\n",
           "#   6. Verifies the connection to the host\n"
           "#\n"
           "# It also installs the mtplx-memory plugin, off until you run /memory on in OpenCode:\n"
-          "# it remembers what you ask it to, in ~/.mtplx/memory on this Mac. A home base (memory,\n"
+          "# it remembers what you ask it to, in ~/.mtplx/memory on this computer. A home base (memory,\n"
           "# chats and schedules shared by all your devices) is a separate setup on one always-on\n"
-          "# Mac: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the client repo.\n")
+          "# Mac or Linux computer: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the\n"
+          "# client repo.\n")
 sh = between(sh, "cat > \"$IMAGE_PLUGIN_DIR/index.js\" <<'MTPLX_IMG_INDEX'\n", "\nMTPLX_IMG_INDEX\n", img)
 sh = between(sh, "cat > \"$PLUGIN_DIR/resumable.js\" <<'MTPLX_PLUGIN_RESUMABLE'\n",
              "\nMTPLX_PLUGIN_RESUMABLE\n", resum)

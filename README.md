@@ -5,11 +5,11 @@ at the shared MTPLX model router on the host MacBook. There are two installers:
 
 | File | Platform |
 |---|---|
-| `mtplx-client-install.sh` | macOS only (the script exits on other systems) |
+| `mtplx-client-install.sh` | macOS and Linux (Linux: tested on Ubuntu 26.04 without Tailscale, `--skip-tailscale`; it installs `curl` and Tailscale with `sudo`) |
 | `mtplx-client-install.ps1` | Windows |
 
 The optional home base (memory, chats and schedules on one always-on computer of yours) has
-its own installers: `mtplx-homebase-install.sh` (macOS) and `mtplx-homebase-install.ps1`
+its own installers: `mtplx-homebase-install.sh` (macOS and Linux) and `mtplx-homebase-install.ps1`
 (Windows). See [MEMORY_AND_SCHEDULES.md](MEMORY_AND_SCHEDULES.md).
 
 ## What you get
