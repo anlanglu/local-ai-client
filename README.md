@@ -25,6 +25,7 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 | `mtplx-qwen48` | Qwen4 35B-A3B 8-bit (the default) | every key |
 | `mtplx-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
 | `mtplx-gemma4u` | Gemma 4 26B-A4B Uncensored (full precision) | restricted |
+| `mtplx-gemma4` | Gemma 4 31B (dense, full precision) | unrestricted |
 | `mtplx-inkling` | Inkling 2 Mini | every key |
 
 The 6-bit `mtplx-qwen4` and `mtplx-qwen4ou` were retired on 2026-12-14. Re-run the
