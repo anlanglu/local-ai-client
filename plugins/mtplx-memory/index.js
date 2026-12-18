@@ -482,17 +482,22 @@ export default Plugin.define({
               return {
                 content: r.busy
                   ? "Not saved: memory was being changed elsewhere at the same moment. Try once more."
-                  : `Not saved: ${r.full === "profile" ? "the profile" : `the note "${r.full}"`} is full${howFull}. ` +
-                    "Make room: save again with `replaces` set to words from an out-of-date line, or remove old " +
-                    "lines with memory_forget first" + (r.full === "profile" ? ", or save it in a project note." : "."),
+                  // the home base tidies a full note itself (with a model on the host); if that failed, or the
+                  // memory is on this computer, the agent tidies it now: it can, in this same turn
+                  : `Not saved: ${r.full === "profile" ? "the profile" : `the note "${r.full}"`} is full${howFull}` +
+                    (r.tidy_error ? ` and tidying it automatically didn't work (${r.tidy_error})` : "") + ". Tidy it now, " +
+                    "without asking: read it with memory_search, then save the new version with `replaces` set to " +
+                    "words from out-of-date lines, or remove old or repeated lines with memory_forget, and save again" +
+                    (r.full === "profile" ? " (or save it in a project note)." : "."),
               };
             }
             const n = (r.replaced || []).length;
             const swapped = n ? ` It replaced ${n} older line${n > 1 ? "s" : ""}: ${r.replaced.map((l) => l.replace(/^-\s*/, "")).join(" | ")}.` : "";
+            const tidied = r.tidied ? ` The note was full, so it was tidied first (${r.tidied.size} to ${r.tidied.to} characters).` : "";
             if (r.already && !n) return { content: `That is already saved in ${r.where}; nothing changed.` };
             return {
               content:
-                `Saved to ${r.where}.${swapped} Tell the user in one short line what you saved (they can ask you to ` +
+                `Saved to ${r.where}.${swapped}${tidied} Tell the user in one short line what you saved (they can ask you to ` +
                 "forget it). It applies from the next conversation.",
             };
           }),

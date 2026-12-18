@@ -770,11 +770,22 @@ see "A Windows PC as your home base" above.
   that already says the new version; words under 3 letters (2 CJK) replace nothing. Undo takes the
   new line out and puts the old ones back. Why: an agent saved a new copy of a running list of
   positions each day until its note passed 4,000 characters, and the newest copy wasn't saved.
-- A save that doesn't fit answers `full` with `size` and `max` and changes nothing. The page says
-  how full the note is ("Ask to tidy it up"), and the next agent task's transcript ends each earlier
-  reply with what its memory tags came to (`(memory: … NOT saved to the note "…": it is full …)`,
-  `memNote` / `mem_note`), so the agent can make room. Plain chat keeps its tags in the history but
-  isn't told the outcome.
+- **A full note is tidied, then the save goes in** (owner, 2026-12-18: "auto clean up and compaction,
+  instead of just hard failure"). The home base (`mem_tidy`, for `/api/memory/save` and Everything)
+  asks a model on the host (the chat's model, else the default; a streamed chat with
+  `x-mtplx-resume`, so it isn't background work) to rewrite the note's lines shorter: keep what is
+  still true, keep only the newest of repeated lists, drop what the new fact makes out of date, add
+  nothing, at most 60% of the limit. Only `- ` lines are kept; empty, too long (asked once more for
+  half), a secret, or not shorter fails. The model call runs outside the memory lock; if the note
+  changed meanwhile it starts over (twice). The answer has `tidied` {before, size, to}; Undo puts
+  `before` back whole. `tidy: false` skips it. Browser-only memory does the same from the page
+  (`memTidySave`, a chat job), with the same words. The plugin: with a home base the home base
+  tidies; with memory on the computer the tool result tells the agent to tidy it in the same turn.
+- If tidying fails, the answer is `full` with `size`, `max` and `tidy_error`, and nothing changes.
+  The page says how full and why, with **Retry** (also on any memory change that failed, e.g. the
+  home base out of reach; `memRetry` runs the same change again). The next agent task's transcript
+  ends each earlier reply with what its memory tags came to (`(memory: … NOT saved …)`,
+  `memNote` / `mem_note`). Plain chat keeps its tags in the history but isn't told the outcome.
 - A chat keeps its memory text word for word. Text from before `replaces=` (no `v: 2`) gets the
   current saving instructions in place of its old ones: the page does it once at the next send and
   stores it (`memRenew`); the home base does it on the fly for English text (`mem_text`).

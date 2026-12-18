@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-18-1430"
+HOMEBASE_INSTALLER_VERSION="2026-12-18-1445"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -1283,10 +1283,109 @@ def replace_lines(text: str, fact: str, replaces: str) -> tuple:
     return "\n".join(keep).strip(), gone
 
 
-def memory_save(fact: str, note: str = "", replaces: str = "") -> dict:
+MEM_TIDY_SHARE = 0.6        # a tidied note fills at most this share of its limit, so the next saves fit too
+MEM_TIDY_WAIT = 600
+MEM_TIDY_RULES = (
+    "You tidy one of a person's saved memory notes so that a new fact fits. Rewrite the note's lines, shorter. "
+    "Keep every fact that is still true and lasting: rules, decisions, names, numbers and dates. Where the note "
+    "has several versions of the same thing (a list or a status saved again and again), keep only the newest "
+    "(lines are oldest first); drop lines the new fact makes out of date; merge lines that say the same thing; "
+    "shorten the wording. Never add anything that is not in the note. Don't include the new fact: it is added "
+    "after your lines. Answer with only the lines, each starting with \"- \", %d characters at most in all.")
+
+
+def mem_tidy_ask(title: str, text: str, fact: str, budget: int) -> list:
+    """The request that tidies a full note (the chat page's memTidy sends the same words)."""
+    return [{"role": "system", "content": MEM_TIDY_RULES % budget},
+            {"role": "user", "content": "%s (oldest lines first):\n%s\n\nThe new fact being saved:\n- %s"
+             % ("Their profile" if title is None else 'The note "%s"' % title, text.strip(), fact)}]
+
+
+def mem_tidy_lines(answer: str, room: int) -> str:
+    """The tidied lines from a model's answer, or Fail: only "- " lines, not empty, within `room`."""
+    lines = [l.strip() for l in re.sub(r"```\w*", "", str(answer or "")).split("\n") if l.strip()]
+    lines = [re.sub(r"\s+", " ", l) for l in lines if l.startswith("- ") and len(l) > 2]
+    out = "\n".join(lines)
+    if not out:
+        raise Fail("the tidied version came back empty")
+    if SECRET.search(out):
+        raise Fail("the tidied version had something that looks like a secret")
+    if len(out) > room:
+        raise Fail("the tidied version was still too long (%d characters, room for %d)" % (len(out), room))
+    return out
+
+
+def mem_tidy(title, text: str, fact: str, limit: int, model: str = "") -> str:
+    """A shorter version of a full note (title None: the profile) with room for `fact`, written by a model on
+    the host (owner, 2026-12-18: "when the note would be too big, it should have an auto clean up and
+    compaction, instead of just hard failure"). Lines it drops are lost unless the person presses Undo, which
+    puts the whole note back. Fail when it can't."""
+    room = limit - len("\n- " + fact)
+    if room < 200:
+        raise Fail("the new fact alone nearly fills the %s" % ("profile" if title is None else "note"))
+    base, key = credentials()
+    model = pick_model(base, key, "", model)
+    budget = max(200, min(room, int(limit * MEM_TIDY_SHARE) - len(fact) - 3))
+    why = ""
+    for target in (budget, max(200, budget // 2)):          # once more, asking for half, if it ran long
+        r = live_chat(base, key, model, mem_tidy_ask(title, text, fact, target), "memory-tidy",
+                      now() + MEM_TIDY_WAIT, max_tokens=6000)
+        try:
+            out = mem_tidy_lines(r.get("content"), room)
+        except Fail as e:
+            why = str(e)
+            if "too long" in why:
+                continue
+            raise
+        if len(out) >= len(text.strip()):
+            raise Fail("the tidied version wasn't any shorter")
+        return out
+    raise Fail(why)
+
+
+def _mem_add(fact: str, note: str, replaces: str):
+    """Under the memory lock: add `fact` if it fits. Returns (answer, None), or, when it doesn't fit,
+    (the "full" answer, what to tidy) with what to tidy = (title or None, text now, text after replaces,
+    lines replaced, limit, slug)."""
+    if not note:
+        cur = read_profile()
+        rest, gone = replace_lines(cur, fact, replaces)
+        out = {"ok": True, "where": "your profile"}
+        if gone:
+            out["replaced"] = gone
+        if has_fact(rest, fact):
+            if gone:
+                pwrite(me().profile, rest + "\n" if rest else "")
+            return dict(out, already=True), None
+        nxt = (rest + "\n" if rest else "") + "- " + fact
+        if len(nxt) > PROFILE_MAX:
+            return {"ok": False, "full": "profile", "size": len(cur), "max": PROFILE_MAX}, \
+                (None, cur, rest, gone, PROFILE_MAX, "")
+        pwrite(me().profile, nxt + "\n")
+        return out, None
+    n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
+    rest, gone = replace_lines(n["text"], fact, replaces)
+    out = {"ok": True, "where": 'the note "%s"' % n["title"]}
+    if gone:
+        out["replaced"] = gone
+    if has_fact(rest, fact):
+        if gone:
+            note_write(n["slug"], note_file(dict(n, text=rest)))
+        return dict(out, already=True), None
+    text = (rest + "\n" if rest else "") + "- " + fact
+    if len(text) > NOTE_MAX:
+        return {"ok": False, "full": n["title"], "size": len(n["text"]), "max": NOTE_MAX}, \
+            (n["title"], n["text"], rest, gone, NOTE_MAX, n["slug"])
+    note_write(n["slug"], note_file(dict(n, text=text)))
+    return out, None
+
+
+def memory_save(fact: str, note: str = "", replaces: str = "", tidy: bool = True, model: str = "") -> dict:
     """Adds `- fact` to the profile, or to `note`. With `replaces`, the lines it updates go in the same
-    step (Undo puts them back: they come back in `replaced`). A save that does not fit answers `full`
-    with how much is there (`size`) and the limit (`max`), and changes nothing."""
+    step (they come back in `replaced`, for Undo). When it doesn't fit, a model tidies the note first
+    (`tidied`: {before, size, to}; Undo puts `before` back), unless `tidy` is off; if that fails too, the
+    answer is `full` with how much is there (`size`), the limit (`max`) and why (`tidy_error`), and
+    nothing changes."""
     fact = re.sub(r"\s+", " ", str(fact or "")).strip()
     if not fact:
         raise Fail("nothing to save")
@@ -1294,36 +1393,32 @@ def memory_save(fact: str, note: str = "", replaces: str = "") -> dict:
         raise Fail("that is longer than %d characters, more than any note holds" % NOTE_MAX)
     if SECRET.search(fact):
         raise Fail("memory never keeps passwords, keys or other secrets")
-    with Locked(me().profile):
-        if not note:
-            cur = read_profile()
-            rest, gone = replace_lines(cur, fact, replaces)
-            out = {"ok": True, "where": "your profile"}
-            if gone:
-                out["replaced"] = gone
-            if has_fact(rest, fact):
-                if gone:
-                    pwrite(me().profile, rest + "\n" if rest else "")
-                return dict(out, already=True)
-            nxt = (rest + "\n" if rest else "") + "- " + fact
-            if len(nxt) > PROFILE_MAX:
-                return {"ok": False, "full": "profile", "size": len(cur), "max": PROFILE_MAX}
-            pwrite(me().profile, nxt + "\n")
-            return out
-        n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
-        rest, gone = replace_lines(n["text"], fact, replaces)
-        out = {"ok": True, "where": 'the note "%s"' % n["title"]}
+    r = {}
+    for _ in range(2):              # once more if the note changed while it was being tidied
+        with Locked(me().profile):
+            r, full = _mem_add(fact, note, replaces)
+        if full is None or not tidy:
+            return r
+        title, cur, rest, gone, limit, slug = full
+        try:
+            short = mem_tidy(title, rest, fact, limit, model)
+        except Fail as e:
+            return dict(r, tidy_error=str(e))
+        with Locked(me().profile):
+            now_text = read_profile() if title is None else (find_note(list_notes(), note) or {}).get("text", "")
+            if now_text != cur:
+                continue
+            text = short + "\n- " + fact
+            if title is None:
+                pwrite(me().profile, text + "\n")
+            else:
+                note_write(slug, note_file({"title": title, "text": text}))
+        out = {"ok": True, "where": "your profile" if title is None else 'the note "%s"' % title,
+               "tidied": {"before": cur, "size": len(cur), "to": len(text)}}
         if gone:
             out["replaced"] = gone
-        if has_fact(rest, fact):
-            if gone:
-                note_write(n["slug"], note_file(dict(n, text=rest)))
-            return dict(out, already=True)
-        text = (rest + "\n" if rest else "") + "- " + fact
-        if len(text) > NOTE_MAX:
-            return {"ok": False, "full": n["title"], "size": len(n["text"]), "max": NOTE_MAX}
-        note_write(n["slug"], note_file(dict(n, text=text)))
         return out
+    return dict(r, tidy_error="the note kept changing while it was being tidied")
 
 
 def memory_forget(match: str, note: str = "") -> dict:
@@ -2825,12 +2920,14 @@ def mem_note(m: dict) -> str:
         elif o.get("op") == "remember":
             if o.get("full"):
                 size = " (%s of %s characters)" % (o["size"], o["max"]) if o.get("size") is not None else ""
-                parts.append("NOT saved to %s: it is full%s. To make room, save the new version with replaces=\"...\" "
-                             "or forget its out-of-date lines" % (where, size))
+                parts.append("NOT saved to %s: it is full%s%s. To make room, save the new version with replaces=\"...\" "
+                             "or forget its out-of-date lines" % (where, size, " and tidying it failed" if o.get("tidy_error") else ""))
             elif o.get("done"):
                 n = len(o.get("replaced") or [])
+                td = o.get("tidied") if isinstance(o.get("tidied"), dict) else None
                 parts.append(("already in %s" if o.get("already") else "saved to %s") % where
-                             + (", replacing %d older line%s" % (n, "" if n == 1 else "s") if n else ""))
+                             + (", replacing %d older line%s" % (n, "" if n == 1 else "s") if n else "")
+                             + (" after tidying it to make room (%s to %s characters)" % (td.get("size"), td.get("to")) if td else ""))
         elif o.get("done"):
             parts.append("deleted the note \"%s\"" % o["deleted"] if o.get("deleted")
                          else "removed %d line%s from %s" % (o.get("removed") or 0, "" if o.get("removed") == 1 else "s", where)
@@ -2997,7 +3094,7 @@ def strip_tags(s: str) -> str:
     return s.rstrip()
 
 
-def mem_apply(content: str) -> list:
+def mem_apply(content: str, model: str = "") -> list:
     ops, saves, forgets = [], 0, 0
     for t in real_tags(content or "", MEM_TAG_RE):
         op, text = t.group(1).lower(), re.sub(r"\s+", " ", t.group(3)).strip()
@@ -3017,17 +3114,17 @@ def mem_apply(content: str) -> list:
     for o in ops:
         try:
             if o["op"] == "remember":
-                r = memory_save(o["text"], o["note"], o.get("replaces", ""))
+                r = memory_save(o["text"], o["note"], o.get("replaces", ""), True, model)
                 if r.get("ok"):
                     o["done"] = True
-                    if r.get("already"):
-                        o["already"] = True
-                    if r.get("replaced"):
-                        o["replaced"] = r["replaced"]
+                    for k in ("already", "replaced", "tidied"):
+                        if r.get(k):
+                            o[k] = r[k]
                 else:
                     o["full"] = r.get("full") or "profile"
-                    if r.get("size") is not None:
-                        o["size"], o["max"] = r["size"], r.get("max")
+                    for k in ("size", "max", "tidy_error"):
+                        if r.get(k) is not None:
+                            o[k] = r[k]
             else:
                 r = memory_forget(o["text"], o["note"])
                 o["done"], o["removed"] = True, r.get("removed") or 0
@@ -3472,7 +3569,7 @@ class Asks:
             reply["agent"] = r["agent"]
         if r.get("finish") == "length":
             reply["finish"] = "length"
-        ops = mem_apply(r["content"]) if r.get("memory") else []
+        ops = mem_apply(r["content"], r.get("model") or "") if r.get("memory") else []
         filed = None
         if target:
             ask = {"id": uuid.uuid4().hex, "role": "user", "content": a["text"], "images": [],
@@ -6319,7 +6416,8 @@ def make_handler(home: Home):
             if p == ["save"] and method == "POST":
                 b = self.body()
                 try:
-                    return self.send(200, memory_save(b.get("fact", ""), b.get("note", ""), b.get("replaces", "")))
+                    return self.send(200, memory_save(b.get("fact", ""), b.get("note", ""), b.get("replaces", ""),
+                                                      b.get("tidy") is not False, str(b.get("model") or "")))
                 except Fail as e:
                     return self.send(400, {"ok": False, "error": str(e)})
             if p == ["forget"] and method == "POST":
@@ -7433,6 +7531,47 @@ def selftest() -> int:
         ok(mem_text(old).endswith(MEM_HOWTO) and mem_text(old).startswith("Their saved note")
            and mem_text(dict(old, v=2)) == old["text"] and mem_text(dict(old, save=False)) == old["text"],
            "an older chat's saving instructions are brought up to date, once, and only where it saves")
+        # --- a full note is tidied by a model, then the save goes in (owner, 2026-12-18: "auto clean up and
+        # compaction, instead of just hard failure")
+        old_text = "\n".join("- Open list v%d: NVDA, T, GME %s" % (i, "z" * 380) for i in range(10))
+        note_write("trades", note_file({"title": "Trades", "text": old_text}))
+        seen["job_answer"] = "Here you go:\n- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\nThat's all."
+        n_jobs = len(seen["jobs"])
+        r = memory_save("Open: MU 700p", "Trades", "", True, "mtplx-qwen4-35b-a3b-8bit")
+        t = find_note(list_notes(), "Trades")["text"]
+        ask = seen["jobs"][-1][0] if len(seen["jobs"]) > n_jobs else {}
+        ok(r["ok"] and r["tidied"]["before"] == old_text and r["tidied"]["size"] == len(old_text)
+           and t == "- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\n- Open: MU 700p" and r["tidied"]["to"] == len(t),
+           "a full note is tidied (only its '- ' lines kept), then the fact is added; the old text comes back for Undo")
+        ok(ask.get("model") == "mtplx-qwen4-35b-a3b-8bit" and ask["messages"][0]["content"].startswith("You tidy one of")
+           and 'The note "Trades" (oldest lines first)' in ask["messages"][1]["content"]
+           and "- Open: MU 700p" in ask["messages"][1]["content"], "the tidy request: the rules, the note, the new fact, the model asked")
+        note_write("trades", note_file({"title": "Trades", "text": old_text}))
+        n_jobs = len(seen["jobs"])
+        r = memory_save("Open: MU 700p", "Trades", "", False)
+        ok(r["full"] == "Trades" and len(seen["jobs"]) == n_jobs and find_note(list_notes(), "Trades")["text"] == old_text,
+           "tidy off: full, nothing asked, nothing changed")
+        seen["job_answer"] = "Sorry, I can't do that."
+        r = memory_save("Open: MU 700p", "Trades")
+        ok(r["full"] == "Trades" and "empty" in r["tidy_error"] and find_note(list_notes(), "Trades")["text"] == old_text,
+           "an answer without lines: full, with why, and the note is untouched")
+        seen["job_answer"] = "- " + "w" * 3990
+        n_jobs = len(seen["jobs"])
+        r = memory_save("Open: MU 700p", "Trades")
+        ok(r["full"] == "Trades" and "too long" in r["tidy_error"] and len(seen["jobs"]) == n_jobs + 2,
+           "an answer that runs long is asked once more for half, then gives up")
+        seen["job_answer"] = "- key: mtr_abcdefghijklmnop"
+        ok("secret" in memory_save("Open: MU 700p", "Trades").get("tidy_error", ""), "a tidied note with a secret is refused")
+        seen["job_answer"] = "- Exit rule: TP 1.5x"
+        ops = mem_apply('<remember note="Trades">Open: MU 700p</remember>', "mtplx-qwen4-35b-a3b-8bit")
+        ok(ops[0]["done"] and ops[0]["tidied"]["size"] == len(old_text)
+           and "after tidying it to make room (%d to " % len(old_text) in mem_note({"memOps": ops}),
+           "tags: a tidied save says so, in the op and in the transcript")
+        PROFILE.write_text("- " + "y" * 1590 + "\n")
+        seen["job_answer"] = "- Likes y"
+        r = memory_save("Lives in Seattle")
+        ok(r["ok"] and r["tidied"] and read_profile() == "- Likes y\n- Lives in Seattle", "the profile is tidied the same way")
+        seen.pop("job_answer", None)
         memory_forget("", "Trades")
         PROFILE.write_text("- Prefers short answers\n")
 
