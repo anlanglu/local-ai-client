@@ -764,3 +764,17 @@ see "A Windows PC as your home base" above.
   `<remember>fact</remember>` (or `note="…"`) or `<forget>words</forget>`. The page hides
   the tags, applies them once when the reply finishes on the device that sent it, and shows
   each with Undo. Scheduled tasks get the memory but no saving instructions.
+- **Updating a saved fact** (2026-12-18): `<remember note="…" replaces="words">new version</remember>`
+  (the plugin: `memory_save` with `replaces`; the home base: `/api/memory/save` with `replaces`).
+  Every line in that note (or the profile) holding those words goes in the same step, except one
+  that already says the new version; words under 3 letters (2 CJK) replace nothing. Undo takes the
+  new line out and puts the old ones back. Why: an agent saved a new copy of a running list of
+  positions each day until its note passed 4,000 characters, and the newest copy wasn't saved.
+- A save that doesn't fit answers `full` with `size` and `max` and changes nothing. The page says
+  how full the note is ("Ask to tidy it up"), and the next agent task's transcript ends each earlier
+  reply with what its memory tags came to (`(memory: … NOT saved to the note "…": it is full …)`,
+  `memNote` / `mem_note`), so the agent can make room. Plain chat keeps its tags in the history but
+  isn't told the outcome.
+- A chat keeps its memory text word for word. Text from before `replaces=` (no `v: 2`) gets the
+  current saving instructions in place of its old ones: the page does it once at the next send and
+  stores it (`memRenew`); the home base does it on the fly for English text (`mem_text`).

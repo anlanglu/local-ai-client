@@ -1004,7 +1004,29 @@ def has_fact(text: str, fact: str) -> bool:
     return any(re.sub(r"\s+", " ", l).strip().lower() == want for l in str(text or "").split("\n"))
 
 
-def memory_save(fact: str, note: str = "") -> dict:
+def replace_lines(text: str, fact: str, replaces: str) -> tuple:
+    """`text` without the lines a new version of a fact takes the place of: each line containing the words
+    `replaces` (ignoring case), except one that already says `fact`. Returns (what is left, the lines that
+    went). Words shorter than forget's minimum replace nothing (owner, 2026-12-18: an agent saved a new copy
+    of a running list every day until the note was full)."""
+    r = re.sub(r"\s+", " ", str(replaces or "")).strip().lower()
+    if len(r) < (2 if CJK.search(r) else 3):
+        return text, []
+    want = ("- " + fact).lower()
+    keep, gone = [], []
+    for line in str(text or "").split("\n"):
+        norm = re.sub(r"\s+", " ", line).strip().lower()
+        if r in re.sub(r"\s+", " ", line).lower() and norm != want:
+            gone.append(line)
+        else:
+            keep.append(line)
+    return "\n".join(keep).strip(), gone
+
+
+def memory_save(fact: str, note: str = "", replaces: str = "") -> dict:
+    """Adds `- fact` to the profile, or to `note`. With `replaces`, the lines it updates go in the same
+    step (Undo puts them back: they come back in `replaced`). A save that does not fit answers `full`
+    with how much is there (`size`) and the limit (`max`), and changes nothing."""
     fact = re.sub(r"\s+", " ", str(fact or "")).strip()
     if not fact:
         raise Fail("nothing to save")
@@ -1015,21 +1037,33 @@ def memory_save(fact: str, note: str = "") -> dict:
     with Locked(me().profile):
         if not note:
             cur = read_profile()
-            if has_fact(cur, fact):
-                return {"ok": True, "where": "your profile", "already": True}
-            nxt = (cur + "\n" if cur else "") + "- " + fact
+            rest, gone = replace_lines(cur, fact, replaces)
+            out = {"ok": True, "where": "your profile"}
+            if gone:
+                out["replaced"] = gone
+            if has_fact(rest, fact):
+                if gone:
+                    pwrite(me().profile, rest + "\n" if rest else "")
+                return dict(out, already=True)
+            nxt = (rest + "\n" if rest else "") + "- " + fact
             if len(nxt) > PROFILE_MAX:
-                return {"ok": False, "full": "profile"}
+                return {"ok": False, "full": "profile", "size": len(cur), "max": PROFILE_MAX}
             pwrite(me().profile, nxt + "\n")
-            return {"ok": True, "where": "your profile"}
+            return out
         n = find_note(list_notes(), note) or {"slug": slugify(note), "title": note.strip()[:80], "text": ""}
-        if has_fact(n["text"], fact):
-            return {"ok": True, "where": 'the note "%s"' % n["title"], "already": True}
-        text = (n["text"] + "\n" if n["text"] else "") + "- " + fact
+        rest, gone = replace_lines(n["text"], fact, replaces)
+        out = {"ok": True, "where": 'the note "%s"' % n["title"]}
+        if gone:
+            out["replaced"] = gone
+        if has_fact(rest, fact):
+            if gone:
+                note_write(n["slug"], note_file(dict(n, text=rest)))
+            return dict(out, already=True)
+        text = (rest + "\n" if rest else "") + "- " + fact
         if len(text) > NOTE_MAX:
-            return {"ok": False, "full": n["title"]}
+            return {"ok": False, "full": n["title"], "size": len(n["text"]), "max": NOTE_MAX}
         note_write(n["slug"], note_file(dict(n, text=text)))
-        return {"ok": True, "where": 'the note "%s"' % n["title"]}
+        return out
 
 
 def memory_forget(match: str, note: str = "") -> dict:
@@ -2341,7 +2375,9 @@ ASK_FILES_MAX = 500                 # files an agent may send with a request, as
 ASK_FILES_BYTES = 20 << 20
 QUEUE_NOTICE_RE = re.compile(r"\[mtplx\] Queued for [^\n]*?once it is admitted\.\s*")
 SCHED_TAG_RE = re.compile(r"<(schedule|unschedule)\b([^>]*)>([\s\S]*?)</\1\s*>", re.I)
-MEM_TAG_RE = re.compile(r"<(remember|forget)(?:\s+note\s*=\s*[\"“]([^\"”]*)[\"”])?\s*>([\s\S]*?)</\1\s*>", re.I)
+MEM_TAG_RE = re.compile(r"<(remember|forget)((?:\s+(?:note|replaces)\s*=\s*[\"“][^\"”]*[\"”])*)\s*>([\s\S]*?)</\1\s*>",
+                        re.I)
+MEM_ATTR_RE = re.compile(r"(note|replaces)\s*=\s*[\"“]([^\"”]*)[\"”]", re.I)
 TAGS_ONLY_RE = re.compile(r"(?:\s*<(remember|forget|schedule|unschedule)\b[^>]*>[\s\S]*?</\1\s*>)*\s*", re.I)
 CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|`[^`\n]*`")
 MEM_HOWTO = (
@@ -2350,7 +2386,10 @@ MEM_HOWTO = (
     "one of their projects. Save when they ask you to remember something, and also on your own when you learn "
     "something lasting: who they are (work, where they live, languages), how they want you to answer, or an ongoing "
     "project and its key decisions. Do not save one-off requests, guesses or things already saved; never passwords, "
-    "keys or other secrets. At most 2 per reply, each one short. When they ask you to forget something, end your "
+    "keys or other secrets. At most 2 per reply, each one short. When something you saved has changed (a plan, a "
+    "status, a list), don't add another copy: save the new version with replaces=\"words from the old line\", like "
+    "<remember note=\"Garden\" replaces=\"bed 2\">Tomatoes moved to bed 3</remember>, and it takes the old line's "
+    "place. A note holds 4,000 characters, the profile 1,600. When they ask you to forget something, end your "
     "reply with <forget>words from that fact</forget> (add note=\"...\" for a project note). The page hides these "
     "tags, shows the person what was saved or removed, and lets them undo it, so do not write the tags anywhere else "
     "or explain them. Saved facts apply from their next chat.")
@@ -2510,6 +2549,35 @@ def user_text(m: dict) -> str:
     return c
 
 
+def mem_note(m: dict) -> str:
+    """What an earlier reply's memory tags came to, so a save that did not happen (a full note) is plain to
+    the next reply, which can make room (owner, 2026-12-18). The chat page's memNote says the same."""
+    ops = [o for o in m.get("memOps") or [] if isinstance(o, dict)]
+    if not ops:
+        return ""
+    parts = []
+    for o in ops:
+        where = 'the note "%s"' % o["note"] if o.get("note") else "the profile"
+        if o.get("undone"):
+            parts.append("a change to %s, undone by the person" % where)
+        elif o.get("error"):
+            parts.append("a change to %s failed" % where)
+        elif o.get("op") == "remember":
+            if o.get("full"):
+                size = " (%s of %s characters)" % (o["size"], o["max"]) if o.get("size") is not None else ""
+                parts.append("NOT saved to %s: it is full%s. To make room, save the new version with replaces=\"...\" "
+                             "or forget its out-of-date lines" % (where, size))
+            elif o.get("done"):
+                n = len(o.get("replaced") or [])
+                parts.append(("already in %s" if o.get("already") else "saved to %s") % where
+                             + (", replacing %d older line%s" % (n, "" if n == 1 else "s") if n else ""))
+        elif o.get("done"):
+            parts.append("deleted the note \"%s\"" % o["deleted"] if o.get("deleted")
+                         else "removed %d line%s from %s" % (o.get("removed") or 0, "" if o.get("removed") == 1 else "s", where)
+                         if o.get("removed") else "nothing in %s matched a forget" % where)
+    return "\n(memory: " + "; ".join(parts) + ")" if parts else ""
+
+
 def sched_note(m: dict) -> str:
     ops = [o for o in m.get("schedOps") or [] if isinstance(o, dict)]
     if not ops:
@@ -2544,11 +2612,26 @@ def chat_history(conv: dict) -> list:
     return keep
 
 
+MEM_HOWTO_START = "You can save short facts about this person"
+
+
+def mem_text(mem: dict) -> str:
+    """A chat's memory text. It is kept word for word for the whole chat, so one from before replaces=
+    (memory text v2, 2026-12-18) gets the current saving instructions in place of its old ones. The chat
+    page does the same, once, and stores it; Chinese ones are left to the page."""
+    t = str(mem.get("text") or "")
+    if mem.get("save") and mem.get("v") != 2:
+        i = t.find(MEM_HOWTO_START)
+        if i >= 0:
+            t = t[:i] + MEM_HOWTO
+    return t
+
+
 def chat_system(conv: dict, summary: bool) -> str:
     parts = []
     mem, sc = conv.get("memory"), conv.get("sched")
     if isinstance(mem, dict) and mem.get("text"):
-        parts.append(mem["text"])
+        parts.append(mem_text(mem))
     if isinstance(sc, dict) and sc.get("text"):
         parts.append(sc["text"])
     if str(conv.get("system") or "").strip():
@@ -2576,7 +2659,7 @@ def agent_task_text(conv: dict, text: str, via: str) -> str:
                     if isinstance(f, dict) and f.get("new") is not False]
             made = "\n(files you made: %s)" % ", ".join(mine) if mine else ""
             lines.append("[assistant: you, earlier]\n" + SCHED_TAG_RE.sub("", clean_reply(m["content"])).strip()
-                         + made + sched_note(m))
+                         + made + sched_note(m) + mem_note(m))
     transcript = "\n\n".join(lines)
     if len(transcript) > TRANSCRIPT_CHARS:
         transcript = "…" + transcript[-TRANSCRIPT_CHARS:]
@@ -2658,11 +2741,15 @@ def mem_apply(content: str) -> list:
     ops, saves, forgets = [], 0, 0
     for t in real_tags(content or "", MEM_TAG_RE):
         op, text = t.group(1).lower(), re.sub(r"\s+", " ", t.group(3)).strip()
-        note = re.sub(r"\s+", " ", t.group(2) or "").strip()[:80]
+        attrs = {k.lower(): re.sub(r"\s+", " ", v).strip() for k, v in MEM_ATTR_RE.findall(t.group(2) or "")}
+        note = attrs.get("note", "")[:80]
         if op == "remember" and text:
             saves += 1
             if saves <= 2:
-                ops.append({"op": op, "text": text, "note": note})
+                o = {"op": op, "text": text, "note": note}
+                if attrs.get("replaces"):
+                    o["replaces"] = attrs["replaces"][:200]
+                ops.append(o)
         if op == "forget" and (text or note):
             forgets += 1
             if forgets <= 2:
@@ -2670,13 +2757,17 @@ def mem_apply(content: str) -> list:
     for o in ops:
         try:
             if o["op"] == "remember":
-                r = memory_save(o["text"], o["note"])
+                r = memory_save(o["text"], o["note"], o.get("replaces", ""))
                 if r.get("ok"):
                     o["done"] = True
                     if r.get("already"):
                         o["already"] = True
+                    if r.get("replaced"):
+                        o["replaced"] = r["replaced"]
                 else:
                     o["full"] = r.get("full") or "profile"
+                    if r.get("size") is not None:
+                        o["size"], o["max"] = r["size"], r.get("max")
             else:
                 r = memory_forget(o["text"], o["note"])
                 o["done"], o["removed"] = True, r.get("removed") or 0
@@ -5968,7 +6059,7 @@ def make_handler(home: Home):
             if p == ["save"] and method == "POST":
                 b = self.body()
                 try:
-                    return self.send(200, memory_save(b.get("fact", ""), b.get("note", "")))
+                    return self.send(200, memory_save(b.get("fact", ""), b.get("note", ""), b.get("replaces", "")))
                 except Fail as e:
                     return self.send(400, {"ok": False, "error": str(e)})
             if p == ["forget"] and method == "POST":
@@ -7033,6 +7124,58 @@ def selftest() -> int:
         blk = memory_block(read_profile(), memory_search("garden beds", 3, 3))
         ok("Prefers short answers" in blk and 'note "Garden"' in blk, "memory block")
 
+        # --- replaces: a new version takes the old one's place (owner, 2026-12-18: a running list was saved
+        # again each day until the note was full, and the newest one wasn't saved)
+        memory_save("Open: NVDA 170c, T 23p", "Trades")
+        memory_save("Exit rule: TP 1.5x", "Trades")
+        r = memory_save("Open: NVDA 170c, MU 700p", "Trades", "Open:")
+        t = find_note(list_notes(), "Trades")["text"]
+        ok(r["ok"] and r["replaced"] == ["- Open: NVDA 170c, T 23p"] and t == "- Exit rule: TP 1.5x\n- Open: NVDA 170c, MU 700p",
+           "replaces: the old line goes, the new one is added, the rest stays")
+        r = memory_save("Open: NVDA 170c, MU 700p", "Trades", "open")
+        ok(r.get("already") and not r.get("replaced") and find_note(list_notes(), "Trades")["text"].count("Open:") == 1,
+           "replaces: the line that already says it stays")
+        r = memory_save("Exit rule: TP 2x", "Trades", "TP")
+        ok(r["ok"] and not r.get("replaced") and find_note(list_notes(), "Trades")["text"].count("Exit rule") == 2,
+           "replaces: words under 3 letters replace nothing")
+        r = memory_save("Exit rule: TP 1.5x, cut 0.5x", "Trades", "exit RULE")
+        ok(len(r["replaced"]) == 2 and find_note(list_notes(), "Trades")["text"].count("Exit rule") == 1,
+           "replaces: every line with the words goes, ignoring case")
+        note_write("trades", note_file({"title": "Trades", "text": "- Old list " + "z" * 3985}))
+        r = memory_save("Open: MU 700p", "Trades")
+        ok(r["full"] == "Trades" and r["size"] == len("- Old list " + "z" * 3985) and r["max"] == NOTE_MAX,
+           "a full note says how full")
+        r = memory_save("Open: MU 700p", "Trades", "old list")
+        ok(r["ok"] and r["replaced"] and find_note(list_notes(), "Trades")["text"] == "- Open: MU 700p",
+           "replaces makes room in a full note")
+        PROFILE.write_text("- Prefers short answers\n- Job: engineer at A\n")
+        ok(memory_save("Job: manager at B", "", "job:")["replaced"] == ["- Job: engineer at A"]
+           and read_profile() == "- Prefers short answers\n- Job: manager at B", "replaces in the profile")
+        ops = mem_apply('Done.\n<remember replaces="manager" note="Trades">Moved to C</remember>\n'
+                        '<remember note="Trades" replaces="Open: MU">Open: none</remember>')
+        t = find_note(list_notes(), "Trades")["text"]
+        ok(ops[0]["note"] == "Trades" and ops[0].get("replaces") == "manager" and not ops[0].get("replaced")
+           and ops[1]["replaced"] == ["- Open: MU 700p"] and t == "- Moved to C\n- Open: none",
+           "tags: replaces in either order, applied in the note named")
+        note_write("trades", note_file({"title": "Trades", "text": "z" * 3990}))
+        ops = mem_apply('<remember note="Trades">One more</remember>')
+        ok(ops[0]["full"] == "Trades" and ops[0]["size"] == 3990 and ops[0]["max"] == NOTE_MAX, "tags: full with its size")
+        mn = mem_note({"memOps": ops + [{"op": "remember", "text": "x", "note": "", "done": True, "replaced": ["- a", "- b"]},
+                                        {"op": "forget", "text": "y", "note": "Trades", "done": True, "removed": 1}]})
+        ok('NOT saved to the note "Trades": it is full (3990 of 4000 characters)' in mn
+           and "saved to the profile, replacing 2 older lines" in mn and 'removed 1 line from the note "Trades"' in mn,
+           "the transcript says what the memory tags came to")
+        conv = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "status": "done", "content": "ok",
+                                                                 "memOps": ops}]}
+        ok("(memory: NOT saved" in agent_task_text(conv, "next", ""), "the next agent task sees it")
+        old = {"text": "Their saved note \"Trades\":\n- a\n\n" + MEM_HOWTO.split(" When something you saved")[0] +
+                       " When they ask you to forget something ...", "save": True}
+        ok(mem_text(old).endswith(MEM_HOWTO) and mem_text(old).startswith("Their saved note")
+           and mem_text(dict(old, v=2)) == old["text"] and mem_text(dict(old, save=False)) == old["text"],
+           "an older chat's saving instructions are brought up to date, once, and only where it saves")
+        memory_forget("", "Trades")
+        PROFILE.write_text("- Prefers short answers\n")
+
         # --- when specs
         ok(parse_when("weekdays 08:00") == {"kind": "calendar", "days": [0, 1, 2, 3, 4], "hour": 8, "minute": 0},
            "weekdays")
@@ -7206,6 +7349,8 @@ def selftest() -> int:
            "note name cannot escape")
         st, v = http("POST", hb + "/api/memory/save", H, {"fact": "Hotel near Ueno", "note": "trip"})
         ok(st == 200 and v["ok"], "save over HTTP")
+        st, v = http("POST", hb + "/api/memory/save", H, {"fact": "Hotel near Asakusa", "note": "trip", "replaces": "hotel near"})
+        ok(st == 200 and v["replaced"] == ["- Hotel near Ueno"], "replaces over HTTP (the page and the plugin send it)")
         st, v = http("POST", hb + "/api/memory/save", H, {"fact": "key mtr_abcdefghijkl"})
         ok(st == 400 and not v["ok"], "secret refused over HTTP")
         st, v = http("GET", hb + "/api/memory/search?q=" + urllib.parse.quote("Tokyo trip plans"), H)

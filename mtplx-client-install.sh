@@ -95,7 +95,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-18-0800"
+INSTALLER_VERSION="2026-12-18-1430"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2660,20 +2660,38 @@ function findNote(notes, name) {
   return notes.find((n) => n.slug === slug) || notes.find((n) => n.title.toLowerCase() === low) || null;
 }
 
+// The lines a new version of a fact takes the place of (`replaces`): each with those words, ignoring case,
+// but not one that already says the fact. Words under 3 letters (2 CJK) replace nothing. The home base
+// (replace_lines) and the chat page (memReplace) keep the same rule (2026-12-18: an agent saved a new copy of a
+// running list each day until its note was full, and the newest wasn't saved).
+function replaceLines(text, fact, replaces) {
+  const r = String(replaces || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (Array.from(r).length < (/[\u3000-\u9fff\uac00-\ud7af]/.test(r) ? 2 : 3)) return { rest: String(text || "").trim(), gone: [] };
+  const want = `- ${fact}`.replace(/\s+/g, " ").trim().toLowerCase();
+  const keep = [], gone = [];
+  for (const l of String(text || "").split("\n")) {
+    const flat = l.replace(/\s+/g, " ").toLowerCase();
+    if (flat.includes(r) && flat.trim() !== want) gone.push(l); else keep.push(l);
+  }
+  return { rest: keep.join("\n").trim(), gone };
+}
+
 const local = {
   async all() {
     return { profile: readProfile(), notes: listNotes() };
   },
   // each change re-reads the file it writes, and retries if the home base changed it meanwhile (H12)
-  async save(fact, note) {
+  async save(fact, note, replaces) {
     let out = null;
     if (!note) {
       if (updateFile(PROFILE_FILE, (raw) => {
         const cur = String(raw || "").trim();
-        if (hasFact(cur, fact)) { out = { ok: true, where: "your profile", already: true }; return null; }
-        const next = (cur ? cur + "\n" : "") + `- ${fact}`;
-        if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile" }; return null; }
-        out = { ok: true, where: "your profile" };
+        const { rest, gone } = replaceLines(cur, fact, replaces);
+        const base = { ok: true, where: "your profile", ...(gone.length ? { replaced: gone } : {}) };
+        if (hasFact(rest, fact)) { out = { ...base, already: true }; return gone.length ? (rest ? rest + "\n" : "") : null; }
+        const next = (rest ? rest + "\n" : "") + `- ${fact}`;
+        if (next.length > PROFILE_MAX) { out = { ok: false, full: "profile", size: cur.length, max: PROFILE_MAX }; return null; }
+        out = base;
         return next + "\n";
       }) === "busy") return { ok: false, busy: true };
       return out || { ok: false, busy: true };
@@ -2684,10 +2702,12 @@ const local = {
     // one line, as the home base and the chat page keep a title: a newline put the rest in the body
     if (updateFile(file, (raw) => {
       const n = raw ? parseNote(slug, raw) : (found || { slug, title: String(note).replace(/\s+/g, " ").trim().slice(0, 80), text: "" });
-      if (hasFact(n.text, fact)) { out = { ok: true, where: `the note "${n.title}"`, already: true }; return null; }
-      const text = (n.text ? n.text + "\n" : "") + `- ${fact}`;
-      if (text.length > NOTE_MAX) { out = { ok: false, full: n.title }; return null; }
-      out = { ok: true, where: `the note "${n.title}"` };
+      const { rest, gone } = replaceLines(n.text, fact, replaces);
+      const base = { ok: true, where: `the note "${n.title}"`, ...(gone.length ? { replaced: gone } : {}) };
+      if (hasFact(rest, fact)) { out = { ...base, already: true }; return gone.length ? noteFile({ ...n, text: rest }) : null; }
+      const text = (rest ? rest + "\n" : "") + `- ${fact}`;
+      if (text.length > NOTE_MAX) { out = { ok: false, full: n.title, size: String(n.text || "").trim().length, max: NOTE_MAX }; return null; }
+      out = base;
       return noteFile({ ...n, text });
     }) === "busy") return { ok: false, busy: true };
     return out || { ok: false, busy: true };
@@ -2744,7 +2764,8 @@ async function hb(method, route, body) {
 }
 const remote = {
   all: () => hb("GET", "/api/memory"),
-  save: (fact, note) => hb("POST", "/api/memory/save", { fact, note: note || "" }),
+  // an older home base ignores `replaces`: a plain save, as before
+  save: (fact, note, replaces) => hb("POST", "/api/memory/save", { fact, note: note || "", ...(replaces ? { replaces } : {}) }),
   forget: (match, note) => hb("POST", "/api/memory/forget", { match: match || "", note: note || "" }),
 };
 const store = () => (homeBase() ? remote : local);
@@ -2901,13 +2922,19 @@ export default Plugin.define({
           "decisions (use `note`). Do not save one-off requests, guesses or things already saved; never " +
           "passwords, keys or other secrets. At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
           "saved, so they can ask you to forget it. Without `note` it goes in their profile (who they are, how " +
-          "they like answers); with `note` it goes in that project's note, created if needed. Saved facts " +
-          "apply from the next conversation.",
+          "they like answers); with `note` it goes in that project's note, created if needed. When something " +
+          "saved has changed (a plan, a status, a list), don't save another copy: pass `replaces` with words " +
+          "from the old line, and the new version takes its place. A note holds 4,000 characters, the profile " +
+          "1,600. Saved facts apply from the next conversation.",
         input: {
           type: "object",
           properties: {
             fact: { type: "string", description: "One short fact, in plain words." },
             note: { type: "string", description: "Project name, for a fact about a project. Omit for the profile." },
+            replaces: {
+              type: "string",
+              description: "Words from an older saved line that this fact updates; every line with them is replaced (at least 3 letters).",
+            },
           },
           required: ["fact"],
         },
@@ -2918,20 +2945,24 @@ export default Plugin.define({
             if (!fact) return { content: "Nothing to save." };
             if (fact.length > NOTE_MAX) return { content: `Not saved: that is longer than ${NOTE_MAX} characters, more than any note holds.` };
             if (SECRET.test(fact)) return { content: "Not saved: memory never keeps passwords, keys or other secrets." };
-            const r = await store().save(fact, note);
+            const replaces = String(input?.replaces || "").trim().slice(0, 200);
+            const r = await store().save(fact, note, replaces);
+            const howFull = r.size != null ? ` (${r.size} of ${r.max} characters)` : "";
             if (!r.ok) {
               return {
                 content: r.busy
                   ? "Not saved: memory was being changed elsewhere at the same moment. Try once more."
-                  : r.full === "profile"
-                    ? `Not saved: the profile is full (${PROFILE_MAX} characters). Ask the user which old fact to drop, or save it in a project note.`
-                    : `Not saved: the note "${r.full}" is full. Ask the user what to drop.`,
+                  : `Not saved: ${r.full === "profile" ? "the profile" : `the note "${r.full}"`} is full${howFull}. ` +
+                    "Make room: save again with `replaces` set to words from an out-of-date line, or remove old " +
+                    "lines with memory_forget first" + (r.full === "profile" ? ", or save it in a project note." : "."),
               };
             }
-            if (r.already) return { content: `That is already saved in ${r.where}; nothing changed.` };
+            const n = (r.replaced || []).length;
+            const swapped = n ? ` It replaced ${n} older line${n > 1 ? "s" : ""}: ${r.replaced.map((l) => l.replace(/^-\s*/, "")).join(" | ")}.` : "";
+            if (r.already && !n) return { content: `That is already saved in ${r.where}; nothing changed.` };
             return {
               content:
-                `Saved to ${r.where}. Tell the user in one short line what you saved (they can ask you to ` +
+                `Saved to ${r.where}.${swapped} Tell the user in one short line what you saved (they can ask you to ` +
                 "forget it). It applies from the next conversation.",
             };
           }),
