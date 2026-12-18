@@ -3177,7 +3177,7 @@ CONTEXT = {
     "mtplx-qwen4ou8": 458752,
     "mtplx-qwen48": 458752,
     "mtplx-gemma4u": 262144,
-    "mtplx-gemma4": 131072,
+    "mtplx-gemma4": 98304,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
