@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-18-1445"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-18-1510"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2824,7 +2824,10 @@ MEM_HOWTO = (
     "one of their projects. Save when they ask you to remember something, and also on your own when you learn "
     "something lasting: who they are (work, where they live, languages), how they want you to answer, or an ongoing "
     "project and its key decisions. Do not save one-off requests, guesses or things already saved; never passwords, "
-    "keys or other secrets. At most 2 per reply, each one short. When something you saved has changed (a plan, a "
+    "keys or other secrets. Memory is not a log: don't save day-by-day entries, running totals or each update of a "
+    "list or status. Keep those in the chat, or in a file in your work folder when you have one, and save only what "
+    "lasts (a target, a rule, a decision, the current plan). At most 2 per reply, each one short. When something you "
+    "saved has changed (a plan, a "
     "status, a list), don't add another copy: save the new version with replaces=\"words from the old line\", like "
     "<remember note=\"Garden\" replaces=\"bed 2\">Tomatoes moved to bed 3</remember>, and it takes the old line's "
     "place. A note holds 4,000 characters, the profile 1,600. When they ask you to forget something, end your "
@@ -3055,12 +3058,16 @@ def chat_history(conv: dict) -> list:
 MEM_HOWTO_START = "You can save short facts about this person"
 
 
+MEM_TEXT_V = 3
+
+
 def mem_text(mem: dict) -> str:
-    """A chat's memory text. It is kept word for word for the whole chat, so one from before replaces=
-    (memory text v2, 2026-12-18) gets the current saving instructions in place of its old ones. The chat
-    page does the same, once, and stores it; Chinese ones are left to the page."""
+    """A chat's memory text. It is kept word for word for the whole chat, so an older one (v2 added replaces=,
+    v3 "memory is not a log", both 2026-12-18) gets the current saving instructions in place of its old ones.
+    The chat page takes a fresh copy then (memRenew, with the notes the chat saves to) and stores it; Chinese
+    ones are left to the page."""
     t = str(mem.get("text") or "")
-    if mem.get("save") and mem.get("v") != 2:
+    if mem.get("save") and mem.get("v") != MEM_TEXT_V:
         i = t.find(MEM_HOWTO_START)
         if i >= 0:
             t = t[:i] + MEM_HOWTO
@@ -7612,7 +7619,7 @@ def selftest() -> int:
         old = {"text": "Their saved note \"Trades\":\n- a\n\n" + MEM_HOWTO.split(" When something you saved")[0] +
                        " When they ask you to forget something ...", "save": True}
         ok(mem_text(old).endswith(MEM_HOWTO) and mem_text(old).startswith("Their saved note")
-           and mem_text(dict(old, v=2)) == old["text"] and mem_text(dict(old, save=False)) == old["text"],
+           and mem_text(dict(old, v=MEM_TEXT_V)) == old["text"] and mem_text(dict(old, v=2)).endswith(MEM_HOWTO) and mem_text(dict(old, save=False)) == old["text"],
            "an older chat's saving instructions are brought up to date, once, and only where it saves")
         # --- a full note is tidied by a model, then the save goes in (owner, 2026-12-18: "auto clean up and
         # compaction, instead of just hard failure")

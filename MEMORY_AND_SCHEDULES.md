@@ -770,6 +770,22 @@ see "A Windows PC as your home base" above.
   that already says the new version; words under 3 letters (2 CJK) replace nothing. Undo takes the
   new line out and puts the old ones back. Why: an agent saved a new copy of a running list of
   positions each day until its note passed 4,000 characters, and the newest copy wasn't saved.
+- **Memory is not a log** (owner, 2026-12-18). The saving instructions (page EN/ZH, home base
+  `MEM_HOWTO`, plugin) say not to save day-by-day entries, running totals or each update of a list
+  or status (they stay in the chat or the agent's files), only what lasts. Memory text v3; real
+  qwen4ou8: a day's meals were saved 2/4 times with the old text, 0/4 with the new; a new standing
+  rule 4/4 and 3/4.
+- **A chat's memory copy is taken again when its opening changes anyway.** It is kept word for word
+  so the host can reuse its cache, which left long chats without their own notes (day-trading
+  started before "Options exits" existed; health carried three options notes, not "Health"). Now
+  the page takes a fresh copy (`memRefresh`/`memFresh`) when a summary is applied, and when a
+  chat's memory text is older than the current version (`memRenew`). It picks the notes the chat
+  saves to first (`memChatNotes`, most recent first), then by words from the first and latest
+  messages (`memQuery`). A chat started without memory stays without. The home base doesn't take
+  copies; with memory out of reach the page and the home base (`mem_text`) only swap in the current
+  instructions. A compaction marked but never sent (the page closed or slept, `job: ""`) is dropped
+  after 5 minutes (`compactStuck`): one did that to the health chat on 12-16 and it never compacted
+  again.
 - **A full note is tidied, then the save goes in** (owner, 2026-12-18: "auto clean up and compaction,
   instead of just hard failure"). The home base (`mem_tidy`, for `/api/memory/save` and Everything)
   asks a model on the host (the chat's model, else the default; a streamed chat with

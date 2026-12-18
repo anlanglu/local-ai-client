@@ -95,7 +95,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-18-1445"
+INSTALLER_VERSION="2026-12-18-1510"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2920,7 +2920,9 @@ export default Plugin.define({
           "remember something, and also on your own when you learn something lasting: who they are (work, " +
           "where they live, languages), how they want you to work, or an ongoing project and its key " +
           "decisions (use `note`). Do not save one-off requests, guesses or things already saved; never " +
-          "passwords, keys or other secrets. At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
+          "passwords, keys or other secrets. Memory is not a log: don't save day-by-day entries, running " +
+          "totals or each update of a list or status (keep those in the project's files), only what lasts (a " +
+          "target, a rule, a decision, the current plan). At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
           "saved, so they can ask you to forget it. Without `note` it goes in their profile (who they are, how " +
           "they like answers); with `note` it goes in that project's note, created if needed. When something " +
           "saved has changed (a plan, a status, a list), don't save another copy: pass `replaces` with words " +
