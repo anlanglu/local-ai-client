@@ -302,6 +302,13 @@ stream word by word, as before. A reply being written on your laptop can be foll
 on your phone. If the home base is off, chats still work; memory and syncing pause until
 it is back.
 
+Pictures you attach stay on the home base. A browser keeps its own copy of your chats too,
+and that space is small (Safari gives a site about 5 MB). When it fills up, the page keeps
+older chats there without their pictures and says so ("Storage was full: pictures in older
+chats were removed from this browser."). With a home base, opening such a chat brings its
+pictures back, and changing it on that device never takes them off the home base. Without
+one, those pictures are gone from that browser.
+
 To remove it: `./mtplx-homebase-install.sh --uninstall` (Windows: `-Uninstall`). This:
 - stops the home base and its schedule jobs (on Windows, its Task Scheduler task);
 - removes `mtplx-assist`, `~/.mtplx/pylib` and the copy of your key;

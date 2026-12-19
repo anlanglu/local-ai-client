@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-18-1610"
+HOMEBASE_INSTALLER_VERSION="2026-12-18-2350"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -2899,7 +2899,11 @@ def chat_put(cid: str, conv: dict) -> dict:
     """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one.
     One exception: a scheduled result the home base added to this chat (listed in `schedIds`) that
     the device's copy has never had, because the device was busy in the chat when it arrived. It is
-    kept, at the end, and the copy is marked newer ("merged") so the device fetches it."""
+    kept, at the end, and the copy is marked newer ("merged") so the device fetches it.
+    Pictures are kept too: a browser whose storage is full saves its own copy of older chats
+    without their pictures (the message says how many with `dropped`), and after a reload that is
+    the copy it has. When it changes such a chat, the pictures this copy has are put back
+    (`kept`), so the chat never loses them here (owner, 2026-12-18)."""
     if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
         raise Fail("bad chat")
     for k in ("updated", "created", "active"):
@@ -2941,8 +2945,30 @@ def chat_put(cid: str, conv: dict) -> dict:
             if any(a is not b for a, b in zip(fixed, msgs)):
                 conv = dict(conv, messages=fixed, updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
                 merged = True
+            conv, kept = keep_pictures(conv, cur)
         pwrite(chat_path(cid), json.dumps(conv, ensure_ascii=False))
-    return {"ok": True, "updated": conv.get("updated"), "merged": merged}
+    return {"ok": True, "updated": conv.get("updated"), "merged": merged, "kept": kept if isinstance(cur, dict) else 0}
+
+
+def keep_pictures(conv: dict, cur: dict) -> tuple:
+    """Puts back the pictures of messages a browser saved without them (`dropped`: its storage was
+    full) from the copy stored here. Only those messages: a message whose pictures were taken out
+    any other way, or that is new, is left as the device sent it. Returns (chat, pictures kept)."""
+    had = {}
+    for m in cur.get("messages") or []:
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("images"), list) and m["images"]:
+            had[m["id"]] = m["images"]
+    if not had:
+        return conv, 0
+    kept, out = 0, []
+    for m in conv.get("messages") or []:
+        if (isinstance(m, dict) and m.get("dropped") and not m.get("images")
+                and isinstance(m.get("id"), str) and m["id"] in had):
+            m = dict(m, images=had[m["id"]])
+            m.pop("dropped", None)
+            kept += len(m["images"])
+        out.append(m)
+    return (dict(conv, messages=out), kept) if kept else (conv, 0)
 
 
 def chat_delete(cid: str) -> None:
@@ -8139,6 +8165,39 @@ def selftest() -> int:
         ok("conv-0001aaaa" in v["deleted"] and not v["chats"], "tombstone listed")
         ok(http("PUT", hb + "/api/chats/conv-0001aaaa", H, dict(conv, updated=2500))[0] == 409,
            "a stale device cannot bring a deleted chat back")
+
+        # a browser whose storage was full saved its copy without pictures (`dropped`); when it
+        # changes that chat, the pictures stored here stay (owner, 2026-12-18)
+        pic = ["data:image/jpeg;base64,QUFB", "data:image/jpeg;base64,QkJC"]
+        pc = {"id": "conv-pics0001", "title": "Meals", "updated": 1000, "messages": [
+            {"id": "p1", "role": "user", "content": "lunch", "images": pic},
+            {"id": "p2", "role": "assistant", "content": "logged"},
+            {"id": "p3", "role": "user", "content": "dinner", "images": [pic[0]]},
+            {"id": "p4", "role": "assistant", "content": "logged"}]}
+        ok(http("PUT", hb + "/api/chats/conv-pics0001", H, pc)[0] == 200, "a chat with pictures")
+        bare = json.loads(json.dumps(pc))
+        bare["updated"] = 2000
+        for m in bare["messages"]:
+            if m.get("images"):
+                m["dropped"] = len(m["images"]); m["images"] = []
+        bare["messages"] += [{"id": "p5", "role": "user", "content": "snack", "images": [pic[1]]}]
+        st, v = http("PUT", hb + "/api/chats/conv-pics0001", H, bare)
+        g = http("GET", hb + "/api/chats/conv-pics0001", H)[1]
+        ok(st == 200 and v.get("kept") == 3 and not v["merged"] and g["updated"] == 2000,
+           "a copy saved without its pictures is taken, and says how many were kept: %s" % v)
+        ok([m.get("images") for m in g["messages"]] == [pic, None, [pic[0]], None, [pic[1]]]
+           and not any("dropped" in m for m in g["messages"]),
+           "the pictures stay with their messages, and the new message keeps its own")
+        cut = json.loads(json.dumps(g))
+        cut["updated"] = 3000
+        cut["messages"][0]["images"] = []                 # taken out some other way: no `dropped`
+        cut["messages"][2] = dict(cut["messages"][2], id="p3b", images=[], dropped=1)   # never had any here
+        st, v = http("PUT", hb + "/api/chats/conv-pics0001", H, cut)
+        g = http("GET", hb + "/api/chats/conv-pics0001", H)[1]
+        ok(st == 200 and v.get("kept") == 0 and g["messages"][0]["images"] == []
+           and g["messages"][2].get("dropped") == 1 and g["messages"][2]["images"] == [],
+           "only pictures a full browser left out come back")
+        http("DELETE", hb + "/api/chats/conv-pics0001", H)
 
         st, s2 = http("POST", hb + "/api/schedules", H, {"when": "weekdays 07:30", "task": "Morning brief"})
         ok(st == 200 and s2["when"] == "weekdays 07:30", "add schedule over HTTP")
