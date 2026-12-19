@@ -273,14 +273,22 @@ it a **quiet check** instead, and a run that finds nothing stays out of the chat
   Settings. In a chat with Tools on, ask for "check … every 15 minutes and only tell me if …": the
   model suggests it as a quiet check ("only posted when it finds something"). From a terminal:
   `mtplx-assist schedule add "every 15m" "…" --tools --quiet`.
-- A quiet run that found nothing starts from its own last run's files rather than the chat's,
-  because it isn't in the chat. Once you talk to an agent in that chat, the next run starts from
-  that reply's files. Only its newest quiet run is kept, both here and on the host.
+- Files carry on even though a quiet run isn't in the chat. Whatever starts work in that chat (your
+  next message with Tools, another schedule there such as a daily summary, an Everything request
+  filed there, and the check itself) starts from the chat's newest agent reply, with the newest
+  quiet run's files over it when that run finished later. So a log the check keeps is complete
+  for a summary that reads it and for you. Only its newest quiet run is kept, both here and on the
+  host; a failed run keeps the one before.
 - Every run is still a request to the host's models, in the background queue: a check every 15
   minutes is 96 a day.
-- Needs home base version 2026-12-19-1300 or newer. With an older one Settings shows no switch,
-  and the chat page refuses a quiet suggestion rather than add an ordinary schedule that would
-  post every run.
+- Needs home base version 2026-12-19-1300 or newer (2026-12-19-1400 for the files of quiet runs
+  to reach the chat's other schedules and Everything). With an older one Settings shows no
+  switch, and the chat page refuses a quiet suggestion rather than add an ordinary schedule that
+  would post every run.
+- A chat page left open keeps the code it loaded. Since 2026-12-19 it checks for a newer version
+  when you come back to it: it reloads by itself into the same chat when nothing would be lost,
+  else a bar above the message field offers Reload (anything typed is kept). A page opened before
+  then has no such check: reload it once.
 
 ### Asking for a schedule in a chat
 

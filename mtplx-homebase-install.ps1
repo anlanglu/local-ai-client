@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-19-1300"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-19-1400"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2474,15 +2474,18 @@ CARRY_LIST = ".carried-files.json"
 def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
     """What a scheduled agent task starts with: the folder its chat's last agent reply left (a
     file it keeps, such as a log, carries on from run to run, as it does when the person writes in
-    the chat), else this schedule's last run's. Returns (inherit ids, files to upload).
+    the chat), with any newer folder of a quiet check in that chat after it (quiet_carry), else this
+    schedule's last run's. Returns (inherit ids, files to upload).
 
     The host keeps a finished task's files for 48 hours, so after that, or on a laptop (which
     deletes each task when it has its result), the copy saved here from the last run is uploaded
     instead. Before 2026-12-12 every scheduled run started empty."""
-    tid, cid = "", s.get("chat") or ""
-    if home and cid and CHAT_ID.match(cid) and not quiet_own_folder(s, cid):
-        tid = chat_last_task(base, key, cid)
-    tid = tid or str(s.get("last_task") or "")
+    cid = s.get("chat") or ""
+    if home and cid and CHAT_ID.match(cid):
+        ids = quiet_carry(base, key, cid, chat_last_task(base, key, cid))
+        if ids:
+            return ids, []
+    tid = str(s.get("last_task") or "")
     if TASK_ID.match(tid):
         try:
             st, _ = http("GET", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
@@ -2507,24 +2510,36 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
     return [], []
 
 
-def chat_newest_task(cid: str) -> str:
-    """The task id of the newest agent reply in a chat, as stored here, or ""."""
-    for m in reversed((pread_json(chat_path(cid), {}) or {}).get("messages") or []):
-        a = m.get("agent") if isinstance(m, dict) else None
-        tid = str(a.get("id") or "") if isinstance(a, dict) else ""
-        if m.get("kind") == "agent" and TASK_ID.match(tid):
-            return tid
-    return ""
+def task_done_at(base: str, key: str, tid: str) -> float:
+    """When the host finished an agent task (its own clock), or 0 when it isn't done or is gone."""
+    try:
+        st, v = http("GET", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
+    except (OSError, ValueError):
+        return 0
+    if st != 200 or not isinstance(v, dict) or v.get("status") != "done":
+        return 0
+    try:
+        return float(v.get("finished") or 0) or 1.0
+    except (TypeError, ValueError):
+        return 1.0
 
 
-def quiet_own_folder(s: dict, cid: str) -> bool:
-    """A quiet check's runs that found nothing are not in its chat, so the chat's last agent reply is
-    older than its own last run: it starts from its own folder. Only when the person has talked to an
-    agent in that chat since its last run (the chat's newest agent reply is not the one it saw then)
-    does it start from the chat's, as other schedules do."""
-    if not s.get("quiet") or not TASK_ID.match(str(s.get("last_task") or "")):
-        return False
-    return chat_newest_task(cid) == str(s.get("chat_seen") or "")
+def quiet_carry(base: str, key: str, cid: str, first: str) -> list:
+    """The tasks a run or a reply in chat `cid` starts from, oldest first: `first` (the chat's newest agent
+    reply), then the newest run of each quiet check posting to that chat that found nothing (`quiet_task`),
+    if it finished after `first` (the host's times). A quiet run that finds nothing is in no chat, so before
+    2026-12-19 its folder (a log it keeps) was missing from the chat's next reply and from the other
+    schedules' runs there (owner: a daily summary reads the quiet trading check's log). The host copies
+    inherited folders in order, so the newest files win, and one deleted meanwhile (the next check removes
+    the one before) still leaves the others. The chat page does the same (chat.js quietCarry)."""
+    first = first if TASK_ID.match(first or "") else ""
+    qs = [str(x.get("quiet_task") or "") for x in load_schedules() if x.get("chat") == cid]
+    qs = [t for t in dict.fromkeys(qs) if TASK_ID.match(t) and t != first]
+    if not qs:
+        return [first] if first else []
+    after = task_done_at(base, key, first) if first else 0
+    later = sorted((at, t) for at, t in ((task_done_at(base, key, t), t) for t in qs) if at and at > after)
+    return ([first] if first else []) + [t for _, t in later][-(4 - bool(first)):]
 
 
 CARRY_ASK = 3               # the chat's newest agent replies asked about, newest first
@@ -2944,8 +2959,6 @@ def run_schedule(sid: str) -> dict:
     out_dir = me().results / sid / stamp
     home = is_home_base()
     quiet = bool(s.get("quiet"))
-    cid0 = s.get("chat") or ""
-    seen_task = chat_newest_task(cid0) if home and quiet and CHAT_ID.match(cid0) else ""
     try:
         base, key = credentials()
         model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
@@ -3019,11 +3032,11 @@ def run_schedule(sid: str) -> dict:
             change["fail_told"] = status != "done" and (told or posted)
             if posted and status == "done":
                 change["last_report"] = started
-            if home and r.get("task_id"):
-                change["chat_seen"] = r["task_id"] if posted else seen_task
-        if home and r.get("task_id") and (quiet or s.get("quiet_task")):
-            # a run that found nothing is in no chat: its task on the host is only the next run's starting
-            # folder, so the one before it goes (a check every 15 minutes would leave 192 on the host)
+        if home and r.get("task_id") and (quiet or s.get("quiet_task")) and status == "done":
+            # a run that found nothing is in no chat: its task on the host is only the next starting folder
+            # (quiet_carry), so the one before it goes (a check every 15 minutes would leave 192 on the host).
+            # A report is in the chat and was started from that folder, so it goes too. A failed run keeps it:
+            # the next run starts from the last good folder, not from the chat's older reply.
             cur = next((x for x in load_schedules() if x["id"] == sid), s)
             old = str(cur.get("quiet_task") or "")
             if TASK_ID.match(old) and old != r["task_id"]:
@@ -3031,7 +3044,7 @@ def run_schedule(sid: str) -> dict:
                     http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, old), key, timeout=30)
                 except (OSError, ValueError) as e:
                     log("schedule %s: could not delete its earlier check %s: %s" % (sid, old, e))
-            change["quiet_task"] = r["task_id"] if note is not None and status == "done" else ""
+            change["quiet_task"] = r["task_id"] if note is not None else ""
         update_schedule(sid, **change)
     return {"status": change["last_status"], "error": error, "result": str(out_dir / "result.md"),
             "posted": posted}
@@ -4169,7 +4182,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         hist, said = history_files([n["slug"] for n in notes] if here else chat_note_slugs(conv)) if memory else ([], "")
         body = {"task": agent_task_text(view, a["text"], a["via"]) + said, "model": model,
                 "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
-                "inherit": [prev["agent"]["id"]] if prev else []}
+                "inherit": quiet_carry(base, key, str(conv.get("id") or ""), str(prev["agent"]["id"]) if prev else "")}
         if system:
             body["system"] = system
         if a.get("upload") or hist:
@@ -7827,6 +7840,9 @@ def selftest() -> int:
             pass
 
         def reply(self, code, obj, raw=None):
+            fin, self.fin = getattr(self, "fin", None), None      # a done task's `finished`, as the host gives it
+            if fin and isinstance(obj, dict) and obj.get("status") == "done":
+                obj = dict(obj, finished=fin)
             data = raw if raw is not None else json.dumps(obj).encode()
             self.send_response(code)
             self.send_header("Content-Length", str(len(data)))
@@ -7839,6 +7855,8 @@ def selftest() -> int:
 
         def do_GET(self):
             p = self.path.split("?")[0]
+            m0 = re.match(r"^/tasks/v1/agent/tasks/([\w-]+)$", p)
+            self.fin = seen.get("fin", {}).get(m0.group(1)) if m0 else None
             for q in seen.get("qtids", ()):         # quiet checks' tasks: answered like agent_abcdefgh
                 p = p.replace("/tasks/v1/agent/tasks/%s" % q, "/tasks/v1/agent/tasks/agent_abcdefgh")
             bearer = (self.headers.get("Authorization") or "")[7:]
@@ -7934,7 +7952,9 @@ def selftest() -> int:
                 if seen.get("agent_403"):
                     return self.reply(403, {"error": "this key may not use the agent"})
                 seen["tasks"].append(body)
-                return self.reply(202, {"id": seen["tid_queue"].pop(0) if seen.get("tid_queue") else "agent_abcdefgh"})
+                tid = seen["tid_queue"].pop(0) if seen.get("tid_queue") else "agent_abcdefgh"
+                seen.setdefault("fin", {})[tid] = time.time()        # it "finishes" at once
+                return self.reply(202, {"id": tid})
             return self.reply(404, {})
 
         def do_DELETE(self):
@@ -8584,18 +8604,19 @@ def selftest() -> int:
                             "agent": {"id": "agent_chat0001"}}]
         wc["updated"] += 10
         http("PUT", hb + "/api/chats/conv-watch0001", H, wc)
+        seen["fin"]["agent_chat0001"] = time.time()           # the reply finished after the check's last run
         sq, wc = run_q()
-        ok(seen["tasks"][-1].get("inherit") == ["agent_chat0001"] and sq["chat_seen"] == "agent_chat0001",
+        ok(seen["tasks"][-1].get("inherit") == ["agent_chat0001"] and sq["quiet_task"] == "agent_quiet003",
            "quiet: after the person talked in its chat, the check starts from the chat's newest reply")
         seen["agent_answer"] = "NVDA crossed 185: I sold 10 shares at 185.20, as you asked."
         sq, wc = run_q()
-        ok(seen["tasks"][-1].get("inherit") == ["agent_quiet003"],
-           "quiet: the run after that starts from its own newer folder again, not the chat's older reply")
+        ok(seen["tasks"][-1].get("inherit") == ["agent_chat0001", "agent_quiet003"],
+           "quiet: the run after that starts from the chat's reply, then its own newer folder over it")
         ok(len(wc["messages"]) == 6 and wc["messages"][-1]["content"].startswith("NVDA crossed 185")
            and wc["messages"][-2].get("sched") and len(pushed) == 1,
            "quiet: a run that did something is posted to the chat and notifies, as usual")
         ok(sq["last_status"] == "done" and sq["quiet_runs"] == 0 and sq["last_report"] > 0 and sq["quiet_task"] == ""
-           and sq["last_check"]["posted"] and sq["chat_seen"] == "agent_report01"
+           and sq["last_check"]["posted"]
            and "/tasks/v1/agent/tasks/agent_quiet003" in seen["deleted"]
            and "/tasks/v1/agent/tasks/agent_report01" not in seen["deleted"],
            "quiet: a report resets the count; the check before it goes, the report's own task stays")
@@ -8612,6 +8633,24 @@ def selftest() -> int:
         ok(sq["last_status"] == "quiet" and not sq["fail_told"] and len(wc["messages"]) == 8
            and seen["tasks"][-1].get("inherit") == ["agent_report01"],
            "quiet: once it works again a later failure would be posted; it starts from the report's folder")
+        # the chat's other schedules (a daily summary reading the check's log) start from its newer folder too
+        ok(sq["quiet_task"] == "agent_quiet004"
+           and carried_files(base_, KEY, {"id": "summary01", "chat": "conv-watch0001"}, True)
+           == (["agent_report01", "agent_quiet004"], []),
+           "quiet: another schedule in its chat starts from the chat's reply, then the check's newer folder")
+        q2 = add_schedule(new_schedule("every 30m", "Watch AMD", tools=True, quiet=True, chat="conv-watch0001"))
+        seen["qtids"] |= {"agent_qamd0001"}
+        seen["fin"]["agent_qamd0001"] = (seen["fin"]["agent_report01"] + seen["fin"]["agent_quiet004"]) / 2
+        update_schedule(q2["id"], quiet_task="agent_qamd0001")
+        ok(quiet_carry(base_, KEY, "conv-watch0001", "agent_report01")
+           == ["agent_report01", "agent_qamd0001", "agent_quiet004"],
+           "quiet: two checks in one chat: both newer folders, in the order they finished")
+        update_schedule(q2["id"], quiet_task="agent_gone0001")
+        ok(quiet_carry(base_, KEY, "conv-watch0001", "agent_report01") == ["agent_report01", "agent_quiet004"]
+           and quiet_carry(base_, KEY, "conv-watch0001", "") == ["agent_quiet004"]
+           and quiet_carry(base_, KEY, "conv-other001", "agent_report01") == ["agent_report01"],
+           "quiet: a folder the host no longer has is left out; with no reply, the newest runs alone; other chats untouched")
+        remove_schedule(q2["id"])
         st, v = http("GET", hb + "/api/schedules/%s/checks" % q["id"], H)
         cl = v.get("checks") or []
         ok(st == 200 and [c["status"] for c in cl] == ["quiet", "error-again", "error", "posted", "quiet", "quiet", "quiet"]
@@ -8665,6 +8704,10 @@ def selftest() -> int:
         seen["jobs"].clear()
         seen["tasks"].clear()
         seen["bg_jobs"] = []
+        gq = add_schedule(new_schedule("every 15m", "Check the soil sensor", tools=True, quiet=True, chat="conv-garden01"))
+        seen["qtids"] = set(seen.get("qtids") or ()) | {"agent_qgarden1"}
+        seen.setdefault("fin", {})["agent_qgarden1"] = time.time() + 5             # after the chat's last reply
+        update_schedule(gq["id"], quiet_task="agent_qgarden1")
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Add basil next to the tomatoes"})
         ok(st == 202 and a["id"].startswith("ask_") and a["conv"]["id"] == EVERYTHING_ID
            and a["conv"]["messages"][-1]["status"] == "working", "everything: a request shows in Everything at once")
@@ -8675,11 +8718,12 @@ def selftest() -> int:
         ok("Garden plan" in route and "Taxes 2026" in route and "Add basil" in route and "What should I plant" in route,
            "everything: the filing step reads each chat's card and the request")
         task = seen["tasks"][-1]
-        ok(task["inherit"] == ["agent_chat0001"] and "What should I plant in bed 2?" in task["task"]
+        remove_schedule(gq["id"])
+        ok(task["inherit"] == ["agent_chat0001", "agent_qgarden1"] and "What should I plant in bed 2?" in task["task"]
            and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
            and task["system"] == "MEMORY-FOR-GARDEN" and task["session"] == "conv-garden01"
            and task["model"] == "mtplx-qwen4-35b-a3b-8bit",
-           "everything: it runs as that chat would: tools, history, files, memory, model")
+           "everything: it runs as that chat would: tools, history, files (with a quiet check's newer ones), memory, model")
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
            and g["messages"][3]["content"] == "agent answer" and g["messages"][3]["id"] in g["schedIds"]
