@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-18-1510"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-18-1610"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -667,6 +667,7 @@ INVITES_MAX = 10
 KEY_OK = re.compile(r"^mtr_[A-Za-z0-9_-]{16,128}$")
 SEAL_MAGIC = b"MTXH1"
 SEALED_NOTE = re.compile(r"^n_[0-9a-f]{24}\.md$")
+SEALED_HISTORY = re.compile(r"^h_[0-9a-f]{24}\.md$")
 _seal_lib = {}
 _DEKS = {}                          # person id -> (their dek file's stamp, their data key)
 DEK_LOCK = threading.RLock()        # a key swap re-wraps a data key: nothing opens one meanwhile
@@ -933,6 +934,12 @@ def seal_all(p: Person) -> int:
                                               read_bytes(f).startswith(SEAL_MAGIC)):
                     continue            # sealed already: by its contents, not its name (review A8)
                 note_write(f.stem, read_text(f))      # under its sealed name; the plain file goes
+                n += 1
+            hd = p.mem / "history"
+            for f in sorted(hd.glob("*.md")) if hd.is_dir() else []:
+                if f.name.startswith(".") or (SEALED_HISTORY.match(f.name) and read_bytes(f).startswith(SEAL_MAGIC)):
+                    continue
+                history_write(f.stem, read_text(f))
                 n += 1
         with Locked(p.chats / "chats"):
             for f in sorted(p.chats.glob("*.json")) if p.chats.is_dir() else []:
@@ -1221,7 +1228,7 @@ def slugify(title: str) -> str:
 def slug_ok(slug) -> bool:
     """A note name that is a plain file name here (on Windows also not a reserved or invalid one)."""
     slug = str(slug or "")
-    if not SLUG_OK.match(slug) or SEALED_NOTE.match(slug + ".md"):
+    if not SLUG_OK.match(slug) or SEALED_NOTE.match(slug + ".md") or SEALED_HISTORY.match(slug + ".md"):
         return False        # n_<24 hex> is how sealed notes are named (review A8)
     return not WINDOWS or not (re.search(r'[<>:"|?*]', slug) or slug[-1] in ". " or WIN_RESERVED.match(slug))
 
@@ -1338,7 +1345,195 @@ def find_note(notes: list, name: str) -> Optional[dict]:
 
 
 def memory_all() -> dict:
-    return {"profile": read_profile(), "notes": list_notes()}
+    return {"profile": read_profile(), "notes": list_notes(), "history": history_info()}
+
+
+# A note's history (owner, 2026-12-18: notes are tidied before they fill, and "make sure after tidying the model
+# can still easily find the log"). The lines a tidy takes out of a note go here word for word, under the time they
+# were moved, oldest first. It is never put into a chat's memory text (keeping that short is the point), but every
+# agent task gets it as a file, memory/<slug>-history.md, with a line saying what it is (history_files; the chat
+# page does the same), memory text points to it (history_pointer), and OpenCode reads it with memory_history.
+HISTORY_MAX = 30000
+PROFILE_SLUG = "_profile"           # the profile's history; slugify never makes a name starting with "_"
+HIST_SECTION = "## Moved out on "
+
+
+def history_dir() -> Path:
+    return me().mem / "history"
+
+
+def history_path(slug: str) -> Path:
+    """Sealed, its name is a keyed hash, like a note's, and the note's name is the first line inside."""
+    d = me().dek()
+    if not d:
+        return history_dir() / (slug + ".md")
+    return history_dir() / ("h_%s.md" % hmac.new(d, b"history:" + slug.encode("utf-8"), hashlib.sha256).hexdigest()[:24])
+
+
+def history_rel(slug: str) -> str:
+    return "memory/%s-history.md" % slug
+
+
+def history_read(slug: str) -> str:
+    for f in (history_path(slug), history_dir() / (slug + ".md")):
+        try:
+            text = pread_text(f)
+        except (OSError, Fail):
+            continue
+        if SEALED_HISTORY.match(f.name):
+            first, _, text = text.partition("\n")
+            if first != slug:
+                continue
+        return text.strip()
+    return ""
+
+
+def history_write(slug: str, text: str) -> None:
+    path, plain = history_path(slug), history_dir() / (slug + ".md")
+    if text.strip():
+        pwrite(path, (slug + "\n" if SEALED_HISTORY.match(path.name) else "") + text.strip() + "\n")
+    elif path.exists():
+        path.unlink()
+    if plain != path and plain.exists():
+        plain.unlink()                  # its copy from before sealing, or the old one when emptied
+
+
+def history_sections(text: str) -> list:
+    """[(when, [lines])], oldest first."""
+    out = []
+    for part in ("\n" + str(text or "")).split("\n" + HIST_SECTION)[1:]:
+        head, _, body = part.partition("\n")
+        out.append((head.strip(), [l for l in body.split("\n") if l.startswith("- ")]))
+    return out
+
+
+def history_title(text: str, slug: str) -> str:
+    m = re.match(r"# (.+): history\n", str(text or ""))
+    return m.group(1) if m else ("Profile" if slug == PROFILE_SLUG else slug)
+
+
+def history_text(slug: str, title: str, sections: list) -> str:
+    sections = [x for x in sections if x[1]]
+    if not sections:
+        return ""
+    where = "the profile" if slug == PROFILE_SLUG else 'the note "%s"' % title
+    return ("# %s: history\n\nLines tidied out of %s, word for word, oldest first. They are no longer in it.\n\n"
+            % (title, where) + "\n\n".join(HIST_SECTION + w + "\n" + "\n".join(ls) for w, ls in sections))
+
+
+def history_add(slug: str, title: str, lines: list, when: str) -> int:
+    """Under the memory lock: keeps the lines a tidy took out. Oldest sections go past HISTORY_MAX."""
+    lines = [re.sub(r"\s+", " ", l).strip() for l in lines if str(l).strip().startswith("- ")]
+    if not lines:
+        return 0
+    secs = history_sections(history_read(slug)) + [(when, lines)]
+    text = history_text(slug, title, secs)
+    while len(text) > HISTORY_MAX and len(secs) > 1:
+        secs.pop(0)
+        text = history_text(slug, title, secs)
+    while len(text) > HISTORY_MAX and len(secs[0][1]) > 1:
+        secs[0][1].pop(0)
+        text = history_text(slug, title, secs)
+    history_write(slug, text)
+    return len(lines)
+
+
+def history_drop(slug: str, when: str) -> bool:
+    """Undo of a tidy: the note is back as it was, so the lines it moved leave the history."""
+    with Locked(me().profile):
+        text = history_read(slug)
+        secs = history_sections(text)
+        keep = [x for x in secs if x[0] != when]
+        if len(keep) == len(secs):
+            return False
+        history_write(slug, history_text(slug, history_title(text, slug), keep))
+        return True
+
+
+def history_forget(slug: str, match: str) -> int:
+    """Under the memory lock: a forget takes matching lines out of the history too."""
+    text = history_read(slug)
+    if not text or not match:
+        return 0
+    secs = history_sections(text)
+    n = sum(1 for _, ls in secs for l in ls if match in l.lower())
+    if n:
+        history_write(slug, history_text(slug, history_title(text, slug),
+                                         [(w, [l for l in ls if match not in l.lower()]) for w, ls in secs]))
+    return n
+
+
+def history_info() -> dict:
+    """{slug: {lines, last}} for each note (and the profile, PROFILE_SLUG) that has a history."""
+    out = {}
+    try:
+        files = sorted(history_dir().glob("*.md"))
+    except OSError:
+        return out
+    for f in files:
+        if f.name.startswith("."):
+            continue
+        try:
+            text = pread_text(f)
+        except (OSError, Fail):
+            continue
+        slug = f.stem
+        if SEALED_HISTORY.match(f.name):
+            slug, _, text = text.partition("\n")
+        secs = history_sections(text)
+        if secs:
+            out[slug] = {"lines": sum(len(ls) for _, ls in secs), "last": secs[-1][0]}
+    return out
+
+
+def removed_lines(before: str, after: str) -> list:
+    """The lines of `before` that `after` doesn't have, word for word."""
+    keep = set(re.sub(r"\s+", " ", l).strip().lower() for l in str(after or "").split("\n"))
+    return [l.strip() for l in str(before or "").split("\n")
+            if l.strip().startswith("- ") and re.sub(r"\s+", " ", l).strip().lower() not in keep]
+
+
+def history_pointer(slug: str) -> str:
+    """Said under a note (or the profile) in memory text when it has a history (the chat page says the same)."""
+    return ("(Older lines of this %s were moved out when it was tidied and are kept word for word in its history, "
+            "%s: it is in your work folder when you have Tools. Look there before saying something wasn't saved "
+            "or logged.)" % ("profile" if slug == PROFILE_SLUG else "note", history_rel(slug)))
+
+
+def history_files(slugs) -> tuple:
+    """(files, line for the task): the histories of these notes (and the profile's) for an agent task."""
+    files, said, seen = [], [], set()
+    titles = {n["slug"]: n["title"] for n in list_notes()}
+    for slug in [PROFILE_SLUG] + [x for x in slugs if x]:
+        if slug in seen:
+            continue
+        seen.add(slug)
+        text = history_read(slug)
+        if not text:
+            continue
+        files.append({"path": history_rel(slug), "content": text + "\n"})
+        said.append("%s (older lines of %s)" % (history_rel(slug), "the profile" if slug == PROFILE_SLUG
+                                                 else 'the note "%s"' % titles.get(slug, slug)))
+    if not files:
+        return [], ""
+    return files, ("\n\n[Memory history: " + "; ".join(said) + ". They hold the lines moved out of the person's "
+                   "saved memory when it was tidied, word for word and dated. They are copies for reading: changes "
+                   "to them are not kept. Look in them, and in your other files, before saying something wasn't "
+                   "saved or logged.]")
+
+
+def chat_note_slugs(conv: dict) -> list:
+    """The notes a chat's memory text has and the ones it saves to (the chat page: memChatNotes)."""
+    notes = list_notes()
+    out = [x.get("slug") for x in dict_or_empty(conv.get("memory")).get("notes") or [] if isinstance(x, dict)]
+    for m in reversed([m for m in conv.get("messages") or [] if isinstance(m, dict)]):
+        for o in reversed(m.get("memOps") or []):
+            if isinstance(o, dict) and o.get("op") == "remember" and o.get("note") and not o.get("ro") \
+                    and not o.get("undone"):
+                n = find_note(notes, o["note"])
+                if n:
+                    out.append(n["slug"])
+    return list(dict.fromkeys(x for x in out if x))
 
 
 def has_fact(text: str, fact: str) -> bool:
@@ -1368,20 +1563,27 @@ def replace_lines(text: str, fact: str, replaces: str) -> tuple:
 
 MEM_TIDY_SHARE = 0.6        # a tidied note fills at most this share of its limit, so the next saves fit too
 MEM_TIDY_WAIT = 600
+MEM_SOFT = 2500             # a note longer than this after a save is tidied then, in the background
+MEM_SOFT_SHARE = 0.4        # ... to at most this share of its limit
 MEM_TIDY_RULES = (
-    "You tidy one of a person's saved memory notes so that a new fact fits. Rewrite the note's lines, shorter. "
-    "Keep every fact that is still true and lasting: rules, decisions, names, numbers and dates. Where the note "
-    "has several versions of the same thing (a list or a status saved again and again), keep only the newest "
-    "(lines are oldest first); drop lines the new fact makes out of date; merge lines that say the same thing; "
-    "shorten the wording. Never add anything that is not in the note. Don't include the new fact: it is added "
-    "after your lines. Answer with only the lines, each starting with \"- \", %d characters at most in all.")
+    "You tidy one of a person's saved memory notes so it stays short. Rewrite the note's lines, shorter. Keep every "
+    "rule, target, decision, standing instruction and current plan, even one that starts with a date. Day-by-day "
+    "entries (what happened on one day: meals, trades, readings, check-ins) are kept elsewhere: keep only those "
+    "from the newest two days, and drop older ones, unless a pattern in them matters, which you keep as one short "
+    "line. Where the note has several versions of the same thing (a list or a status saved again and again), keep "
+    "only the newest (lines are oldest first). Merge lines that say the same thing; shorten the wording. Never add "
+    "anything that is not in the note. Every line you leave out is kept word for word in the note's history, so "
+    "nothing is lost. Answer with only the lines, each starting with \"- \", %d characters at most in all.")
+MEM_TIDY_FACT = " A new fact is being saved after your lines: drop lines it makes out of date, and don't include it."
 
 
 def mem_tidy_ask(title: str, text: str, fact: str, budget: int) -> list:
-    """The request that tidies a full note (the chat page's memTidy sends the same words)."""
-    return [{"role": "system", "content": MEM_TIDY_RULES % budget},
-            {"role": "user", "content": "%s (oldest lines first):\n%s\n\nThe new fact being saved:\n- %s"
-             % ("Their profile" if title is None else 'The note "%s"' % title, text.strip(), fact)}]
+    """The request that tidies a note (the chat page's memTidyAsk sends the same words). With `fact`, a full one
+    making room for it; without, one that is getting long."""
+    return [{"role": "system", "content": MEM_TIDY_RULES % budget + (MEM_TIDY_FACT if fact else "")},
+            {"role": "user", "content": "%s (oldest lines first):\n%s" % ("Their profile" if title is None else
+                                                                           'The note "%s"' % title, text.strip())
+             + ("\n\nThe new fact being saved:\n- %s" % fact if fact else "")}]
 
 
 def mem_tidy_lines(answer: str, room: int) -> str:
@@ -1398,17 +1600,17 @@ def mem_tidy_lines(answer: str, room: int) -> str:
     return out
 
 
-def mem_tidy(title, text: str, fact: str, limit: int, model: str = "") -> str:
-    """A shorter version of a full note (title None: the profile) with room for `fact`, written by a model on
-    the host (owner, 2026-12-18: "when the note would be too big, it should have an auto clean up and
-    compaction, instead of just hard failure"). Lines it drops are lost unless the person presses Undo, which
-    puts the whole note back. Fail when it can't."""
-    room = limit - len("\n- " + fact)
+def mem_tidy(title, text: str, fact: str, limit: int, model: str = "", share: float = MEM_TIDY_SHARE) -> str:
+    """A shorter version of a note (title None: the profile), written by a model on the host: a full one with
+    room for `fact` (owner, 2026-12-18: "when the note would be too big, it should have an auto clean up and
+    compaction, instead of just hard failure"), or one getting long (no fact, mem_soft_tidy). The callers keep
+    the lines it drops in the note's history (history_add). Fail when it can't."""
+    room = limit - (len("\n- " + fact) if fact else 0)
     if room < 200:
         raise Fail("the new fact alone nearly fills the %s" % ("profile" if title is None else "note"))
     base, key = credentials()
     model = pick_model(base, key, "", model)
-    budget = max(200, min(room, int(limit * MEM_TIDY_SHARE) - len(fact) - 3))
+    budget = max(200, min(room, int(limit * share) - (len(fact) + 3 if fact else 0)))
     why = ""
     for target in (budget, max(200, budget // 2)):          # once more, asking for half, if it ran long
         r = live_chat(base, key, model, mem_tidy_ask(title, text, fact, target), "memory-tidy",
@@ -1480,6 +1682,11 @@ def memory_save(fact: str, note: str = "", replaces: str = "", tidy: bool = True
     for _ in range(2):              # once more if the note changed while it was being tidied
         with Locked(me().profile):
             r, full = _mem_add(fact, note, replaces)
+        if full is None and tidy and note and r.get("ok") and not r.get("already"):
+            n = find_note(list_notes(), note)
+            if n and len(n["text"]) > MEM_SOFT:
+                TIDY_THREADS[(me().id, n["slug"])] = spawn(mem_soft_tidy, n["slug"], model, fact)
+                r["tidying"] = True
         if full is None or not tidy:
             return r
         title, cur, rest, gone, limit, slug = full
@@ -1496,12 +1703,57 @@ def memory_save(fact: str, note: str = "", replaces: str = "", tidy: bool = True
                 pwrite(me().profile, text + "\n")
             else:
                 note_write(slug, note_file({"title": title, "text": text}))
+            when = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            moved = history_add(slug or PROFILE_SLUG, title or "Profile", removed_lines(rest, text), when)
         out = {"ok": True, "where": "your profile" if title is None else 'the note "%s"' % title,
-               "tidied": {"before": cur, "size": len(cur), "to": len(text)}}
+               "tidied": {"before": cur, "size": len(cur), "to": len(text), "moved": moved, "at": when,
+                          "history": history_rel(slug or PROFILE_SLUG)}}
         if gone:
             out["replaced"] = gone
         return out
     return dict(r, tidy_error="the note kept changing while it was being tidied")
+
+
+TIDYING, TIDYING_LOCK, TIDY_THREADS = set(), threading.Lock(), {}
+
+
+def mem_soft_tidy(slug: str, model: str = "", fact: str = "") -> None:
+    """In the background, after a save left the note past MEM_SOFT: a model shortens it (day-by-day entries out,
+    rules and plans kept) and the lines it took out go to the note's history. The fact just saved, when it is
+    still the last line, stays word for word after the tidied lines (so the save's Undo still finds it). A failure
+    changes nothing (the save already went in); the next long save tries again."""
+    k = (me().id, slug)
+    with TIDYING_LOCK:
+        if k in TIDYING:
+            return
+        TIDYING.add(k)
+    try:
+        for _ in range(2):          # once more if a save came in while it was being tidied
+            n = next((x for x in list_notes() if x["slug"] == slug), None)
+            if not n or len(n["text"]) <= MEM_SOFT:
+                return
+            cur = n["text"]
+            lines = cur.split("\n")
+            keep = fact if fact and has_fact(lines[-1], fact) else ""
+            base = "\n".join(lines[:-1]) if keep else cur
+            short = mem_tidy(n["title"], base, keep, NOTE_MAX, model, MEM_SOFT_SHARE)
+            new = short + ("\n- " + keep if keep else "")
+            with Locked(me().profile):
+                now_n = next((x for x in list_notes() if x["slug"] == slug), None)
+                if not now_n or now_n["text"] != cur:
+                    continue
+                note_write(slug, note_file(dict(now_n, text=new)))
+                moved = history_add(slug, now_n["title"], removed_lines(cur, new),
+                                    dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            log("memory: a note was tidied (%d to %d characters, %d lines to its history)" % (len(cur), len(new), moved))
+            return
+    except Fail as e:
+        log("memory: a note could not be tidied: %s" % e)
+    except Exception as e:      # a background thread: say why, never take the home base down
+        log("memory: tidying a note failed: %r" % e)
+    finally:
+        with TIDYING_LOCK:
+            TIDYING.discard(k)
 
 
 def memory_forget(match: str, note: str = "") -> dict:
@@ -1515,19 +1767,24 @@ def memory_forget(match: str, note: str = "") -> dict:
                 return {"removed": 0, "missing": note}
             if not m:
                 note_unlink(n["slug"])
+                history_write(n["slug"], "")
                 return {"removed": 1, "deleted": n["title"], "text": n["text"]}
             lines = n["text"].split("\n")
             keep = [l for l in lines if m not in l.lower()]
             if len(keep) != len(lines):
                 note_write(n["slug"], note_file(dict(n, text="\n".join(keep))))
-            return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
+            out = {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
+            h = history_forget(n["slug"], m)        # forgotten means from the history too
+            return dict(out, history_removed=h) if h else out
         if not m:
             return {"removed": 0}
         lines = read_profile().split("\n")
         keep = [l for l in lines if m not in l.lower()]
         if len(keep) != len(lines):
             pwrite(me().profile, "\n".join(keep).strip() + "\n")
-        return {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
+        out = {"removed": len(lines) - len(keep), "lines": [l for l in lines if m in l.lower()]}
+        h = history_forget(PROFILE_SLUG, m)
+        return dict(out, history_removed=h) if h else out
 
 
 def memory_put_profile(text: str) -> None:
@@ -1559,6 +1816,7 @@ def memory_delete_note(slug: str) -> bool:
     if not slug_ok(slug):
         raise Fail("bad note name")
     with Locked(me().profile):
+        history_write(slug, "")
         return note_unlink(slug)
 
 
@@ -1571,12 +1829,13 @@ def memory_search(query: str, limit: int = 3, minimum: int = 2) -> list:
 
 def memory_block(profile: str, notes: list) -> str:
     """What a scheduled task's system message gets (the chat page writes the same wording)."""
-    parts = []
+    parts, hist = [], history_info()
     if profile.strip():
         parts.append("What you remember about the person (their saved profile):\n"
-                     + profile.strip())
+                     + profile.strip() + ("\n" + history_pointer(PROFILE_SLUG) if PROFILE_SLUG in hist else ""))
     for n in notes:
-        parts.append("Their saved note \"%s\":\n%s" % (n["title"], n["text"]))
+        parts.append("Their saved note \"%s\":\n%s" % (n["title"], n["text"])
+                     + ("\n" + history_pointer(n["slug"]) if n["slug"] in hist else ""))
     if not parts:
         return ""
     return "\n\n".join(parts) + "\n\nUse this when it helps; do not mention it unless asked."
@@ -2281,12 +2540,15 @@ def chat_last_task(base: str, key: str, cid: str, wait: float = CARRY_WAIT) -> s
 
 def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: float,
               out_dir: Path, keep_task: bool) -> dict:
-    body = {"task": s["task"], "model": model, "session": "sched-" + s["id"], "max_minutes": 30}
+    hist, said = s.get("history") or ([], "")
+    body = {"task": s["task"] + said, "model": model, "session": "sched-" + s["id"], "max_minutes": 30}
     if system:
         body["system"] = system
     inherit, files = carried_files(base, key, s, keep_task)
     if inherit:
         body["inherit"] = inherit
+    # the history copies a run is given are never carried: each run gets the current ones (the host skips them too)
+    files = [f for f in files if not re.match(r"^memory/[^/]+-history\.md$", str(f.get("path") or ""))] + hist
     if files:
         body["files"] = files
     st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body)
@@ -2590,7 +2852,9 @@ def run_schedule(sid: str) -> dict:
         base, key = credentials()
         model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
         use_memory = home or state().get("memory") is True
-        system = memory_block(read_profile(), memory_search(s["task"], 3, 3)) if use_memory else ""
+        mem_notes = memory_search(s["task"], 3, 3) if use_memory else []
+        system = memory_block(read_profile(), mem_notes) if use_memory else ""
+        s = dict(s, history=history_files([n["slug"] for n in mem_notes]) if use_memory else ([], ""))
         deadline = started + 3 * 3600
         r = (run_agent(base, key, s, model, system, deadline, out_dir, home) if s.get("tools")
              else run_text(base, key, s, model, system, deadline))
@@ -3013,7 +3277,9 @@ def mem_note(m: dict) -> str:
                 td = o.get("tidied") if isinstance(o.get("tidied"), dict) else None
                 parts.append(("already in %s" if o.get("already") else "saved to %s") % where
                              + (", replacing %d older line%s" % (n, "" if n == 1 else "s") if n else "")
-                             + (" after tidying it to make room (%s to %s characters)" % (td.get("size"), td.get("to")) if td else ""))
+                             + (" after tidying it to make room (%s to %s characters)" % (td.get("size"), td.get("to")) if td else "")
+                             + ("; the note was long, so it is being tidied" if o.get("tidying") else "")
+                             + ("; the lines tidied out are in %s" % (td.get("history") or "its history") if td and td.get("moved") else ""))
         elif o.get("done"):
             parts.append("deleted the note \"%s\"" % o["deleted"] if o.get("deleted")
                          else "removed %d line%s from %s" % (o.get("removed") or 0, "" if o.get("removed") == 1 else "s", where)
@@ -3207,7 +3473,7 @@ def mem_apply(content: str, model: str = "") -> list:
                 r = memory_save(o["text"], o["note"], o.get("replaces", ""), True, model)
                 if r.get("ok"):
                     o["done"] = True
-                    for k in ("already", "replaced", "tidied"):
+                    for k in ("already", "replaced", "tidied", "tidying"):
                         if r.get(k):
                             o[k] = r[k]
                 else:
@@ -3734,13 +4000,14 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     if tools:
         prev = next((m for m in reversed(own) if m.get("kind") == "agent" and dict_or_empty(m.get("agent")).get("id")
                      and TASK_ID.match(str(m["agent"]["id"]))), None)
-        body = {"task": agent_task_text(view, a["text"], a["via"]), "model": model,
+        hist, said = history_files([n["slug"] for n in notes] if here else chat_note_slugs(conv)) if memory else ([], "")
+        body = {"task": agent_task_text(view, a["text"], a["via"]) + said, "model": model,
                 "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
                 "inherit": [prev["agent"]["id"]] if prev else []}
         if system:
             body["system"] = system
-        if a.get("upload"):
-            body["files"] = a["upload"]
+        if a.get("upload") or hist:
+            body["files"] = list(a.get("upload") or []) + hist
         st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body, timeout=180)
         if st == 403 and (a["tools"] is None or a.get("agent")) and not a.get("upload"):
             tools = False               # this key may not use Tools: a plain reply, as the chat page would
@@ -6521,6 +6788,13 @@ def make_handler(home: Home):
                 return self.send(200, memory_put_note(p[1], b.get("title", ""), b.get("text", "")))
             if len(p) == 2 and p[0] == "notes" and method == "DELETE":
                 return self.send(200, {"ok": memory_delete_note(p[1])})
+            if len(p) == 2 and p[0] == "history" and (p[1] == PROFILE_SLUG or slug_ok(p[1])):
+                if method == "GET":
+                    text = history_read(p[1])
+                    return self.send(200, {"slug": p[1], "path": history_rel(p[1]), "text": text}) if text \
+                        else self.send(404, {"error": "no history"})
+                if method == "DELETE":      # Undo of a tidy: ?at=<when> names its section
+                    return self.send(200, {"ok": history_drop(p[1], (q.get("at") or [""])[0])})
             return self.send(404, {"error": "not found"})
 
         def chats(self, method: str, p: list) -> None:
@@ -7661,6 +7935,79 @@ def selftest() -> int:
         seen["job_answer"] = "- Likes y"
         r = memory_save("Lives in Seattle")
         ok(r["ok"] and r["tidied"] and read_profile() == "- Likes y\n- Lives in Seattle", "the profile is tidied the same way")
+        ok(history_read(PROFILE_SLUG).count("- " + "y" * 1590) == 1 and r["tidied"]["moved"] == 1
+           and r["tidied"]["history"] == "memory/_profile-history.md", "the profile's tidied-out line is in its history")
+        history_write(PROFILE_SLUG, "")
+
+        # --- a note's history: the lines a tidy took out, word for word, where an agent finds them (owner,
+        # 2026-12-18: "make sure after tidying the model can still easily find the log")
+        memory_forget("", "Trades")
+        old_text = "\n".join("- Dec %d: bought lunch %s" % (i, "q" * 380) for i in range(1, 11))
+        note_write("trades", note_file({"title": "Trades", "text": old_text}))
+        seen["job_answer"] = "- Exit rule: TP 1.5x"
+        r = memory_save("Open: MU 700p", "Trades")
+        h = history_read("trades")
+        ok(r["tidied"]["moved"] == 10 and h.startswith('# Trades: history\n\nLines tidied out of the note "Trades"')
+           and all(("- Dec %d: bought lunch " % i) + "q" * 380 in h for i in range(1, 11))
+           and h.count(HIST_SECTION) == 1 and r["tidied"]["at"] in h, "a full note's tidied-out lines go to its history, word for word")
+        ok(history_info() == {"trades": {"lines": 10, "last": r["tidied"]["at"]}}, "history_info lists it")
+        hb_files, said = history_files(["trades", "trades", "nothing"])
+        ok([f["path"] for f in hb_files] == ["memory/trades-history.md"] and hb_files[0]["content"].strip() == h
+           and 'memory/trades-history.md (older lines of the note "Trades")' in said
+           and "before saying something wasn't saved or logged" in said, "an agent task gets it as a file, with a line saying what it is")
+        blk = memory_block("", [find_note(list_notes(), "Trades")])
+        ok("in its history, memory/trades-history.md" in blk and "Look there before saying something wasn't saved" in blk,
+           "memory text points to the history")
+        ok(chat_note_slugs({"memory": {"notes": [{"slug": "health"}]}, "messages": [
+            {"role": "assistant", "memOps": [{"op": "remember", "note": "Trades", "done": True},
+                                             {"op": "remember", "note": "Nope", "done": True}]},
+            {"role": "assistant", "memOps": [{"op": "remember", "note": "trades", "ro": True}]}]}) == ["health", "trades"],
+           "Everything sends the histories of a chat's memory notes and the notes it saves to")
+        ok(history_drop("trades", r["tidied"]["at"]) and history_read("trades") == "" and history_info() == {},
+           "Undo of the tidy takes its section out of the history")
+        # past MEM_SOFT after a save: tidied in the background, the fact just saved kept word for word, last
+        note_write("trades", note_file({"title": "Trades", "text": "- Exit rule: TP 1.5x\n" + "\n".join(
+            "- Dec %d (Mon) lunch: %s" % (i, "w" * 300) for i in range(1, 9))}))
+        seen["job_answer"] = "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short"
+        n_jobs = len(seen["jobs"])
+        r = memory_save("Dec 9 (Tue) lunch: salad", "Trades", "", True, "mtplx-qwen4-35b-a3b-8bit")
+        ok(r["ok"] and r.get("tidying") is True and "tidied" not in r, "a save that leaves a note long answers at once, tidying")
+        TIDY_THREADS[(me().id, "trades")].join(30)
+        t = find_note(list_notes(), "Trades")["text"]
+        ask = seen["jobs"][-1][0]
+        ok(t == "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short\n- Dec 9 (Tue) lunch: salad",
+           "the background tidy shortened it and the new fact stayed last, word for word: " + t[:80])
+        ok(len(seen["jobs"]) == n_jobs + 1 and ask.get("model") == "mtplx-qwen4-35b-a3b-8bit"
+           and "Day-by-day entries" in ask["messages"][0]["content"] and "kept word for word in the note's history" in ask["messages"][0]["content"]
+           and "- Dec 9 (Tue) lunch: salad" in ask["messages"][1]["content"] and "Dec 9" not in ask["messages"][1]["content"].split("The new fact")[0],
+           "the tidy request: day-by-day rule, history promise, the fact apart from the lines")
+        h = history_read("trades")
+        ok(all(("- Dec %d (Mon) lunch: " % i) + "w" * 300 in h for i in range(1, 9)) and "Exit rule" not in h
+           and "salad" not in h, "the lines it took out are in the history; the ones it kept are not")
+        ops = mem_apply('<remember note="Trades">Dec 10 (Wed) lunch: soup %s</remember>' % ("v" * 2500))
+        ok(ops[0].get("tidying") is True and "; the note was long, so it is being tidied" in mem_note({"memOps": ops}),
+           "tags: a save that starts a tidy says so")
+        TIDY_THREADS[(me().id, "trades")].join(30)
+        seen["job_answer"] = "Sorry, no."
+        before = find_note(list_notes(), "Trades")["text"]
+        r = memory_save("Dec 11 (Thu) lunch: pasta", "Trades")
+        TIDY_THREADS[(me().id, "trades")].join(30)
+        ok(len(before) > MEM_SOFT and r.get("tidying") and find_note(list_notes(), "Trades")["text"] == before + "\n- Dec 11 (Thu) lunch: pasta",
+           "a background tidy that fails leaves the save as it went in")
+        r = memory_forget("dec 3 (mon)", "Trades")
+        ok(r.get("history_removed") == 1 and "Dec 3 (Mon)" not in history_read("trades") and "Dec 4 (Mon)" in history_read("trades"),
+           "forgetting takes matching lines out of the history too")
+        hist_now = history_read("trades")
+        for i in range(12):     # past HISTORY_MAX the oldest sections go
+            history_add("trades", "Trades", ["- filler %d %s" % (i, "f" * 3000)], "2026-12-%02d 10:00:00" % (i + 1))
+        hh = history_read("trades")
+        ok(len(hh) <= HISTORY_MAX and "- filler 11 " in hh and "- filler 0 " not in hh and hh.startswith("# Trades: history"),
+           "a history keeps the newest %d characters" % HISTORY_MAX)
+        memory_forget("", "Trades")
+        ok(history_read("trades") == "" and not list(history_dir().glob("*.md")), "deleting a note deletes its history")
+        history_write("trades", hist_now)
+        ok(history_read("trades") == hist_now and memory_delete_note("trades") is False and history_read("trades") == "",
+           "deleting a note by name deletes its history (even with no note left)")
         seen.pop("job_answer", None)
         memory_forget("", "Trades")
         PROFILE.write_text("- Prefers short answers\n")
@@ -7733,6 +8080,21 @@ def selftest() -> int:
         run_schedule(a["id"])
         ok(seen["tasks"][-1].get("inherit") == ["agent_abcdefgh"] and "files" not in seen["tasks"][-1],
            "while the host still has the last task, its folder is inherited instead")
+        # memory on: the run gets the histories of the notes in its memory, as files, and is told what they are
+        set_state(memory=True)
+        note_write("garden-log", note_file({"title": "Garden log", "text": "- Raised beds: tomatoes in bed 3"}))
+        with Locked(me().profile):
+            history_add("garden-log", "Garden log", ["- Dec 2: watered the raised beds"], "2026-12-10 09:00:00")
+        g = add_schedule(new_schedule("every 1h", "Check the garden log raised beds", tools=True))
+        run_schedule(g["id"])
+        t3 = seen["tasks"][-1]
+        ok([f["path"] for f in t3.get("files") or []] == ["memory/garden-log-history.md"]
+           and "- Dec 2: watered the raised beds" in t3["files"][0]["content"]
+           and '[Memory history: memory/garden-log-history.md (older lines of the note "Garden log")' in t3["task"]
+           and "in its history, memory/garden-log-history.md" in t3.get("system", ""),
+           "a scheduled agent run gets the note's history as a file, the task says what it is, the memory text points to it")
+        memory_forget("", "Garden log")
+        set_state(memory=False)
         atomic_write(chat_path("conv-carry0001"), json.dumps({"id": "conv-carry0001", "messages": [
             {"role": "assistant", "kind": "agent", "status": "done", "agent": {"id": "agent_chat0001"}},
             {"role": "user", "content": "x"},
@@ -7996,9 +8358,18 @@ def selftest() -> int:
            and e["everything"] and e["title"] == EVERYTHING_TITLE, "everything: Everything shows the answer and the chat")
 
         seen["job_answer"] = '{"chat": 0, "why": "none"}'
+        note_write("cat-names", note_file({"title": "Cat names", "text": "- Likes short cat names"}))
+        with Locked(me().profile):
+            history_add("cat-names", "Cat names", ["- Dec 2: shortlist Miso, Tofu"], "2026-12-09 08:00:00")
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "A good name for a cat?"})
         v = ask_done(a["id"])
         task = seen["tasks"][-1]
+        ok([f["path"] for f in task.get("files") or []] == ["memory/cat-names-history.md"]
+           and "- Dec 2: shortlist Miso, Tofu" in task["files"][0]["content"]
+           and '[Memory history: memory/cat-names-history.md (older lines of the note "Cat names")' in task["task"]
+           and "in its history, memory/cat-names-history.md" in task["system"],
+           "everything: its agent task gets the history of a note in its memory, as a file, and is told what it is")
+        memory_forget("", "Cat names")
         ok(v["status"] == "done" and v["chat"]["id"] == EVERYTHING_ID and "Garden plan" in task["system"]
            and "Everything chat" in task["system"] and task["inherit"] == []
            and "[Answered in the chat “Garden plan”]" in task["task"],
@@ -8966,7 +9337,7 @@ def selftest() -> int:
                and "opencode" not in v["features"] and "browser" not in v["features"] and "people" not in v["features"]
                and "everything" in v["features"], "sharing: Robin's key opens it, for her")
             ok(http("GET", hb + "/api/info", GK)[0] == 200, "sharing: her raw key works too")
-            ok(http("GET", hb + "/api/memory", G)[1] == {"profile": "", "notes": []}, "sharing: none of the owner's memory")
+            ok(http("GET", hb + "/api/memory", G)[1] == {"profile": "", "notes": [], "history": {}}, "sharing: none of the owner's memory")
             ok(all(c["id"] != "ownerchat01" for c in http("GET", hb + "/api/chats", G)[1]["chats"])
                and http("GET", hb + "/api/chats/ownerchat01", G)[0] == 404, "sharing: none of the owner's chats")
             ok(http("POST", hb + "/api/memory/save", G, {"fact": "likes otters"})[0] == 200
@@ -8981,6 +9352,17 @@ def selftest() -> int:
                "sharing: her chats are hers")
             ok(not everywhere(b"otters") and not everywhere(b"badger") and (GR.chats / "robinchat01.json").exists()
                and read_bytes(GR.chats / "robinchat01.json").startswith(SEAL_MAGIC), "sharing: her files are sealed")
+            with as_person(GR), Locked(GR.profile):
+                history_add("garden", "Garden", ["- weasel moved to bed 4"], "2026-12-18 10:00:00")
+            hf = list((GR.mem / "history").glob("*.md"))
+            ok(len(hf) == 1 and SEALED_HISTORY.match(hf[0].name) and read_bytes(hf[0]).startswith(SEAL_MAGIC)
+               and not everywhere(b"weasel") and not everywhere(b"garden-"),
+               "sharing: her notes' histories are sealed, under a hashed name")
+            st, v = http("GET", hb + "/api/memory/history/garden", G)
+            ok(st == 200 and "- weasel moved to bed 4" in v["text"] and v["path"] == "memory/garden-history.md"
+               and http("GET", hb + "/api/memory/history/garden", H)[0] == 404
+               and http("GET", hb + "/api/memory", G)[1]["history"] == {"garden": {"lines": 1, "last": "2026-12-18 10:00:00"}},
+               "sharing: she reads her history; the owner doesn't see it")
             # review A3: one sealed file that won't open leaves the others listed
             bad = OWNER.chats / "badchat0001.json"
             atomic_write(bad, SEAL_MAGIC + os.urandom(80))

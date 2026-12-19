@@ -802,6 +802,34 @@ see "A Windows PC as your home base" above.
   home base out of reach; `memRetry` runs the same change again). The next agent task's transcript
   ends each earlier reply with what its memory tags came to (`(memory: … NOT saved …)`,
   `memNote` / `mem_note`). Plain chat keeps its tags in the history but isn't told the outcome.
+- **Notes tidy themselves before they fill, and nothing is lost** (owner, 2026-12-18: the rule
+  should live in the memory tools, not only in the agent's instructions; "make sure after tidying
+  the model can still easily find the log").
+  - A save that leaves a note past 2,500 characters (`MEM_SOFT`) is answered at once with
+    `tidying: true`, then the note is tidied in the background to at most 40% of its limit
+    (`mem_soft_tidy` on the home base, one at a time per note; `memSoftTidyLocal` for browser-only
+    memory). The fact just saved stays last, word for word. A failure changes nothing.
+  - The tidy prompt (`MEM_TIDY_RULES` / `memTidyAsk`, the same words) keeps rules, targets,
+    decisions and plans even when dated, keeps day-by-day entries only for the newest two days, and
+    says every line left out is kept. The full-note tidy above uses the same prompt.
+  - **History:** every line a tidy takes out goes, word for word, into that note's history, under
+    `## Moved out on <time>`, oldest first, newest 30,000 characters kept (`history_*`; home base
+    `~/.mtplx/memory/history/<slug>.md`, sealed under a hashed `h_…` name on a shared home base;
+    browser-only memory in the same localStorage object, `history`). The profile's history is
+    `_profile`. A forget removes matching history lines too; deleting a note deletes its history;
+    Undo of a tidied save removes that tidy's section (`DELETE /api/memory/history/<slug>?at=`).
+  - **Where models find it:** the history is never in a chat's memory text (keeping that short is
+    the point). Memory text says under a note that has one where it is. Every agent task from the
+    page, Everything or a schedule gets the histories of the profile and of the notes in its memory
+    (for a chat: its memory copy's notes and the notes it saves to) as `memory/<slug>-history.md`,
+    with a line in the task saying what they are and to look there before saying something wasn't
+    saved. The host leaves those files out of the sealed result and never inherits them, so memory
+    still never stays on the host; each task gets the current ones. The host's chat rules also say
+    to look in the folder (`ls -R`, `grep -ri`) before saying something wasn't saved or logged.
+    OpenCode: `memory_history` (a note's history, or lines matching words), `memory_search` also
+    returns matching history lines, `memory_recall` marks notes that have a history. API:
+    `GET /api/memory/history/<slug>` → {slug, path, text}; `GET /api/memory` adds `history`
+    {slug: {lines, last}}.
 - A chat keeps its memory text word for word. Text from before `replaces=` (no `v: 2`) gets the
   current saving instructions in place of its old ones: the page does it once at the next send and
   stores it (`memRenew`); the home base does it on the fly for English text (`mem_text`).

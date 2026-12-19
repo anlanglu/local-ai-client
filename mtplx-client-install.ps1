@@ -2609,6 +2609,7 @@ $memIndex = @'
 //                   it learns something lasting about you or a project (it tells you in one
 //                   line each time, so you can say "forget that")
 //   memory_forget   remove a fact or a whole note
+//   memory_history  the lines a tidy took out of a note, word for word (memory_search covers them too)
 //
 // Where memory lives: plain files you can edit by hand, ~/.mtplx/memory/profile.md and
 // ~/.mtplx/memory/notes/<name>.md on this computer, or on your home base after
@@ -2637,6 +2638,11 @@ const STATE_FILE = path.join(os.homedir(), ".mtplx", "client-state.json");
 const MEM_DIR = path.join(os.homedir(), ".mtplx", "memory");
 const NOTES_DIR = path.join(MEM_DIR, "notes");
 const PROFILE_FILE = path.join(MEM_DIR, "profile.md");
+// A note's history: the lines the home base tidied out of it, word for word and dated (mtplx-assist.py history_*).
+// Read with memory_history; memory_search also shows its lines that match. Memory on this computer has no model to
+// tidy with (the agent tidies a full note itself), so it only reads a history someone left in HISTORY_DIR.
+const HISTORY_DIR = path.join(MEM_DIR, "history");
+const PROFILE_SLUG = "_profile";
 const PROFILE_MAX = 1600; // characters, about 400 tokens: under 1% of a typical request
 const NOTE_MAX = 4000;
 const SECRET = /mtr_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|\b(password|passwd|passcode|pin)\s*[:=]/i;
@@ -2806,9 +2812,24 @@ function replaceLines(text, fact, replaces) {
   return { rest: keep.join("\n").trim(), gone };
 }
 
+function historyLines(text) {
+  return String(text || "").split("\n").filter((l) => l.startsWith("- ") || l.startsWith("## Moved out on "));
+}
 const local = {
   async all() {
-    return { profile: readProfile(), notes: listNotes() };
+    const history = {};
+    let files = [];
+    try { files = readdirSync(HISTORY_DIR).filter((f) => f.endsWith(".md") && !f.startsWith(".")); } catch {}
+    for (const f of files) {
+      let text = "";
+      try { text = readFileSync(path.join(HISTORY_DIR, f), "utf8"); } catch { continue; }
+      const lines = text.split("\n").filter((l) => l.startsWith("- ")).length;
+      if (lines) history[f.slice(0, -3)] = { lines };
+    }
+    return { profile: readProfile(), notes: listNotes(), history };
+  },
+  async history(slug) {
+    try { return readFileSync(path.join(HISTORY_DIR, `${slug}.md`), "utf8").trim(); } catch { return ""; }
   },
   // each change re-reads the file it writes, and retries if the home base changed it meanwhile (H12)
   async save(fact, note, replaces) {
@@ -2897,6 +2918,7 @@ const remote = {
   // an older home base ignores `replaces`: a plain save, as before
   save: (fact, note, replaces) => hb("POST", "/api/memory/save", { fact, note: note || "", ...(replaces ? { replaces } : {}) }),
   forget: (match, note) => hb("POST", "/api/memory/forget", { match: match || "", note: note || "" }),
+  history: (slug) => hb("GET", `/api/memory/history/${encodeURIComponent(slug)}`).then((v) => v.text || "", () => ""),
 };
 const store = () => (homeBase() ? remote : local);
 const where = () => (homeBase() ? `your home base (${homeBase()})` : "~/.mtplx/memory on this computer");
@@ -3004,13 +3026,19 @@ export default Plugin.define({
         execute: async () =>
           guarded(async () => {
             const m = await store().all();
+            const h = m.history || {};
             const notes = m.notes.length
-              ? m.notes.map((n) => `- ${n.title}`).join("\n")
+              ? m.notes.map((n) => `- ${n.title}${h[n.slug] ? " (older lines in its history)" : ""}`).join("\n")
               : "(none)";
+            const anyHistory = Object.keys(h).length;
             return {
               content:
-                `The user's saved profile:\n${m.profile || "(nothing saved yet)"}\n\n` +
-                `Project notes (look one up with memory_search when a task is about it):\n${notes}\n\n` +
+                `The user's saved profile:\n${m.profile || "(nothing saved yet)"}\n` +
+                (h[PROFILE_SLUG] ? "(Older lines of the profile are in its history.)\n" : "") +
+                `\nProject notes (look one up with memory_search when a task is about it):\n${notes}\n\n` +
+                (anyHistory ? "Notes are tidied when they get long: the lines taken out are kept word for word in " +
+                  "the note's history. Before saying something wasn't saved or logged, look with memory_search " +
+                  "(it searches histories too) or memory_history.\n\n" : "") +
                 "When you learn something lasting about the user or one of their projects, save it with " +
                 "memory_save and tell them in one short line. Facts saved during this conversation apply " +
                 "from the next one.",
@@ -3033,13 +3061,37 @@ export default Plugin.define({
             const q = String(input?.query || "").trim();
             if (!q) return { content: "Give a few words to search for." };
             const m = await store().all();
+            const h = m.history || {};
             const hits = m.notes
               .map((n) => ({ n, s: score(q, n) }))
               .filter((x) => x.s >= 2)
               .sort((a, b) => b.s - a.s)
               .slice(0, 3);
-            if (!hits.length) return { content: `No saved note matches "${q}".` };
-            return { content: hits.map(({ n }) => `## ${n.title}\n${n.text || "(empty)"}`).join("\n\n") };
+            // lines tidied out of a note still count: search every history (there are few) for the query's words
+            const qt = tokens(q), older = [];
+            const titles = Object.fromEntries(m.notes.map((n) => [n.slug, n.title]));
+            for (const slug of Object.keys(h)) {
+              const found = [];
+              let when = "";
+              for (const l of historyLines(await store().history(slug))) {
+                if (l.startsWith("## ")) { when = l.slice(16).trim(); continue; }
+                const lt = tokens(l);
+                let k = 0;
+                for (const w of qt) if (lt.has(w)) k++;
+                if (k && (k >= 2 || qt.size === 1)) found.push(when ? `${l} (moved out ${when})` : l);
+              }
+              if (found.length) {
+                older.push(`## Older lines of ${slug === PROFILE_SLUG ? "the profile" : `"${titles[slug] || slug}"`} ` +
+                  `that match (from its history; ${found.length > 15 ? `newest 15 of ${found.length}` : found.length})\n` +
+                  found.slice(-15).join("\n"));
+              }
+            }
+            if (!hits.length && !older.length) return { content: `No saved note or note history matches "${q}".` };
+            return {
+              content: hits.map(({ n }) => `## ${n.title}\n${n.text || "(empty)"}` +
+                (h[n.slug] ? `\n(Older lines of this note are in its history: memory_history "${n.title}".)` : ""))
+                .concat(older).join("\n\n"),
+            };
           }),
       });
       editor.add({
@@ -3095,7 +3147,9 @@ export default Plugin.define({
             }
             const n = (r.replaced || []).length;
             const swapped = n ? ` It replaced ${n} older line${n > 1 ? "s" : ""}: ${r.replaced.map((l) => l.replace(/^-\s*/, "")).join(" | ")}.` : "";
-            const tidied = r.tidied ? ` The note was full, so it was tidied first (${r.tidied.size} to ${r.tidied.to} characters).` : "";
+            const tidied = (r.tidied ? ` The note was full, so it was tidied first (${r.tidied.size} to ${r.tidied.to} characters)` +
+              (r.tidied.moved ? `; the ${r.tidied.moved} line(s) taken out are kept word for word in its history (memory_history).` : ".") : "") +
+              (r.tidying ? " The note is getting long, so it is being tidied now; lines taken out go to its history (memory_history)." : "");
             if (r.already && !n) return { content: `That is already saved in ${r.where}; nothing changed.` };
             return {
               content:
@@ -3123,7 +3177,44 @@ export default Plugin.define({
             if (r.missing) return { content: `There is no note called "${r.missing}".` };
             if (r.deleted) return { content: `Deleted the note "${r.deleted}".` };
             if (r.busy) return { content: "Not removed: memory was being changed elsewhere at the same moment. Try once more." };
-            return { content: r.removed ? `Removed ${r.removed} line(s).` : "Nothing matched, so nothing was removed." };
+            const fromHistory = r.history_removed ? ` Also removed ${r.history_removed} line(s) from its history.` : "";
+            return { content: r.removed || r.history_removed ? `Removed ${r.removed || 0} line(s).${fromHistory}` : "Nothing matched, so nothing was removed." };
+          }),
+      });
+      editor.add({
+        name: "memory_history",
+        options: { codemode: false }, // a normal tool call, not hidden behind Code Mode search
+        description:
+          "Read the history of one of the user's notes (or of their profile): the lines taken out of it when it " +
+          "was tidied, word for word, under the date they were moved. Use it before saying something wasn't saved " +
+          "or logged, or when the user asks about something older than what the note holds now.",
+        input: {
+          type: "object",
+          properties: {
+            note: { type: "string", description: "The note's name. Omit for the profile." },
+            query: { type: "string", description: "Optional words: only lines with them are returned." },
+          },
+        },
+        execute: async (input) =>
+          guarded(async () => {
+            const name = String(input?.note || "").trim();
+            const m = await store().all();
+            const n = name ? findNote(m.notes, name) : null;
+            if (name && !n) return { content: `There is no note called "${name}".` };
+            const slug = n ? n.slug : PROFILE_SLUG, label = n ? `the note "${n.title}"` : "the profile";
+            const text = (m.history || {})[slug] ? await store().history(slug) : "";
+            if (!text) return { content: `${label[0].toUpperCase() + label.slice(1)} has no history: nothing has been tidied out of it.` };
+            const q = tokens(String(input?.query || ""));
+            if (!q.size) return { content: text.slice(-30000) };
+            let when = "";
+            const out = [];
+            for (const l of historyLines(text)) {
+              if (l.startsWith("## ")) { when = l.slice(16).trim(); continue; }
+              const lt = tokens(l);
+              if ([...q].some((w) => lt.has(w))) out.push(when ? `${l} (moved out ${when})` : l);
+            }
+            return { content: out.length ? `Lines in the history of ${label} that match:\n${out.join("\n")}`
+                                        : `No line in the history of ${label} matches; it has ${historyLines(text).filter((l) => l.startsWith("- ")).length} lines in all.` };
           }),
       });
     });
