@@ -10,10 +10,10 @@
       1. Installs Tailscale            (winget install --id Tailscale.Tailscale)
       2. Installs OpenCode             (standalone Windows zip to ~/.opencode/bin)
       3. Installs both plugins: mtplx-session-headers (routing fixes) and
-         mtplx-image-generation (`generate_image`, `cancel_image`,
-         `upscale_image`, `review_image`, `generate_video` and
-         `generate_3d` tools
-         that call the host's media job services — nothing model-related is
+         mtplx-image-generation (`generate_video` and `generate_3d` tools that
+         call the host's media job services, plus file transfer for ComfyUI and
+         Studio; pictures are made with the ComfyUI tools since the image
+         service was retired on 2026-12-19 — nothing model-related is
          installed here)
       4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your
          key can use point at the host's Tailscale URL with your personal API
@@ -638,9 +638,8 @@ if ($SkipOpencode) {
 # Step 3/5: Install MTPLX plugins
 #
 #   • mtplx-session-headers  (routing fixes)
-#   • mtplx-image-generation (generate_image + cancel_image + generate_video
-#     via the host's
-#     job services)
+#   • mtplx-image-generation (generate_video + generate_3d via the host's
+#     job services, and ComfyUI / Studio file transfer)
 #
 # Both talk to the host over Tailscale, so a cheap Windows box works fine:
 # nothing model-related is installed on this machine.
@@ -973,26 +972,31 @@ if ($SkipImage) {
     # Written from a non-expanding here-string, then __MTPLX_BASE__ and
     # __MTPLX_KEY__ are replaced with this host's URL and this user's key.
     $imgIndex = @'
-// MTPLX media generation via MiniMax H3-Image / Qwen Image 2.1 / H3-Video,
-// run on the host.
+// MTPLX media tools, run on the host: MiniMax H3-Video clips, TRELLIS 3D models, and file
+// transfer for the host's ComfyUI kit and Studio.
 //
-// Registers three agent-callable tools, `generate_image`, `generate_video`
-// and `generate_3d` (Microsoft TRELLIS.2-4B, photo -> textured GLB), that call
-// the host's job services over the tailnet:
+// Registers `generate_video` and `generate_3d` (Microsoft TRELLIS.2-4B, photo -> textured
+// GLB), which call the host's job services over the tailnet:
 //
-//   POST <base>/image|video|3d/v1/jobs       -> submit, job id + queue pos
-//   GET  <base>/image|video|3d/v1/jobs/<id>  -> poll status (position too)
-//   GET  <base>/image/v1/jobs/<id>/image     -> finished PNG
+//   POST <base>/video|3d/v1/jobs       -> submit, job id + queue pos
+//   GET  <base>/video|3d/v1/jobs/<id>  -> poll status (position too)
 //   GET  <base>/video/v1/jobs/<id>/video     -> finished MP4
 //   GET  <base>/3d/v1/jobs/<id>/model        -> finished GLB
 //
-// The host serialises jobs behind one MLX lock, so any number of clients can
-// fire at once; each one sees its queue position here through
-// context.progress; files land where the user asks (defaults
-// ~/.mtplx/h3-image-mlx/out and ~/.mtplx/h3-video-mlx/out on this machine).
+// plus comfy_download / comfy_upload and studio_upload / studio_download, which move files
+// between this machine and the ComfyUI kit's and Studio's sealed jobs on the host.
+//
+// Pictures are made, edited, upscaled and reviewed with the ComfyUI kit (the `comfyui` MCP
+// tools): the host's own image service, and with it generate_image, cancel_image,
+// upscale_image and this plugin's review_image, was retired on 2026-12-19. The plugin keeps
+// its id and folder name so installs update in place.
+//
+// Each service queues its jobs, so any number of clients can fire at once; each one sees its
+// queue position here through context.progress; files land where the user asks (defaults
+// ~/.mtplx/h3-video-mlx/out and ~/.mtplx/trellis-silicon/out on this machine).
 // No local model, no Apple Silicon needed — this works the same on Windows.
 //
-// H3-Video jobs are long: one 5-second clip takes roughly 2.2-2.5 hours on
+// H3-Video jobs are long: one 5-second clip takes roughly 1.5-2.5 hours on
 // the host and only 5-second clips are offered, so longer requests would
 // exceed the host's 6-hour per-job timeout. Do not fire video jobs
 // casually; confirm with the user before submitting one.
@@ -1010,29 +1014,19 @@ import { Plugin } from "@opencode/plugin";
 
 const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
 const KEY = "__MTPLX_KEY__";   // your mtr_... API key
-const IMG_API = `${BASE}/image`;
 const VID_API = `${BASE}/video`;
 const T3D_API = `${BASE}/3d`;
 
-const IMG_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-image-mlx", "out");
 const VID_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-video-mlx", "out");
 
 const T3D_OUT_DIR = path.join(os.homedir(), ".mtplx", "trellis-silicon", "out");
 
 const T3D_POLL_MS = 10000;
 const T3D_TIMEOUT_MS = 2 * 60 * 60 * 1000; // queue + generation combined
-const IMG_POLL_MS = 5000;
-const IMG_TIMEOUT_MS = 60 * 60 * 1000; // queue + generation combined
 const VID_POLL_MS = 60000;              // video jobs run for hours
 const VID_TIMEOUT_MS = 7 * 60 * 60 * 1000; // outlasts the host's 6h job cap
 
 const installed = !BASE.startsWith("__") && !KEY.startsWith("__");
-
-const round32 = (value, fallback) => {
-  const raw = Number.isInteger(value) ? value : fallback;
-  const clamped = Math.min(4096, Math.max(256, raw));
-  return Math.round(clamped / 32) * 32;
-};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -1102,116 +1096,6 @@ const lostTouch = (api, jobId, e) =>
   `(${String(e?.message || e).slice(0, 200)}). The job keeps going there: check it ` +
   `later with GET ${api}/v1/jobs/${jobId}.`;
 
-// Ask the host to stop a queued or running job; returns the updated job.
-const cancelJob = async (api, jobId, signal) =>
-  request(`${api}/v1/jobs/${jobId}/cancel`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${KEY}` },
-    signal,
-  }).then((r) => r.json());
-
-// Opt-in prompt enhancer (Phase "optional" of the host plan): a short
-// rewrite through the ROUTER with the user's own key (so memory scheduling
-// and usage logging keep working), tagged with x-mtplx-purpose so the stats
-// page keeps it out of human request counts. It prefers the model the
-// conversation itself is on — already loaded, so no eviction and the fastest
-// answer — and falls back to Qwen4 35B-A3B (unrestricted: every key may use it;
-// the 9B it used before is retired). Any failure, refusal, runaway thinking
-// or slowness (cold model) falls back silently to the original prompt.
-const ENHANCE_TIMEOUT_MS = 25000;
-const ENHANCE_SYSTEM =
-  "You prepare prompts for a text-to-image model. Rewrite the request " +
-  "below as ONE richly detailed English prompt (2-3 sentences): subject, " +
-  "art style, lighting, composition, mood. Keep every part of the user's " +
-  "intent, keep any text to render verbatim in quotes, invent nothing " +
-  "new. Reply with the rewritten prompt only.";
-const ENHANCE_SYSTEM_EDIT =
-  "You prepare instructions for an image-editing model that receives the " +
-  "request together with one or more reference images. Rewrite the request " +
-  "below as ONE precise English instruction (1-2 sentences) saying exactly " +
-  "what to change and what must stay untouched. Keep any text to render " +
-  "verbatim in quotes. Reply with the rewritten instruction only.";
-
-// The router's model table (ids get renamed between releases) is fetched
-// once and cached; entries carry the provider prefix the request needs.
-let routerModels = null;
-const routerModelTable = async (signal) => {
-  if (routerModels) return routerModels;
-  try {
-    const res = await fetch(`${BASE}/router/models`, { signal });
-    routerModels = (await res.json()).providers || [];
-  } catch {
-    /* stays null: retried next call; fallthrough paths below still work */
-  }
-  return routerModels;
-};
-
-// If a whole enhance attempt fails (cold host, runaway thinking, offline),
-// back off for ten minutes instead of burning ENHANCE_TIMEOUT_MS per call.
-// (No timers available in this runtime; the check runs at call time.)
-let enhanceDisabledUntil = 0;
-
-const enhancePrompt = async (prompt, signal, edit = false, sessionModel = "") => {
-  if (Date.now() < enhanceDisabledUntil) return "";
-  try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), ENHANCE_TIMEOUT_MS);
-    const both = AbortSignal.any
-      ? AbortSignal.any([signal, ctl.signal].filter(Boolean))
-      : signal || ctl.signal;
-    try {
-      const table = (await routerModelTable(both)) || [];
-      // Prefer the conversation's own model when it lives on this router
-      // (resident, no memory shuffle), then Qwen4 35B-A3B 8-bit (unrestricted, so it
-      // works for every key; the default since 2026-12-14). Anything else on this
-      // machine is not asked.
-      const wanted = table.find((p) => p.id === sessionModel) ||
-        table.find((p) => p.prefix === "mtplx-qwen48") ||
-        { prefix: "mtplx-qwen48", id: "mtplx-qwen4-35b-a3b-8bit" };
-      const res = await fetch(`${BASE}/${wanted.prefix}/v1/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${KEY}`,
-          "Content-Type": "application/json",
-          "x-mtplx-purpose": "enhance_prompt",
-        },
-        body: JSON.stringify({
-          model: wanted.id,
-          messages: [
-            {
-              role: "user",
-              content: `${edit ? ENHANCE_SYSTEM_EDIT : ENHANCE_SYSTEM}\n\n${prompt}`,
-            },
-          ],
-          // Generous: some router models emit thinking first and the answer
-          // after it. Well-behaved models stop early at no extra cost; a
-          // runaway thinker just hits the cap and we fall back.
-          max_tokens: 1500,
-          temperature: 0.3,
-          stream: false,
-        }),
-        signal: both,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = String(
-        (await res.json())?.choices?.[0]?.message?.content || "",
-      ).trim();
-      // A refusal or an echoed instruction is worse than the original.
-      if (text.length > 8 && text.length < 2000) return text;
-      // Empty content (e.g. all budget spent thinking) will repeat: back off.
-      throw new Error("empty rewrite");
-    } catch (err) {
-      // The user cancelling the tool call is not the host's fault.
-      if (!signal?.aborted) enhanceDisabledUntil = Date.now() + 10 * 60 * 1000;
-      return "";
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch {
-    return "";
-  }
-};
-
 // Read a local image and inline it as base64 for the host service;
 // returns { name, data_base64 }.
 const inlineImage = async (filePath) => {
@@ -1262,530 +1146,6 @@ export default Plugin.define({
   async setup(ctx) {
     await ctx.tool.transform((editor) => {
       editor.add({
-        name: "generate_image",
-        description:
-          "Generate or edit an image on the MTPLX host over the tailnet: " +
-          "MiniMax H3-Image (default, best quality and text rendering) or " +
-          "Qwen Image 2.1 turbo (model: \"qwen\" — quick drafts, variations " +
-          "and edits, but low seed-to-seed variety). Text-to-image, or image " +
-          "editing when reference images are given. Takes roughly 30-120s " +
-          "per 1024x1024 image (longer if the queue is busy) and returns the " +
-          "path of the saved PNG with its seed and size. To refine an image: " +
-          "generate, look at the file if your model accepts image input, " +
-          "then call again with references=[that file] and a prompt " +
-          "describing only the change. Every call writes a new file — keep " +
-          "each version, never overwrite the source image. Pass a result's " +
-          "seed back in to reproduce that image exactly, or change one " +
-          "parameter at a time to compare versions.",
-        input: {
-          type: "object",
-          properties: {
-            prompt: {
-              type: "string",
-              description:
-                "Describe the image to generate, or the edit to apply when references are given. " +
-                "Be concrete: subject, style, lighting, composition.",
-            },
-            model: {
-              type: "string",
-              enum: ["h3", "qwen"],
-              description:
-                "Generation model. Omit for h3 (MiniMax H3-Image): best " +
-                "quality, best at rendering text. Use qwen (Qwen Image 2.1 " +
-                "turbo) for fast drafts, many variations, or quick edits; " +
-                "renders in seconds but keeps compositions similar across " +
-                "seeds.",
-            },
-            width: {
-              type: "integer",
-              description: "Output width in pixels, multiple of 32, 256-4096. Default 1024.",
-            },
-            height: {
-              type: "integer",
-              description: "Output height in pixels, multiple of 32, 256-4096. Default 1024.",
-            },
-            seed: {
-              type: "integer",
-              description:
-                "Optional seed for reproducible output. The host picks a " +
-                "random one when omitted and reports it in the result, so " +
-                "any image can be reproduced later.",
-            },
-            references: {
-              type: "array",
-              items: { type: "string" },
-              description:
-                "Absolute paths to up to 16 reference images to edit. Provide when the task is to " +
-                "edit or remix existing pictures rather than a fresh generation.",
-            },
-            style: {
-              type: "string",
-              description:
-                "Curated host style (implies model qwen). Read the live list " +
-                "with its use-when notes from GET /v1/capabilities -> styles " +
-                "and pick from the user's wording; omit to keep the model's " +
-                "own look. Current catalog: consistency — pixel-stable edits " +
-                "with reference_mode edit (keeps the picture aligned).",
-            },
-            style_strength: {
-              type: "number",
-              description: "Style strength 0-2; default is the style's own.",
-            },
-            negative_prompt: {
-              type: "string",
-              description: "qwen only: what to avoid, e.g. 'blurry, extra fingers'.",
-            },
-            steps: {
-              type: "integer",
-              description: "qwen only: sampler steps 1-64 (turbo default 8).",
-            },
-            memory_mode: {
-              type: "string",
-              enum: ["resident", "prefetch", "micro-fast", "micro"],
-              description:
-                "qwen only: host memory policy; default prefetch — leave it unless asked.",
-            },
-            reference_mode: {
-              type: "string",
-              enum: ["edit", "variation"],
-              description:
-                "qwen only, with references: edit = change what the prompt " +
-                "says (default); variation = re-imagine the image, amount " +
-                "set by strength.",
-            },
-            strength: {
-              type: "number",
-              description:
-                "qwen only, reference_mode variation: 0-1 how much to change.",
-            },
-            transparent: {
-              type: "boolean",
-              description: "qwen only: ask for an RGBA (transparent) PNG.",
-            },
-            enhance_prompt: {
-              type: "boolean",
-              description:
-                "Off by default. Let a host chat model rewrite the prompt into " +
-                "a richer one before rendering — good for short or vague " +
-                "requests; quoted text is kept verbatim. Uses the model your " +
-                "conversation is on (instant when warm); falls back silently " +
-                "to the original prompt when it is cold, busy or refused.",
-            },
-            output_path: {
-              type: "string",
-              description:
-                "Optional path to store the PNG. Absolute, or relative to the home " +
-                "directory; ~ is expanded. If it names a directory (or has no .png " +
-                "extension), the file gets a generated name inside it; if it ends in " +
-                ".png it is used as the file name. Default: ~/.mtplx/h3-image-mlx/out/.",
-            },
-          },
-          required: ["prompt"],
-          additionalProperties: false,
-        },
-        options: { codemode: false },
-        execute: async (input, context) => {
-          if (!installed) {
-            return {
-              content:
-                "Image generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
-                "and replace them with your host URL and mtr_ key.",
-            };
-          }
-          const refs = Array.isArray(input.references)
-            ? input.references.filter((r) => typeof r === "string").slice(0, 16)
-            : [];
-          const missing = refs.filter((r) => !existsSync(r));
-          if (missing.length) {
-            return { content: `Reference image(s) not found: ${missing.join(", ")}` };
-          }
-
-          // Read reference images and inline them as base64 for the host.
-          let references = [];
-          try {
-            for (const refPath of refs) {
-              references.push(await inlineImage(refPath));
-            }
-          } catch (e) {
-            return { content: String(e.message || e) };
-          }
-
-          const deadline = Date.now() + IMG_TIMEOUT_MS;
-          const body = {
-            prompt: String(input.prompt),
-            width: round32(input.width, 1024),
-            height: round32(input.height, 1024),
-          };
-          if (input.model === "qwen" || input.model === "h3") {
-            body.model = input.model;
-          }
-          const modelLabel =
-            body.model === "qwen" ? "Qwen Image 2.1 turbo" : "H3-Image";
-          if (Number.isInteger(input.seed)) body.seed = input.seed;
-          const style = typeof input.style === "string" ? input.style.trim() : "";
-          if (style) body.style = style;
-          if (style && Number.isFinite(input.style_strength)) {
-            body.style_strength = Number(input.style_strength);
-          }
-          // Qwen-only generation options; the host 400s them on h3 jobs.
-          const qwenOnly = {
-            negative_prompt: (v) => typeof v === "string" && v.trim(),
-            steps: (v) => Number.isInteger(v) && v >= 1 && v <= 64,
-            memory_mode: (v) =>
-              ["resident", "prefetch", "micro-fast", "micro"].includes(v),
-            reference_mode: (v) => ["edit", "variation"].includes(v),
-            strength: (v) => typeof v === "number" && v >= 0 && v <= 1,
-            transparent: (v) => v === true,
-          };
-          const dropped = [];
-          // A style implies the qwen model server-side, so qwen-only
-          // fields belong with it even if model was left at h3.
-          const qwenJob = body.model === "qwen" || !!style;
-          for (const [field, ok] of Object.entries(qwenOnly)) {
-            const v = input[field];
-            if (v === undefined || v === null || v === "") continue;
-            if (qwenJob && ok(v)) body[field] = v;
-            else dropped.push(field);
-          }
-          if (references.length) body.references = references;
-
-          // Opt-in prompt enhancement (session model or Qwen4 via the router, user's key). Any
-          // failure or slowness falls back silently to the original prompt.
-          let enhanceNote = "";
-          if (input.enhance_prompt === true) {
-            await context.progress({ status: "Enhancing the prompt…" });
-            const sessionModel =
-              context.extra?.model?.api?.id ||
-              context.extra?.model?.id ||
-              context.model?.id ||
-              context.model?.modelID ||
-              "";
-            const enhanced = await enhancePrompt(
-              String(input.prompt),
-              context.signal,
-              references.length > 0,
-              sessionModel,
-            );
-            if (enhanced) {
-              body.prompt = enhanced;
-              const short = enhanced.length > 160 ? enhanced.slice(0, 157) + "…" : enhanced;
-              enhanceNote = `prompt enhanced before rendering: "${short}"`;
-            } else {
-              enhanceNote = "prompt enhancer unavailable or slow; used the original prompt";
-            }
-          }
-
-          const noteText = (extra) =>
-            [
-              extra,
-              enhanceNote,
-              ...dropped.map((f) => `${f} ignored (qwen-only, this ran on h3)`),
-            ]
-              .filter(Boolean)
-              .map((n) => ` Note: ${n}.`)
-              .join("");
-
-          // 1. Submit the job.
-          let job;
-          try {
-            const res = await request(`${IMG_API}/v1/jobs`, {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${KEY}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify(body),
-              signal: context.signal,
-            });
-            job = await res.json();
-          } catch (e) {
-            return {
-              content:
-                `Could not submit the image job to the MTPLX host (${IMG_API}): ` +
-                `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
-                "image service is running (`tailscale serve status` on the host).",
-            };
-          }
-
-          // 2. Poll until done/failed, surfacing queue position.
-          let status = job;
-          while (status.status === "queued" || status.status === "running") {
-            if (Date.now() > deadline) {
-              return {
-                content:
-                  `Job ${job.job_id} is still ${status.status} after ` +
-                  `${IMG_TIMEOUT_MS / 60000} minutes; check back with ` +
-                  `GET ${IMG_API}/v1/jobs/${job.job_id}, or stop it with the ` +
-                  `cancel_image tool using job id ${job.job_id}.`,
-              };
-            }
-            const pos =
-              typeof status.position === "number" ? status.position : null;
-            await context.progress({
-              status:
-                status.status === "running"
-                  ? `${modelLabel} is generating your image…`
-                  : `Waiting for ${modelLabel} (${pos === 0 ? "next in" : pos} in front of the queue)…`,
-            });
-            await sleep(IMG_POLL_MS);
-            try {
-              status = await pollStatus(IMG_API, job.job_id, context, deadline);
-            } catch (e) {
-              return { content: lostTouch(IMG_API, job.job_id, e) };
-            }
-          }
-
-          if (status.status === "cancelled") {
-            return {
-              content:
-                `Image job ${job.job_id} was cancelled — it no longer holds a ` +
-                "slot in the queue. Resubmit if you still need the image.",
-            };
-          }
-          if (status.status !== "done") {
-            return {
-              content: `Image job ${job.job_id} ${status.status}: ${status.error || "no further detail"}.`,
-            };
-          }
-
-          // 3. Download the PNG to the requested path (default out dir).
-          const outPath = resolveOutput(
-            typeof input.output_path === "string" ? input.output_path.trim() : "",
-            IMG_OUT_DIR,
-            "h3",
-            "png",
-          );
-          await mkdir(path.dirname(outPath), { recursive: true });
-          await writeFile(outPath, await fetchResult(`${IMG_API}/v1/jobs/${job.job_id}/image`, context.signal));
-
-          return {
-            content:
-              `Image saved to ${outPath} (${status.width}x${status.height}` +
-              `${Number.isInteger(status.seed) ? `, seed ${status.seed}` : ""}).` +
-              (Array.isArray(status.notes) && status.notes.length
-                ? ` Note: ${status.notes.join("; ")}.`
-                : "") +
-              noteText(
-                style
-                  ? `style "${status.style || style}" applied on ` +
-                    (status.model === "qwen"
-                      ? "Qwen Image 2.1 turbo"
-                      : "this job's model")
-                  : "",
-              ) +
-              " Tell the user where it is. Do NOT open or read the image file unless " +
-              "you know the current model accepts image input (many text-only " +
-              "models reject it); to turn it into 3D, pass this path straight to " +
-              "generate_3d, which needs no vision. " +
-              "To refine this image, call generate_image again with " +
-              "references=[this file] and a prompt describing only the change; " +
-              "save to a new path so every version survives. " +
-              `Generated by ${status.model === "qwen" ? "Qwen Image 2.1 turbo" : "MiniMax H3-Image"} on the MTPLX host.`,
-            // (the notes are in the noteText above once; they were here a second time: review Q24)
-          };
-        },
-      });
-
-      editor.add({
-        name: "cancel_image",
-        description:
-          "Cancel a queued or running MTPLX image job by its id (the id in " +
-          "generate_image's progress messages and timeout output). A queued " +
-          "job is dropped from the queue; a running job is stopped as soon as " +
-          "its current step ends, freeing the GPU for whoever is next. Only " +
-          "jobs started with the same key can be cancelled; if the id belongs " +
-          "to another key, ask the user for the key that created it.",
-        input: {
-          type: "object",
-          properties: {
-            job_id: {
-              type: "string",
-              description:
-                "Id of the image job to cancel, e.g. from a generate_image " +
-                "timeout message like 'Job <id> is still queued...'.",
-            },
-          },
-          required: ["job_id"],
-          additionalProperties: false,
-        },
-        options: { codemode: false },
-        execute: async (input, context) => {
-          if (!installed) {
-            return {
-              content:
-                "Image generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer first.",
-            };
-          }
-          const jobId = String(input.job_id || "").trim();
-          if (!jobId) {
-            return { content: "Provide the image job id to cancel." };
-          }
-          try {
-            const job = await cancelJob(IMG_API, jobId, context.signal);
-            if (job.status === "cancelled") {
-              return {
-                content:
-                  `Image job ${jobId} is cancelled and no longer holds a ` +
-                  "queue slot.",
-              };
-            }
-            return {
-              content:
-                `Image job ${jobId} was not cancellable (status: ` +
-                `${job.status}).` +
-                (job.status === "done"
-                  ? " It already finished; its image is still downloadable."
-                  : " It may already have finished or stopped."),
-            };
-          } catch (e) {
-            return {
-              content:
-                `Could not cancel image job ${jobId}: ` +
-                `${String(e.message || e).slice(0, 300)}. The id may be wrong, ` +
-                "the job may predate the host's cancel support, or the job " +
-                "belongs to another key.",
-            };
-          }
-        },
-      });
-
-      editor.add({
-        name: "upscale_image",
-        description:
-          "Upscale an image on the MTPLX host with Real-ESRGAN (MLX): 2x or " +
-          "4x, tiled so memory stays flat, alpha preserved. Takes a local " +
-          "file path, submits an upscale job, waits, and saves the result to " +
-          "a NEW file (the original is never modified). Typically tens of " +
-          "seconds to a few minutes plus any queue wait. Best on generated " +
-          "art and photos; it is not a substitute for re-generating at a " +
-          "higher resolution when detail matters.",
-        input: {
-          type: "object",
-          properties: {
-            image: {
-              type: "string",
-              description: "Absolute path of the PNG/JPEG image to upscale.",
-            },
-            scale: {
-              type: "integer",
-              enum: [2, 4],
-              description: "Upscale factor. Default 2.",
-            },
-            output_path: {
-              type: "string",
-              description:
-                "Optional path to store the PNG. Absolute, or relative to the " +
-                "home directory; ~ is expanded. A directory (or a path " +
-                "without .png) gets a generated file name inside it. " +
-                "Default: ~/.mtplx/h3-image-mlx/out.",
-            },
-          },
-          required: ["image"],
-          additionalProperties: false,
-        },
-        options: { codemode: false },
-        execute: async (input, context) => {
-          if (!installed) {
-            return {
-              content:
-                "Image generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer first.",
-            };
-          }
-          const srcPath = input.image
-            ? path.resolve(os.homedir(), String(input.image).replace(/^~/, os.homedir()))
-            : "";
-          if (!srcPath || !existsSync(srcPath)) {
-            return { content: `Image not found: ${srcPath || "(no path given)"}` };
-          }
-          const scale = input.scale === 4 ? 4 : 2;
-          let inlined;
-          try {
-            inlined = await inlineImage(srcPath);
-          } catch (e) {
-            return { content: String(e.message || e) };
-          }
-          const deadline = Date.now() + IMG_TIMEOUT_MS;
-          let job;
-          try {
-            const res = await request(`${IMG_API}/v1/jobs`, {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${KEY}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                operation: "upscale",
-                scale,
-                image_base64: inlined.data_base64,
-              }),
-              signal: context.signal,
-            });
-            job = await res.json();
-          } catch (e) {
-            return {
-              content:
-                `Could not submit the upscale job to the MTPLX host ` +
-                `(${IMG_API}): ${String(e).slice(0, 300)}.`,
-            };
-          }
-          if (job.error) {
-            return { content: `Upscale job refused: ${job.error.message || JSON.stringify(job.error)}` };
-          }
-          let status = job;
-          while (status.status === "queued" || status.status === "running") {
-            if (Date.now() > deadline) {
-              return {
-                content:
-                  `Upscale job ${job.job_id} is still ${status.status} after ` +
-                  `${IMG_TIMEOUT_MS / 3600000} h. Poll GET /image/v1/jobs/` +
-                  `${job.job_id} or cancel it with the cancel_image tool.`,
-              };
-            }
-            const pos = Number(status.position) || 0;
-            await context.progress({
-              status:
-                status.status === "running"
-                  ? `Upscaling ${scale}x…`
-                  : `Waiting for the upscaler (${pos === 0 ? "next in" : pos} in front of the queue)…`,
-            });
-            await new Promise((r) => setTimeout(r, status.status === "running" ? 5000 : 10000));
-            try {
-              // with the key: without it every poll was a 401 and the tool failed
-              status = await pollStatus(IMG_API, job.job_id, context, deadline);
-            } catch (e) {
-              return { content: lostTouch(IMG_API, job.job_id, e) };
-            }
-          }
-          if (status.status !== "done") {
-            return {
-              content: `Upscale job ${job.job_id} ${status.status}: ${status.error || "no further detail"}.`,
-            };
-          }
-          const outPath = resolveOutput(
-            typeof input.output_path === "string" ? input.output_path.trim() : "",
-            IMG_OUT_DIR,
-            "upscaled",
-            "png",
-          );
-          await mkdir(path.dirname(outPath), { recursive: true });
-          await writeFile(outPath, await fetchResult(`${IMG_API}/v1/jobs/${job.job_id}/image`, context.signal));
-          return {
-            content:
-              `Upscaled ${scale}x saved to ${outPath} from ${srcPath}. ` +
-              "The original is untouched. Tell the user where it is; do not " +
-              "open the image unless the current model accepts image input. " +
-              "Upscaled by Real-ESRGAN (MLX) on the MTPLX host.",
-          };
-        },
-      });
-
-      editor.add({
         name: "generate_video",
         description:
           "Generate a short video clip (5 seconds, video + audio) with " +
@@ -1794,14 +1154,19 @@ export default Plugin.define({
           "time). The render itself is hands-free: once submitted it runs on " +
           "the host, survives session restarts via the job id, and the user " +
           "never needs to babysit it. Recommended gates BEFORE the full " +
-          "render: make a keyframe with generate_image, check it with " +
-          "review_image (artifacts, likeness), then optionally `preview: " +
-          "true` (~15-30 min draft) to approve motion and identity-in-motion. " +
-          "If the user has pre-approved, or says 'just run it', run those " +
-          "gates yourself (decide from review_image's verdict) and report " +
-          "back at the end — do not wait at each one. Only ask the user " +
-          "mid-flow when the review verdict is bad and you need a new " +
-          "direction. Returns the path of the saved MP4.",
+          "render: make a keyframe with the ComfyUI kit tools (e.g. a Qwen " +
+          "Image workflow at the canvas size, 1344x768 for 16x9), check it " +
+          "with the kit's review_image on its job:<id>/<file> handle " +
+          "(artifacts, likeness), save it with comfy_download and pass that " +
+          "path as `keyframe`; then optionally `preview: true` (~15-30 min " +
+          "draft) to approve motion and identity-in-motion. If the user has " +
+          "pre-approved, or says 'just run it', run those gates yourself " +
+          "(decide from review_image's verdict) and report back at the end — " +
+          "do not wait at each one. Only ask the user mid-flow when the " +
+          "review verdict is bad and you need a new direction. Returns the " +
+          "path of the saved MP4 (and a still of its first frame: to have " +
+          "the host review it, send it with comfy_upload and pass the " +
+          "upload:<id>/<file> handle to review_image).",
         input: {
           type: "object",
           properties: {
@@ -2000,130 +1365,6 @@ export default Plugin.define({
       });
 
       editor.add({
-        name: "review_image",
-        description:
-          "Have one of the MTPLX host's vision models look at an image and write a review. " +
-          "Use it when your current model cannot see images, or for the standard keyframe " +
-          "check before expensive work: review a keyframe (artifacts, likeness, usability) " +
-          "BEFORE firing an hours-long generate_video, or check the first frame a finished " +
-          "video left behind. (If your current model can see images, you can also just look " +
-          "at the file yourself.) Pass a local file path, or a ComfyUI result/upload handle " +
-          "(job:<id>/<file>, upload:<id>/<file>) as-is: no download needed. Optionally a " +
-          "second image as `reference` to also score likeness 0-10. The default rubric ends " +
-          "the reply with `VERDICT: ok|problem <detail>`; with a reference, " +
-          "`ARTIFACTS: ok|problem <detail>; LIKENESS: <0-10>`. The host uses a vision model " +
-          "that is already loaded when it can, so it is usually quick; a cold load takes up to " +
-          "a minute or two. Asking the same review twice within 10 minutes returns the first " +
-          "answer, so do not send duplicates. It does not wait in the image queue.",
-        input: {
-          type: "object",
-          properties: {
-            image: {
-              type: "string",
-              description:
-                "The image to review: an absolute path (relative paths resolve from the " +
-                "home directory; ~ is expanded), or a ComfyUI handle job:<id>/<file> / " +
-                "upload:<id>/<file> exactly as the comfyui tools returned it.",
-            },
-            reference: {
-              type: "string",
-              description:
-                "Optional reference image (e.g. a portrait the user provided), as a path or " +
-                "a handle; the review then also scores likeness 0-10.",
-            },
-            question: {
-              type: "string",
-              description:
-                "Optional review prompt replacing the default rubric " +
-                "(keep it short, e.g. 'does the sign text read HOTEL?').",
-            },
-          },
-          required: ["image"],
-          additionalProperties: false,
-        },
-        options: { codemode: false },
-        execute: async (input, context) => {
-          if (!installed) {
-            return {
-              content:
-                "Image review is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX " +
-                "client installer, or edit " +
-                "~/.config/opencode/plugins/mtplx-image-generation/index.js " +
-                "and replace them with your host URL and mtr_ key.",
-            };
-          }
-          const resolveIn = (p) =>
-            path.resolve(
-              os.homedir(),
-              String(p).trim().replace(/^~/, os.homedir()),
-            );
-          // A ComfyUI result or upload stays on the host: send the handle, not the bytes.
-          const isHandle = (v) => COMFY_HANDLE.test(String(v || "").trim());
-          const body = {};
-          try {
-            if (isHandle(input.image)) {
-              body.image_handle = String(input.image).trim();
-            } else {
-              const imgPath = resolveIn(input.image);
-              if (!existsSync(imgPath)) {
-                return { content: `Image not found: ${imgPath}` };
-              }
-              body.image_base64 = (await inlineImage(imgPath)).data_base64;
-            }
-            if (typeof input.reference === "string" && input.reference.trim()) {
-              if (isHandle(input.reference)) {
-                body.reference_handle = input.reference.trim();
-              } else {
-                const refPath = resolveIn(input.reference);
-                if (!existsSync(refPath)) {
-                  return { content: `Reference image not found: ${refPath}` };
-                }
-                body.reference_base64 = (await inlineImage(refPath)).data_base64;
-              }
-            }
-          } catch (e) {
-            return { content: String(e.message || e) };
-          }
-          if (typeof input.question === "string" && input.question.trim()) {
-            body.question = input.question.trim();
-          }
-          await context.progress({
-            status:
-              "Asking the MTPLX host's vision model to review the image " +
-              "(quick if a vision model is loaded, up to a minute or two if not)…",
-          });
-          let out;
-          try {
-            const res = await request(`${IMG_API}/v1/review`, {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${KEY}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify(body),
-              signal: context.signal,
-            });
-            out = await res.json();
-          } catch (e) {
-            return {
-              content:
-                `Could not review the image on the MTPLX host (${IMG_API}): ` +
-                `${String(e).slice(0, 300)}. Check Tailscale is up and the ` +
-                "host's image service is running.",
-            };
-          }
-          return {
-            content:
-              `Vision review (${out.model}${out.cached ? ", same answer as a moment ago" : ""}):\n${out.review}` +
-              (out.truncated
-                ? "\n(reply hit the token budget — retry with a shorter question)"
-                : ""),
-          };
-        },
-      });
-
-      editor.add({
         name: "generate_3d",
         description:
           "Turn a photo or picture of an object into a textured 3D model " +
@@ -2131,7 +1372,8 @@ export default Plugin.define({
           "over the tailnet. Takes roughly 3-10 minutes (more at higher " +
           "resolution or if the queue is busy) and returns the path of the " +
           "saved .glb. Works best on a single object on a plain background. " +
-          "Takes the image by file path (e.g. the path generate_image returned); " +
+          "Takes the image by file path (e.g. a ComfyUI kit result saved with " +
+          "comfy_download); " +
           "you do not need to look at or read the image, so it works even when " +
           "the current model has no vision.",
         input: {
@@ -2382,7 +1624,8 @@ export default Plugin.define({
           "input (editing, inspiration, masks, upscaling). The kit cannot read files on " +
           "this machine; this uploads the image sealed to your key and returns a handle " +
           "like upload:<id>/<file>. Pass that handle as image_path (or in a list of " +
-          "images) to run_workflow / run_preset / postprocess_saved_output. Result " +
+          "images) to run_workflow / run_preset / postprocess_saved_output, or to " +
+          "review_image to have a host vision model look at a local picture. Result " +
           "handles from earlier jobs (job:<id>/<file>) work the same way, no upload needed.",
         input: {
           type: "object",
@@ -2588,7 +1831,7 @@ export default Plugin.define({
     }
     Set-Content -Path $IMAGE_PLUGIN_INDEX -Value $imgIndex -Encoding UTF8
     Set-Content -Path $IMAGE_PLUGIN_PKG -Value $imgPkg -Encoding UTF8
-    Ok "plugin written to $IMAGE_PLUGIN_DIR (host: $Base/image + $Base/video)"
+    Ok "plugin written to $IMAGE_PLUGIN_DIR (host: $Base/video + $Base/3d)"
 }
 
 # >>> memory plugin (a copy of plugins/mtplx-memory/: run embed.py after editing it)
@@ -3762,20 +3005,6 @@ if ($NoVerify) {
         Err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
     }
 
-    Info "Checking the host-side image job service..."
-    try {
-        $imgHealth = Get-Url "${Base}/image/health"
-        if ($imgHealth) {
-            Ok "image service reachable: $imgHealth"
-        } else {
-            Warn "Image service returned empty response at ${Base}/image/health."
-        }
-    } catch {
-        Warn "Could not reach the image service at ${Base}/image/health."
-        Warn "  → the host's mtplx-image service may not be running; generate_image"
-        Warn "    will report that until the host restarts it."
-    }
-
     Info "Checking the host-side video job service..."
     try {
         $vidHealth = Get-Url "${Base}/video/health"
@@ -3849,7 +3078,7 @@ if ($NoVerify) {
     Write-Output "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
     Write-Output "         opencode"
     Write-Output "  2. It starts on Qwen4 35B-A3B 8-bit; switch with /models."
-    Write-Output "  3. Ask it to generate an image (generate_image, ~1 min) or a"
+    Write-Output "  3. Ask it for a picture (the ComfyUI tools, about a minute) or a"
     Write-Output "     5-second clip (generate_video, ~2.5 h on the host — confirm"
     Write-Output "     before firing one; the tool waits and saves the MP4 locally)."
     Write-Output ""

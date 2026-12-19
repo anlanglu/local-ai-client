@@ -40,53 +40,35 @@ the host; `--update` deletes them from an old config.
 
 ### Media generation (runs on the host)
 
-The installer also sets up **image and video generation with MiniMax
-H3-Image / H3-Video** via an OpenCode plugin that registers
-`generate_image`, `cancel_image`, `upscale_image`, `review_image`,
-`generate_video` and `generate_3d` tools — but the
-models run **on the
-host MacBook**, not on your machine. The plugin submits a job to the host's
-image/video service over Tailscale, shows your queue position while you
-wait, and saves the finished PNG to `~/.mtplx/h3-image-mlx/out/` (or the
-MP4 to `~/.mtplx/h3-video-mlx/out/`; `%USERPROFILE%\.mtplx\...` on
-Windows) — or anywhere else you ask for ("save it to my Desktop" works:
-the tool accepts an output path). A 1024×1024 image takes roughly 20–30 s
-on the host plus any queue wait; **a 5-second video clip takes roughly
-2.2–2.5 hours**, so only ask for one when you really want it (and keep the
-session open, or re-check later with the job id shown in the tool output).
-Every image job gets a seed — yours, or a random one the host reports back —
-so you can ask the agent to reproduce or tweak a finished image; ask it to
-"refine" a result and it will edit the saved PNG directly with a follow-up
-call instead of rolling a fresh image. `cancel_image` stops a queued or
-running image job when the id shows up in a timeout message and you no
-longer want to wait.
-Jobs are serialised on a single host-side lock, so heavy traffic just means
-a longer queue, and you need no local model, disk, or Apple Silicon. This
-works the same on Windows. `generate_image` can take one or more local
-reference images and the host will edit them; `generate_video` can animate
-a local keyframe image (as the first or last frame of the clip). Completed
-video clips also come down with a first-frame PNG you (or an agent with
-vision) can look at without the MP4. **A video is a two-step decision**:
-`generate_video` takes `preview: true` for a ~15–30 min draft render on a
-half-size canvas (draft-grade sharpness by design — it's for approving
-motion, composition and identity-in-motion), and `review_image` lets any
-agent — even a text-only one — ask the host's vision model whether an
-image has artifacts or how closely a generated face matches a reference
-(0–10), in seconds instead of hours. The intended gate order for a clip:
-keyframe → `review_image` → your OK on the still → preview → your OK on
-the motion → full render. Or say **"just run it"**: the agent then gates
-itself on `review_image`'s verdict, fires the render, and reports back —
-you are never anchored to the desk, the render runs on the host and
-survives your session closing (check on it later with the job id). `upscale_image` runs Real-ESRGAN on
-the host (2x or 4x, saved to a new file). Ask for a **style** and the agent
-can apply a curated LoRA (anime, voxel, clay, outrun, outpaint, object
-removal, …) — the host publishes the current list with its use-when notes.
-`enhance_prompt: true` lets a host chat model rewrite a short prompt into a
-richer one before rendering; if the enhancer is cold or busy your original
-prompt is used, untouched. The
-weights are gated behind the MiniMax Community License (not usable in
-US/EU/UK/South Korea, and not for improving other AI models). Use
-`--skip-image` / `-SkipImage` if you don't want either tool at all.
+**Pictures** come from the host's ComfyUI kit (the `comfyui` MCP tools the installer
+adds): text to image, edits, masks, upscaling and a `review_image` tool that has a host
+vision model check a result. `comfy_upload` sends a local picture to it and
+`comfy_download` saves results on your computer (`~/.mtplx/comfy-out/` by default). The
+host's own image service (MiniMax H3-Image and Qwen Image behind `generate_image`,
+`cancel_image`, `upscale_image` and the plugin's `review_image`) was **retired on
+2026-12-19**; `--update` removes those tools, and an old install gets a message pointing
+to ComfyUI if it still calls them.
+
+**Video**: the plugin registers `generate_video` (MiniMax H3-Video) — the model runs **on
+the host MacBook**, not on your machine. The plugin submits a job to the host's video
+service over Tailscale, shows your queue position while you wait, and saves the MP4 to
+`~/.mtplx/h3-video-mlx/out/` (`%USERPROFILE%\.mtplx\...` on Windows) — or anywhere else
+you ask for ("save it to my Desktop" works: the tool accepts an output path). **A
+5-second clip takes roughly 1.5–2.5 hours**, so only ask for one when you really want it
+(and keep the session open, or re-check later with the job id shown in the tool output).
+`generate_video` can animate a local keyframe image (as the first or last frame of the
+clip). Completed clips also come down with a first-frame PNG you (or an agent with vision)
+can look at without the MP4. **A video is a two-step decision**: `preview: true` gives a
+~15–30 min draft on a half-size canvas (draft-grade sharpness by design — it's for
+approving motion, composition and identity-in-motion). The intended gate order: a
+keyframe made with the ComfyUI tools → ComfyUI's `review_image` on it → your OK on the
+still → `comfy_download` it and pass it as the keyframe → preview → your OK on the motion
+→ full render. Or say **"just run it"**: the agent then gates itself on the review's
+verdict, fires the render, and reports back — the render runs on the host and survives
+your session closing (check on it later with the job id). The H3 weights are gated
+behind the MiniMax Community License (not usable in US/EU/UK/South Korea, and not for
+improving other AI models). Use `--skip-image` / `-SkipImage` if you don't want the
+plugin at all.
 
 ### Image-to-3D (runs on the host)
 
@@ -252,9 +234,9 @@ opencode
 - Switch models with `/models`
 - Subagents use the same model as the main agent (it is already loaded)
 - Ask for an image (e.g. "draw me a…") or a short clip (e.g. "animate
-  this") — the agent uses the `generate_image` / `generate_video` tools,
-  which run on the host; they are not router models. Video jobs take hours,
-  so confirm with the agent before firing one.
+  this") — the agent uses the ComfyUI tools / `generate_video`, which run on
+  the host; they are not router models. Video jobs take hours, so confirm
+  with the agent before firing one.
 - The first request to a model that is not loaded waits ~11 s while it
   loads. Later requests are fast.
 
