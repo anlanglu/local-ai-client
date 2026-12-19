@@ -261,10 +261,12 @@ it a **quiet check** instead, and a run that finds nothing stays out of the chat
 - A run that found something you asked to hear about, or did something (an order, a booking, a
   message), is posted to the chat and notifies you, as any schedule does. So is any other answer:
   when in doubt it posts.
-- The chat it posts to shows one line under its messages that changes in place, for example
-  "⏰ NVDA watch · Checked 10:45 AM · nothing to report". Tap it to see what it checked, how many
-  checks in a row found nothing, when it last posted and when it checks next. Settings → **Home
-  base** shows the same under the schedule.
+- Nothing about those runs appears in the chat. Instead the chat it posts to gets a **Checks**
+  button next to Tools, Memory and Browser, with the number of checks since your last message (a
+  posted result or a message from you starts the count again). Tap it for every run, newest first:
+  when it ran and how it went, and, tapped open, what it checked, how long it took, the model and
+  its tool calls. **Check Now** there runs it at once. The home base keeps each check's runs for a
+  week (500 at most).
 - If a run fails, the failure is posted once. The same failure at the next runs is only recorded,
   until a run works again.
 - Turn it on with **Only Post When It Finds Something**, in the add form or under any schedule in

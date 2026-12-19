@@ -2536,6 +2536,37 @@ QUIET_RULE = (
     "sent) or when you found what they asked to hear about.]")
 QUIET_NOTE_MAX = 300
 QUIET_FLAG = ".quiet"           # in a run's results folder: it found nothing (the newest is kept, for carrying)
+# Each quiet check keeps a log of its runs (the chat page's Checks button lists them, owner 2026-12-19: the
+# runs with nothing to report "hidden inside the button"): when, how it went, its one line, the model, the
+# tool calls. Newest last; the last CHECK_LOG_MAX runs within CHECK_LOG_DAYS.
+CHECK_LOG = "checks.json"
+CHECK_LOG_MAX = 500             # 5 days of a check every 15 minutes
+CHECK_LOG_DAYS = 7
+
+
+def check_log(sid: str) -> list:
+    v = pread_json(me().results / sid / CHECK_LOG, [])
+    return v if isinstance(v, list) else []
+
+
+def check_log_add(sid: str, entry: dict) -> None:
+    f = me().results / sid / CHECK_LOG
+    with Locked(f):
+        cut = now() - CHECK_LOG_DAYS * 86400
+        items = [x for x in check_log(sid) if isinstance(x, dict) and (x.get("at") or 0) >= cut]
+        pwrite(f, json.dumps((items + [entry])[-CHECK_LOG_MAX:], ensure_ascii=False))
+
+
+def check_entry(started: float, ended: float, status: str, note: Optional[str], r: dict, model: str,
+                error: str) -> dict:
+    """One run, for the log: `quiet` (nothing to report), `posted` (in the chat), `error` (posted once) or
+    `error-again` (only recorded)."""
+    clip = lambda v, n: (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))[:n]
+    return {"at": started, "ended": ended, "status": status, "note": note or "", "model": model or "",
+            "answer": (r.get("answer") or "")[:600], "error": error[:400], "steps": r.get("steps") or 0,
+            "tools": [{"tool": clip(t.get("tool") or "", 60), "input": clip(t.get("input") or "", 240),
+                       "status": clip(t.get("status") or "", 20)} for t in (r.get("tools") or [])[:40]
+                      if isinstance(t, dict)]}
 
 
 def quiet_note(answer: str) -> Optional[str]:
@@ -2635,6 +2666,12 @@ def run_schedule(sid: str) -> dict:
             cur = next((x for x in load_schedules() if x["id"] == sid), s)
             change["last_check"] = {"at": started, "ended": ended, "note": note if status == "done" else None,
                                     "posted": posted}
+            try:
+                check_log_add(sid, check_entry(started, ended, "quiet" if note is not None and status == "done" else
+                                               "posted" if status == "done" else "error" if posted else "error-again",
+                                               note, r, model, error))
+            except Exception as e:  # noqa: BLE001 — the log is a convenience: the run's status still counts
+                log("schedule %s: could not add to its log: %s" % (sid, log_why(e)))
             change["quiet_runs"] = int(cur.get("quiet_runs") or 0) + 1 if note is not None and status == "done" else 0
             change["fail_told"] = status != "done" and (told or posted)
             if posted and status == "done":
@@ -6628,6 +6665,11 @@ def make_handler(home: Home):
                 return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
                 return self.send(200, {"ok": remove_schedule(p[0])})
+            if len(p) == 2 and p[1] == "checks" and method == "GET":
+                # a quiet check's runs, newest first (the chat page's Checks button)
+                if not any(s["id"] == p[0] for s in load_schedules()):
+                    return self.send(404, {"error": "no such schedule"})
+                return self.send(200, {"checks": list(reversed(check_log(p[0])))})
             if len(p) == 2 and p[1] == "run" and method == "POST":
                 if not any(s["id"] == p[0] for s in load_schedules()):
                     return self.send(404, {"error": "no such schedule"})
@@ -8227,6 +8269,21 @@ def selftest() -> int:
         ok(sq["last_status"] == "quiet" and not sq["fail_told"] and len(wc["messages"]) == 8
            and seen["tasks"][-1].get("inherit") == ["agent_report01"],
            "quiet: once it works again a later failure would be posted; it starts from the report's folder")
+        st, v = http("GET", hb + "/api/schedules/%s/checks" % q["id"], H)
+        cl = v.get("checks") or []
+        ok(st == 200 and [c["status"] for c in cl] == ["quiet", "error-again", "error", "posted", "quiet", "quiet", "quiet"]
+           and cl[0]["at"] >= cl[1]["at"], "quiet: its log lists every run, newest first, with how each went")
+        ok(cl[0]["note"] == "NVDA at 183.10" and cl[0]["model"] == "mtplx-qwen4-35b-a3b-8bit" and cl[0]["steps"] == 2
+           and cl[0]["tools"] == [{"tool": "websearch", "input": "x", "status": "done"}] and cl[0]["ended"] >= cl[0]["at"]
+           and "may not use the agent" in cl[1]["error"] and cl[3]["answer"].startswith("NVDA crossed 185"),
+           "quiet: each run's log has its line, model, steps, tool calls, and any error or posted answer")
+        ok(http("GET", hb + "/api/schedules/nosuch000/checks", H)[0] == 404, "quiet: no log for an unknown schedule")
+        globals()["CHECK_LOG_MAX"] = 3
+        check_log_add(q["id"], {"at": 1, "status": "quiet"})           # older than a week: dropped at the next add
+        ok(len(check_log(q["id"])) == 3 and check_log(q["id"])[-1]["at"] == 1, "quiet: the log keeps its newest runs")
+        check_log_add(q["id"], {"at": now(), "status": "quiet"})
+        ok(len(check_log(q["id"])) == 3 and all(x["at"] > 1 for x in check_log(q["id"])), "quiet: runs older than a week go")
+        globals()["CHECK_LOG_MAX"] = 500
         st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"quiet": False})
         ok(st == 200 and v["quiet"] is False and v["chat"] == "conv-watch0001", "quiet: switched off, its chat kept")
         st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"chat": ""})
