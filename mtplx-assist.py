@@ -21,7 +21,7 @@ Levels (the same files at every level, so moving up keeps everything):
 
 Commands
   memory [on|off|status]           memory for OpenCode on this computer
-  schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]
+  schedule add "<when>" "<task>" [--tools] [--quiet] [--model ID] [--name NAME]
   schedule list | remove ID | run ID | results [ID]
   home setup [--port N] [--origin URL ...]   make this computer your home base (a launchd job
                                              on a Mac, a systemd user service on Linux, a Task
@@ -45,6 +45,10 @@ Commands
 plus the MCP servers you connected in the chat page's Settings for that model). Without
 it the task is one plain chat reply. Either way it runs in the host's background queue,
 so it never makes a live chat wait.
+
+--quiet makes it a quiet check: a run that finds nothing to tell answers one "NOTHING TO REPORT"
+line, which is only recorded (when it checked, and what); only a run that found something or did
+something is saved as a result and notifies you. A failure is told once, not at every run.
 
 Your key comes from the OpenCode config the MTPLX client installer wrote, or from
 ~/.mtplx/homebase.key (mode 600; the home base installer asks for it). The home base itself
@@ -1836,7 +1840,7 @@ def sched_chat_id(chat) -> str:
 
 
 def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "",
-                 chat: str = "") -> dict:
+                 chat: str = "", quiet: bool = False) -> dict:
     task = str(task or "").strip()
     if not task:
         raise Fail("give the task to run")
@@ -1845,8 +1849,8 @@ def new_schedule(when: str, task: str, tools: bool = False, model: str = "", nam
     w = parse_when(when)
     return {"id": uuid.uuid4().hex[:10], "name": (name or task.split("\n")[0])[:60].strip(),
             "when": describe_when(w), "spec": w, "task": task, "tools": bool(tools),
-            "model": model or "", "chat": sched_chat_id(chat), "created": now(), "last_run": 0,
-            "last_status": "", "enabled": True}
+            "model": model or "", "chat": sched_chat_id(chat), "quiet": bool(quiet), "created": now(),
+            "last_run": 0, "last_status": "", "enabled": True}
 
 
 def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
@@ -2133,7 +2137,7 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
     deletes each task when it has its result), the copy saved here from the last run is uploaded
     instead. Before 2026-12-12 every scheduled run started empty."""
     tid, cid = "", s.get("chat") or ""
-    if home and cid and CHAT_ID.match(cid):
+    if home and cid and CHAT_ID.match(cid) and not quiet_own_folder(s, cid):
         tid = chat_last_task(base, key, cid)
     tid = tid or str(s.get("last_task") or "")
     if TASK_ID.match(tid):
@@ -2158,6 +2162,26 @@ def carried_files(base: str, key: str, s: dict, home: bool) -> tuple:
             files.append({"path": str(rel), "content": base64.b64encode(data).decode(), "encoding": "base64"})
         return [], files
     return [], []
+
+
+def chat_newest_task(cid: str) -> str:
+    """The task id of the newest agent reply in a chat, as stored here, or ""."""
+    for m in reversed((pread_json(chat_path(cid), {}) or {}).get("messages") or []):
+        a = m.get("agent") if isinstance(m, dict) else None
+        tid = str(a.get("id") or "") if isinstance(a, dict) else ""
+        if m.get("kind") == "agent" and TASK_ID.match(tid):
+            return tid
+    return ""
+
+
+def quiet_own_folder(s: dict, cid: str) -> bool:
+    """A quiet check's runs that found nothing are not in its chat, so the chat's last agent reply is
+    older than its own last run: it starts from its own folder. Only when the person has talked to an
+    agent in that chat since its last run (the chat's newest agent reply is not the one it saw then)
+    does it start from the chat's, as other schedules do."""
+    if not s.get("quiet") or not TASK_ID.match(str(s.get("last_task") or "")):
+        return False
+    return chat_newest_task(cid) == str(s.get("chat_seen") or "")
 
 
 CARRY_ASK = 3               # the chat's newest agent replies asked about, newest first
@@ -2496,6 +2520,46 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
         log("notifications: %s" % log_why(e))
 
 
+# A quiet schedule (owner, 2026-12-19: a check every 15 minutes that should "only print out the result if
+# something was done based on that check", without flooding the chat). Each run is told to answer one
+# NOTHING TO REPORT line when there is nothing to tell. Such a run adds nothing to its chat and sends no
+# notification: the schedule records when it checked and that line (`last_check`), which the chat page
+# shows as one line that changes in place. A run that found or did something is posted as usual. A failure
+# is posted once (`fail_told`), not at every run, until a run works again.
+QUIET_RULE = (
+    "\n\n[This is a quiet check that runs on its own (%s). The person hears from it only when it matters. "
+    "If nothing needs their attention and you did nothing for them, reply with only one short line: "
+    "\"NOTHING TO REPORT: \" and what you checked, for example \"NOTHING TO REPORT: NVDA at 182.40, still under "
+    "the 185 alert\". Keep those exact English words at the start, whatever language you use after them. "
+    "Otherwise reply as usual with what you found or did: that reply is posted to them and notifies them. "
+    "Never answer NOTHING TO REPORT after you took an action for them (an order, a booking, a message "
+    "sent) or when you found what they asked to hear about.]")
+QUIET_NOTE_MAX = 300
+QUIET_FLAG = ".quiet"           # in a run's results folder: it found nothing (the newest is kept, for carrying)
+
+
+def quiet_note(answer: str) -> Optional[str]:
+    """What a quiet run checked, when its answer says it has nothing to report; None when it is a
+    report (anything else, or a long text after the words: posting is the safe side)."""
+    t = re.sub(r"<think>[\s\S]*?</think>", "", str(answer or "")).strip()
+    t = re.sub(r"^[\s*_`>#\-\[\]]+", "", t)
+    m = re.match(r"nothing to report\b[\s*_`\]]*[:：.,\-—–]?\s*([\s\S]*)$", t, re.I)
+    if not m:
+        return None
+    rest = re.sub(r"^[*_`\s]+|[*_`\s]+$", "", m.group(1))
+    if len(rest) > 500 or rest.count("\n") > 2:
+        return None
+    return re.sub(r"\s+", " ", rest)[:QUIET_NOTE_MAX]
+
+
+def prune_quiet(sid: str, keep: Path) -> None:
+    """Runs that found nothing keep only their newest folder (the next run may start from it): a check
+    every 15 minutes would otherwise leave 96 folders a day."""
+    for f in (me().results / sid).glob("*/" + QUIET_FLAG):
+        if f.parent != keep:
+            shutil.rmtree(f.parent, ignore_errors=True)
+
+
 def run_schedule(sid: str) -> dict:
     s = next((x for x in load_schedules() if x["id"] == sid), None)
     if not s:
@@ -2505,6 +2569,9 @@ def run_schedule(sid: str) -> dict:
     stamp = dt.datetime.fromtimestamp(started).strftime("%Y%m%d-%H%M%S")
     out_dir = me().results / sid / stamp
     home = is_home_base()
+    quiet = bool(s.get("quiet"))
+    cid0 = s.get("chat") or ""
+    seen_task = chat_newest_task(cid0) if home and quiet and CHAT_ID.match(cid0) else ""
     try:
         base, key = credentials()
         model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
@@ -2512,9 +2579,10 @@ def run_schedule(sid: str) -> dict:
         mem_notes = memory_search(s["task"], 3, 3) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
         s = dict(s, history=history_files([n["slug"] for n in mem_notes]) if use_memory else ([], ""))
+        job = dict(s, task=s["task"] + QUIET_RULE % s["when"]) if quiet else s    # the chat still shows the task as written
         deadline = started + 3 * 3600
-        r = (run_agent(base, key, s, model, system, deadline, out_dir, home) if s.get("tools")
-             else run_text(base, key, s, model, system, deadline))
+        r = (run_agent(base, key, job, model, system, deadline, out_dir, home) if s.get("tools")
+             else run_text(base, key, job, model, system, deadline))
         status, error = "done", ""
     except Fail as e:
         r, status, error, model = {"answer": "", "files": [], "tools": [], "usage": {}, "kind": "chat",
@@ -2530,6 +2598,7 @@ def run_schedule(sid: str) -> dict:
                                    "task_id": ""}, "error", "the run failed (%s: %s)" % (type(e).__name__, e), \
             locals().get("model", "")
     ended = now()
+    note = quiet_note(r["answer"]) if quiet and status == "done" else None      # None: posted as usual
     text = ("# %s\n\nRan %s · %s · %s · %s\n\n## Task\n\n%s\n\n## Answer\n\n%s\n" % (
         s["name"], dt.datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M"), s["when"],
         model or "no model", fmt_dur(ended - started), s["task"],
@@ -2537,21 +2606,55 @@ def run_schedule(sid: str) -> dict:
     made = [f for f in r["files"] if f.get("new") is not False]       # not the ones carried in unchanged
     if made:
         text += "\n## Files\n\n" + "\n".join("- %s" % f["path"] for f in made) + "\n"
+    # a quiet check posts a failure once: the same trouble every 15 minutes would flood the chat too
+    told = quiet and status != "done" and bool(s.get("fail_told"))
+    posted = False
     try:
         pwrite(out_dir / "result.md", text)
-        if home:
+        if note is not None:
+            pwrite(out_dir / QUIET_FLAG, "")
+            prune_quiet(sid, out_dir)
+        elif told:
+            log("schedule %s failed again (told already): %s" % (sid, error))
+        elif home:
             s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
             cid = save_result_chat(s, r, status, error, model, started, ended)
+            posted = True
             push_schedule_done(s, status, error, cid)
         else:
+            posted = True
             notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
                    else "Failed: " + error)
     except Exception as e:  # noqa: BLE001 — the result could not be saved: the status still is (H6)
         status, error = "error", (error + "; " if error else "") + "could not save the result (%s)" % e
         log("schedule %s: could not save the result: %s" % (sid, log_why(e)))
     finally:
-        update_schedule(sid, last_status=status, last_error=error, last_result=str(out_dir / "result.md"))
-    return {"status": status, "error": error, "result": str(out_dir / "result.md")}
+        change = {"last_status": "quiet" if note is not None and status == "done" else status,
+                  "last_error": error, "last_result": str(out_dir / "result.md")}
+        if quiet:
+            cur = next((x for x in load_schedules() if x["id"] == sid), s)
+            change["last_check"] = {"at": started, "ended": ended, "note": note if status == "done" else None,
+                                    "posted": posted}
+            change["quiet_runs"] = int(cur.get("quiet_runs") or 0) + 1 if note is not None and status == "done" else 0
+            change["fail_told"] = status != "done" and (told or posted)
+            if posted and status == "done":
+                change["last_report"] = started
+            if home and r.get("task_id"):
+                change["chat_seen"] = r["task_id"] if posted else seen_task
+        if home and r.get("task_id") and (quiet or s.get("quiet_task")):
+            # a run that found nothing is in no chat: its task on the host is only the next run's starting
+            # folder, so the one before it goes (a check every 15 minutes would leave 192 on the host)
+            cur = next((x for x in load_schedules() if x["id"] == sid), s)
+            old = str(cur.get("quiet_task") or "")
+            if TASK_ID.match(old) and old != r["task_id"]:
+                try:
+                    http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, old), key, timeout=30)
+                except (OSError, ValueError) as e:
+                    log("schedule %s: could not delete its earlier check %s: %s" % (sid, old, e))
+            change["quiet_task"] = r["task_id"] if note is not None and status == "done" else ""
+        update_schedule(sid, **change)
+    return {"status": change["last_status"], "error": error, "result": str(out_dir / "result.md"),
+            "posted": posted}
 
 
 def fmt_dur(s: float) -> str:
@@ -5824,7 +5927,7 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             mine = me()
             if p == ["info"] and method == "GET":
-                feats = ["memory", "chats", "schedules", "push", "sched-chat", "everything", "prefs"]
+                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "everything", "prefs"]
                 if mine.owner:
                     feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -6506,12 +6609,22 @@ def make_handler(home: Home):
             if p == [] and method == "POST":
                 b = self.body()
                 s = add_schedule(new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
-                                              b.get("model", ""), b.get("name", ""), b.get("chat", "")))
+                                              b.get("model", ""), b.get("name", ""), b.get("chat", ""),
+                                              b.get("quiet") is True))
                 return self.send(200, s)
             if len(p) == 1 and method == "PUT":
-                # for now only where the results go: {"chat": "<chat id>"}, or "" for a new chat each run
+                # where the results go, {"chat": "<chat id>"} ("" = a new chat each run), and whether it is a
+                # quiet check, {"quiet": true}; only what is given changes (older pages send only chat)
                 b = self.body()
-                s = update_schedule(p[0], chat=sched_chat_id(b.get("chat") if isinstance(b, dict) else ""))
+                b = b if isinstance(b, dict) else {}
+                change = {}
+                if "chat" in b or not b:
+                    change["chat"] = sched_chat_id(b.get("chat") or "")
+                if "quiet" in b:
+                    if not isinstance(b["quiet"], bool):
+                        raise Fail("quiet is true or false")
+                    change["quiet"] = b["quiet"]
+                s = update_schedule(p[0], **change)
                 return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
                 return self.send(200, {"ok": remove_schedule(p[0])})
@@ -7001,7 +7114,8 @@ def print_schedule(s: dict) -> None:
     if s.get("last_run"):
         last = " · last %s %s" % (dt.datetime.fromtimestamp(s["last_run"]).strftime("%b %d %H:%M"),
                                   s.get("last_status") or "")
-    print("%s  %-16s %s%s%s" % (s["id"], s["when"], s["name"], " [tools]" if s.get("tools") else "", last))
+    print("%s  %-16s %s%s%s%s" % (s["id"], s["when"], s["name"], " [tools]" if s.get("tools") else "",
+                                  " [quiet]" if s.get("quiet") else "", last))
 
 
 def main(argv: list) -> int:
@@ -7026,12 +7140,14 @@ def main(argv: list) -> int:
         sub = rest[0] if rest else "list"
         args = rest[1:]
         if sub == "add":
-            opts = {"tools": False, "model": "", "name": ""}
+            opts = {"tools": False, "model": "", "name": "", "quiet": False}
             pos = []
             i = 0
             while i < len(args):
                 if args[i] == "--tools":
                     opts["tools"] = True
+                elif args[i] == "--quiet":
+                    opts["quiet"] = True
                 elif args[i] in ("--model", "--name") and i + 1 < len(args):
                     opts[args[i][2:]] = args[i + 1]
                     i += 1
@@ -7039,7 +7155,7 @@ def main(argv: list) -> int:
                     pos.append(args[i])
                 i += 1
             if len(pos) != 2:
-                raise Fail('usage: schedule add "<when>" "<task>" [--tools] [--model ID] [--name NAME]')
+                raise Fail('usage: schedule add "<when>" "<task>" [--tools] [--quiet] [--model ID] [--name NAME]')
             if remote_home():
                 s = remote_call("POST", "/api/schedules", {"when": pos[0], "task": pos[1], **opts})
                 print("Added to your home base:")
@@ -7068,7 +7184,7 @@ def main(argv: list) -> int:
                 return 0
             r = run_schedule(args[0])
             print("%s: %s" % (r["status"], r["result"]) + (" (%s)" % r["error"] if r["error"] else ""))
-            return 0 if r["status"] == "done" else 1
+            return 0 if r["status"] in ("done", "quiet") else 1
         if sub == "results":
             folder = RESULTS / args[0] if args else RESULTS
             found = sorted(folder.glob("**/result.md"), key=lambda f: f.stat().st_mtime, reverse=True)
@@ -7338,6 +7454,8 @@ def selftest() -> int:
 
         def do_GET(self):
             p = self.path.split("?")[0]
+            for q in seen.get("qtids", ()):         # quiet checks' tasks: answered like agent_abcdefgh
+                p = p.replace("/tasks/v1/agent/tasks/%s" % q, "/tasks/v1/agent/tasks/agent_abcdefgh")
             bearer = (self.headers.get("Authorization") or "")[7:]
             if bearer in seen.get("replaced_keys", ()):
                 return self.reply(401, {"error": {"message": "replaced", "type": "key_replaced"}})
@@ -7431,7 +7549,7 @@ def selftest() -> int:
                 if seen.get("agent_403"):
                     return self.reply(403, {"error": "this key may not use the agent"})
                 seen["tasks"].append(body)
-                return self.reply(202, {"id": "agent_abcdefgh"})
+                return self.reply(202, {"id": seen["tid_queue"].pop(0) if seen.get("tid_queue") else "agent_abcdefgh"})
             return self.reply(404, {})
 
         def do_DELETE(self):
@@ -8022,6 +8140,104 @@ def selftest() -> int:
         st, s3 = http("POST", hb + "/api/schedules", H, {"when": "daily 06:00", "task": "x", "chat": "conv-abcd1234"})
         ok(st == 200 and s3["chat"] == "conv-abcd1234", "a new schedule can name its chat")
         http("DELETE", hb + "/api/schedules/" + s3["id"], H)
+
+        # --- quiet checks (2026-12-19): a run with nothing to report adds nothing to its chat and sends nothing
+        ok(quiet_note("NOTHING TO REPORT: NVDA at 182.40") == "NVDA at 182.40"
+           and quiet_note("**Nothing to report.** All calm") == "All calm" and quiet_note("NOTHING TO REPORT") == ""
+           and quiet_note("<think>hm</think>\n> NOTHING TO REPORT：价格没变") == "价格没变"
+           and quiet_note("NVDA crossed 185, so I sold 10 shares") is None
+           and quiet_note("Sold 10 shares. Otherwise nothing to report") is None
+           and quiet_note("NOTHING TO REPORT: but\n" + "a long report line\n" * 5) is None,
+           "quiet: the words are recognised; a report, or a long text after them, is posted")
+        ok("sched-quiet" in http("GET", hb + "/api/info", H)[1]["features"], "quiet: the page is told it can")
+        watch = {"id": "conv-watch0001", "title": "NVDA", "updated": 5000, "created": 4900,
+                 "messages": [{"id": "w1", "role": "user", "content": "watch NVDA for me"},
+                              {"id": "w2", "role": "assistant", "content": "ok", "status": "done"}]}
+        http("PUT", hb + "/api/chats/conv-watch0001", H, watch)
+        st, q = http("POST", hb + "/api/schedules", H, {"when": "every 15m", "task": "Watch NVDA", "tools": True,
+                                                        "quiet": True, "chat": "conv-watch0001"})
+        ok(st == 200 and q["quiet"] is True and q["when"] == "every 15m" and q["chat"] == "conv-watch0001",
+           "quiet: a schedule can be a quiet check")
+        pushed, real_push = [], push_schedule_done
+        globals()["push_schedule_done"] = lambda *a: pushed.append(a)
+        seen["qtids"] = {"agent_quiet001", "agent_quiet002", "agent_quiet003", "agent_report01", "agent_quiet004"}
+        seen["tid_queue"] = ["agent_quiet001", "agent_quiet002", "agent_quiet003", "agent_report01", "agent_quiet004"]
+        seen["agent_answer"] = "NOTHING TO REPORT: NVDA at 182.40, under the 185 alert"
+        qdir = me().results / q["id"]
+        old_quiet, old_report = qdir / "20200101-000000", qdir / "20200101-000100"
+        pwrite(old_quiet / QUIET_FLAG, "")
+        pwrite(old_report / "result.md", "x")
+        sched = lambda: next(x for x in load_schedules() if x["id"] == q["id"])
+
+        def run_q():
+            n = len(seen["tasks"])
+            http("POST", hb + "/api/schedules/%s/run" % q["id"], H)
+            wait_for(lambda: len(seen["tasks"]) > n or seen.get("agent_403"))
+            wait_for(lambda: not box["home"].running)
+            return sched(), http("GET", hb + "/api/chats/conv-watch0001", H)[1]
+        sq, wc = run_q()
+        ok(len(wc["messages"]) == 2 and wc["updated"] == 5000 and not pushed,
+           "quiet: nothing to report adds nothing to the chat and sends no notification")
+        ok(sq["last_status"] == "quiet" and sq["last_check"]["note"] == "NVDA at 182.40, under the 185 alert"
+           and sq["last_check"]["at"] > 0 and sq["quiet_runs"] == 1 and not sq["fail_told"],
+           "quiet: when it checked and what it found are recorded on the schedule")
+        t = seen["tasks"][-1]["task"]
+        ok(t.startswith("Watch NVDA") and "This is a quiet check that runs on its own (every 15m)" in t
+           and "NOTHING TO REPORT: " in t, "quiet: the run is told how to say it has nothing to report")
+        ok(sq["quiet_task"] == "agent_quiet001" and not any("agent_quiet001" in d for d in seen["deleted"]),
+           "quiet: its task stays on the host for the next run")
+        ok(not old_quiet.exists() and old_report.exists() and len(list(qdir.glob("*/" + QUIET_FLAG))) == 1,
+           "quiet: only the newest folder of a run that found nothing is kept; reported runs stay")
+        sq, wc = run_q()
+        ok(seen["tasks"][-1].get("inherit") == ["agent_quiet001"],
+           "quiet: the next check starts from its own last run (the chat doesn't have it)")
+        ok("/tasks/v1/agent/tasks/agent_quiet001" in seen["deleted"] and sq["quiet_task"] == "agent_quiet002"
+           and sq["quiet_runs"] == 2 and len(wc["messages"]) == 2, "quiet: the check before it is deleted on the host")
+        # the person talks to an agent in that chat: the next check starts from that reply's folder
+        wc["messages"] += [{"id": "w3", "role": "user", "content": "also watch AMD"},
+                           {"id": "w4", "role": "assistant", "kind": "agent", "status": "done",
+                            "agent": {"id": "agent_chat0001"}}]
+        wc["updated"] += 10
+        http("PUT", hb + "/api/chats/conv-watch0001", H, wc)
+        sq, wc = run_q()
+        ok(seen["tasks"][-1].get("inherit") == ["agent_chat0001"] and sq["chat_seen"] == "agent_chat0001",
+           "quiet: after the person talked in its chat, the check starts from the chat's newest reply")
+        seen["agent_answer"] = "NVDA crossed 185: I sold 10 shares at 185.20, as you asked."
+        sq, wc = run_q()
+        ok(seen["tasks"][-1].get("inherit") == ["agent_quiet003"],
+           "quiet: the run after that starts from its own newer folder again, not the chat's older reply")
+        ok(len(wc["messages"]) == 6 and wc["messages"][-1]["content"].startswith("NVDA crossed 185")
+           and wc["messages"][-2].get("sched") and len(pushed) == 1,
+           "quiet: a run that did something is posted to the chat and notifies, as usual")
+        ok(sq["last_status"] == "done" and sq["quiet_runs"] == 0 and sq["last_report"] > 0 and sq["quiet_task"] == ""
+           and sq["last_check"]["posted"] and sq["chat_seen"] == "agent_report01"
+           and "/tasks/v1/agent/tasks/agent_quiet003" in seen["deleted"]
+           and "/tasks/v1/agent/tasks/agent_report01" not in seen["deleted"],
+           "quiet: a report resets the count; the check before it goes, the report's own task stays")
+        seen["agent_403"] = True
+        sq, wc = run_q()
+        ok(len(wc["messages"]) == 8 and wc["messages"][-1]["status"] == "error" and len(pushed) == 2 and sq["fail_told"],
+           "quiet: a failure is posted once")
+        sq, wc = run_q()
+        ok(len(wc["messages"]) == 8 and len(pushed) == 2 and sq["last_status"] == "error" and sq["fail_told"]
+           and sq["last_check"]["posted"] is False, "quiet: the same failure again is not posted again")
+        seen["agent_403"] = False
+        seen["agent_answer"] = "NOTHING TO REPORT: NVDA at 183.10"
+        sq, wc = run_q()
+        ok(sq["last_status"] == "quiet" and not sq["fail_told"] and len(wc["messages"]) == 8
+           and seen["tasks"][-1].get("inherit") == ["agent_report01"],
+           "quiet: once it works again a later failure would be posted; it starts from the report's folder")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"quiet": False})
+        ok(st == 200 and v["quiet"] is False and v["chat"] == "conv-watch0001", "quiet: switched off, its chat kept")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"chat": ""})
+        ok(st == 200 and v["chat"] == "" and v["quiet"] is False
+           and http("PUT", hb + "/api/schedules/" + q["id"], H, {"quiet": "yes"})[0] == 400,
+           "quiet: changing the chat leaves it; quiet must be true or false")
+        globals()["push_schedule_done"] = real_push
+        for k in ("qtids", "tid_queue", "agent_answer"):
+            seen.pop(k, None)
+        http("DELETE", hb + "/api/schedules/" + q["id"], H)
+        http("DELETE", hb + "/api/chats/conv-watch0001", H)
 
         # --- Everything: a request is filed into the chat it belongs in and answered there
         def ask_done(aid):

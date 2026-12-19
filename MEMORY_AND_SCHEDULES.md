@@ -250,6 +250,36 @@ the schedule ran them rather than you.
 - A home base installed with version 2026-12-10-1010 or older needs the installer run
   again for this. Until then, every result is a new chat and Settings shows no picker.
 
+### Quiet checks: only tell me when something happens
+
+A check that runs often (every 15 minutes, say) would add a result to its chat at every run. Make
+it a **quiet check** instead, and a run that finds nothing stays out of the chat:
+
+- Each run is told: if nothing needs your attention and it did nothing for you, answer with one
+  line, `NOTHING TO REPORT:` and what it checked. Such a run adds no message and sends no
+  notification. The home base only records when it checked and that line.
+- A run that found something you asked to hear about, or did something (an order, a booking, a
+  message), is posted to the chat and notifies you, as any schedule does. So is any other answer:
+  when in doubt it posts.
+- The chat it posts to shows one line under its messages that changes in place, for example
+  "⏰ NVDA watch · Checked 10:45 AM · nothing to report". Tap it to see what it checked, how many
+  checks in a row found nothing, when it last posted and when it checks next. Settings → **Home
+  base** shows the same under the schedule.
+- If a run fails, the failure is posted once. The same failure at the next runs is only recorded,
+  until a run works again.
+- Turn it on with **Only Post When It Finds Something**, in the add form or under any schedule in
+  Settings. In a chat with Tools on, ask for "check … every 15 minutes and only tell me if …": the
+  model suggests it as a quiet check ("only posted when it finds something"). From a terminal:
+  `mtplx-assist schedule add "every 15m" "…" --tools --quiet`.
+- A quiet run that found nothing starts from its own last run's files rather than the chat's,
+  because it isn't in the chat. Once you talk to an agent in that chat, the next run starts from
+  that reply's files. Only its newest quiet run is kept, both here and on the host.
+- Every run is still a request to the host's models, in the background queue: a check every 15
+  minutes is 96 a day.
+- Needs home base version 2026-12-19-1300 or newer. With an older one Settings shows no switch,
+  and the chat page refuses a quiet suggestion rather than add an ordinary schedule that would
+  post every run.
+
 ### Asking for a schedule in a chat
 
 Turn on **Tools** (the button under the message box), then ask in your own words: "every weekday
