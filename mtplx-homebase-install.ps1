@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-19-1400"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-20-1100"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -2900,6 +2900,7 @@ QUIET_FLAG = ".quiet"           # in a run's results folder: it found nothing (t
 CHECK_LOG = "checks.json"
 CHECK_LOG_MAX = 500             # 5 days of a check every 15 minutes
 CHECK_LOG_DAYS = 7
+CHECK_ANSWER_MAX = 2000         # a quiet run's whole answer, as its words may come after a paragraph
 
 
 def check_log(sid: str) -> list:
@@ -2921,24 +2922,31 @@ def check_entry(started: float, ended: float, status: str, note: Optional[str], 
     `error-again` (only recorded)."""
     clip = lambda v, n: (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))[:n]
     return {"at": started, "ended": ended, "status": status, "note": note or "", "model": model or "",
-            "answer": (r.get("answer") or "")[:600], "error": error[:400], "steps": r.get("steps") or 0,
+            "answer": (r.get("answer") or "")[:CHECK_ANSWER_MAX], "error": error[:400],
+            "steps": r.get("steps") or 0,
             "tools": [{"tool": clip(t.get("tool") or "", 60), "input": clip(t.get("input") or "", 240),
                        "status": clip(t.get("status") or "", 20)} for t in (r.get("tools") or [])[:40]
                       if isinstance(t, dict)]}
 
 
 def quiet_note(answer: str) -> Optional[str]:
-    """What a quiet run checked, when its answer says it has nothing to report; None when it is a
-    report (anything else, or a long text after the words: posting is the safe side)."""
+    """What a quiet run checked, when its answer says it has nothing to report; None when it is a report.
+    The words count anywhere in capitals, as the rule writes them (owner, 2026-12-20: the model often
+    writes a paragraph first and the line after it, and such runs were posted), or in any case at the
+    start of a line. Lower case inside a sentence ("Sold 10 shares. Otherwise nothing to report") is a
+    report. The note is the rest of that paragraph, else the paragraph before the words."""
     t = re.sub(r"<think>[\s\S]*?</think>", "", str(answer or "")).strip()
-    t = re.sub(r"^[\s*_`>#\-\[\]]+", "", t)
-    m = re.match(r"nothing to report\b[\s*_`\]]*[:：.,\-—–]?\s*([\s\S]*)$", t, re.I)
-    if not m:
+    m = re.search(r"NOTHING TO REPORT\b", t)
+    span = m.span() if m else None
+    if not span:
+        m = re.search(r"(?im)^[ \t*_`>#\-\[\]]*(nothing to report)\b", t)
+        span = m.span(1) if m else None
+    if not span:
         return None
-    rest = re.sub(r"^[*_`\s]+|[*_`\s]+$", "", m.group(1))
-    if len(rest) > 500 or rest.count("\n") > 2:
-        return None
-    return re.sub(r"\s+", " ", rest)[:QUIET_NOTE_MAX]
+    after = re.sub(r"^[\s*_`\]]*[:：.,\-—–]?[\s*_`]*", "", t[span[1]:]).split("\n\n")[0]
+    note = after if after.strip(" \t\n*_`") else t[:span[0]].strip().split("\n\n")[-1]
+    note = re.sub(r"^[\s*_`>#\-\[\]]+|[\s*_`>#\-\[\]]+$", "", note)
+    return re.sub(r"\s+", " ", note)[:QUIET_NOTE_MAX]
 
 
 def prune_quiet(sid: str, keep: Path) -> None:
@@ -8552,8 +8560,15 @@ def selftest() -> int:
            and quiet_note("<think>hm</think>\n> NOTHING TO REPORT：价格没变") == "价格没变"
            and quiet_note("NVDA crossed 185, so I sold 10 shares") is None
            and quiet_note("Sold 10 shares. Otherwise nothing to report") is None
-           and quiet_note("NOTHING TO REPORT: but\n" + "a long report line\n" * 5) is None,
-           "quiet: the words are recognised; a report, or a long text after them, is posted")
+           and quiet_note("Sold 10 shares.\nI'll check again, nothing to report otherwise") is None,
+           "quiet: the words are recognised; a report, or the words in lower case inside a sentence, is posted")
+        # (2026-12-20) the model often writes a paragraph first: three such runs were posted on 12-19/20
+        ok(quiet_note("Confirmed the gate. It's **Sunday**: market closed, nothing to report.\n\n"
+                      "NOTHING TO REPORT: market closed (Sunday)\n\nNext chance is Monday") == "market closed (Sunday)"
+           and quiet_note("Checked the gate.\n\n**Nothing to report:** market closed") == "market closed"
+           and quiet_note("Checked NVDA at 182.40. NOTHING TO REPORT") == "Checked NVDA at 182.40."
+           and quiet_note("Checked.\n\n" + "a long line\n" * 5 + "NOTHING TO REPORT: calm") == "calm",
+           "quiet: the words count after a paragraph too, in capitals or starting a line")
         ok("sched-quiet" in http("GET", hb + "/api/info", H)[1]["features"], "quiet: the page is told it can")
         watch = {"id": "conv-watch0001", "title": "NVDA", "updated": 5000, "created": 4900,
                  "messages": [{"id": "w1", "role": "user", "content": "watch NVDA for me"},
