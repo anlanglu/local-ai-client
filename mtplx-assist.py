@@ -39,7 +39,8 @@ Commands
   selftest                                   offline checks (fake host, temp folders)
 
 <when>: "daily 08:00", "weekdays 08:00", "weekends 10:30", "mon,wed,fri 18:00",
-"hourly", "hourly :15", "every 30m", "every 2h" (at least 15 minutes apart).
+"monthly 5 19:00", "hourly", "hourly :15", "every 30m", "every 2h" (at least 15 minutes apart),
+or a window: "weekdays 06:00-19:00 every 15m" (06:00, 06:15, ... 19:00 on weekdays).
 
 --tools runs the task as an agent on the host's task server (shell, files, web search,
 plus the MCP servers you connected in the chat page's Settings for that model). Without
@@ -1648,8 +1649,87 @@ def err_text(v) -> str:
 
 # ---------------------------------------------------------------------- schedules
 
+WHEN_HELP = ('try "daily 08:00", "weekdays 08:00", "mon,wed 18:00", "monthly 5 19:00", "hourly", "every 30m" '
+             'or "weekdays 06:00-19:00 every 15m"')
+EVERY_RE = r"every (\d+) ?(m|min|mins|minutes|h|hr|hrs|hours)"
+CLOCK_RE = r"(\d{1,2})(?::(\d{2}))? ?(am|pm)?"
+
+
+def _clock(hour, minute, ampm) -> int:
+    """Minutes after midnight for "6", "6:30", "6pm" or "18:30"."""
+    hour, minute = int(hour), int(minute or 0)
+    if ampm:
+        if not 1 <= hour <= 12:
+            raise Fail("hour must be 1-12 with am/pm")
+        hour = hour % 12 + (12 if ampm == "pm" else 0)
+    if hour > 23 or minute > 59:
+        raise Fail("time must be 00:00-23:59")
+    return hour * 60 + minute
+
+
+def _days(word: str) -> list:
+    word = (word or "daily").strip()
+    if word in ("daily", "every day"):
+        return list(range(7))
+    if word == "weekdays":
+        return list(range(5))
+    if word == "weekends":
+        return [5, 6]
+    days = []
+    for d in word.split(","):
+        d = d.strip()[:3]
+        if d not in DAYS:
+            raise Fail('unknown day "%s" (use mon,tue,wed,thu,fri,sat,sun)' % d)
+        days.append(DAYS.index(d))
+    return sorted(set(days))
+
+
+def parse_window(s: str) -> Optional[dict]:
+    """A repeating run inside a time window (owner, 2026-12-22: "week days, from 6am to 7pm every 15
+    minutes"): "weekdays 06:00-19:00 every 15m", also "weekdays every 15m from 6am to 7pm", "mon,wed
+    9-5 every 2h", "weekdays 9:00-17:00 hourly" or "weekdays every 30m" (the whole day). Runs on a grid
+    from the window's start up to and including its end; a window that ends before it starts runs past
+    midnight (the days are the days it starts). None when `s` is not such a form."""
+    if re.fullmatch(r"hourly(?: (?:at )?:?\d{1,2})?", s):
+        return None                    # "hourly", "hourly :15": the old form
+    every = re.search(r"\b" + EVERY_RE + r"\b", s) or re.search(r"\bhourly\b", s)
+    if not every:
+        return None
+    rest = re.sub(r"\s+", " ", (s[:every.start()] + " " + s[every.end():])).strip()
+    if not rest:
+        return None                    # plain "every 30m" / "hourly": the old forms
+    secs = 3600 if every.group(0) == "hourly" else \
+        int(every.group(1)) * (3600 if every.group(2).startswith("h") else 60)
+    m = re.fullmatch(r"(?:on )?(daily|every day|weekdays|weekends|(?!from |between )[a-z,]+?)?,? ?(?:(?:from|between) )?"
+                     r"(?:" + CLOCK_RE + r" ?(?:-|–|to|and|until|till) ?" + CLOCK_RE + r")?", rest)
+    if not m or not (m.group(1) or m.group(2)):
+        raise Fail('could not read "%s": %s' % (s, WHEN_HELP))
+    days = _days(m.group(1))
+    if m.group(2) is None:
+        start, end = 0, 24 * 60 - 1
+    else:
+        a1, a2 = m.group(4), m.group(7)
+        # "6-7pm" is 18:00-19:00, but "9-5pm" is 09:00-17:00: a bare start takes the end's am/pm
+        # unless that would put it after the end
+        if a2 and not a1 and 1 <= int(m.group(2)) <= 12:
+            a1 = a2 if _clock(m.group(2), m.group(3), a2) < _clock(m.group(5), m.group(6), a2) else \
+                ("am" if a2 == "pm" else "pm")
+        start = _clock(m.group(2), m.group(3), a1)
+        end = _clock(m.group(5), m.group(6), a2)
+        if end == start:
+            raise Fail("the window must not start and end at the same time")
+    if secs < MIN_INTERVAL:
+        raise Fail("schedules run at most every 15 minutes")
+    if secs > 24 * 3600 or secs % 60:
+        raise Fail("the gap between runs must be 15 minutes to 24 hours")
+    return {"kind": "window", "days": days, "start": start, "end": end, "seconds": secs}
+
+
 def parse_when(spec: str) -> dict:
     s = re.sub(r"\s+", " ", str(spec or "").strip().lower())
+    w = parse_window(s)
+    if w:
+        return w
     m = re.fullmatch(r"every (\d+) ?(m|min|mins|minutes|h|hr|hrs|hours)", s)
     if m:
         secs = int(m.group(1)) * (3600 if m.group(2).startswith("h") else 60)
@@ -1677,8 +1757,7 @@ def parse_when(spec: str) -> dict:
         return {"kind": "monthly", "day": day, "hour": hour, "minute": minute}
     m = re.fullmatch(r"(?:(daily|every day|weekdays|weekends|[a-z,]+) )?(?:at )?(\d{1,2})(?::(\d{2}))? ?(am|pm)?", s)
     if not m:
-        raise Fail('could not read "%s": try "daily 08:00", "weekdays 08:00", "mon,wed 18:00", '
-                   '"monthly 5 19:00", "hourly" or "every 30m"' % spec)
+        raise Fail('could not read "%s": %s' % (spec, WHEN_HELP))
     word, hour, minute, ampm = m.group(1) or "daily", int(m.group(2)), int(m.group(3) or 0), m.group(4)
     if ampm:
         if not 1 <= hour <= 12:
@@ -1686,41 +1765,67 @@ def parse_when(spec: str) -> dict:
         hour = hour % 12 + (12 if ampm == "pm" else 0)
     if hour > 23 or minute > 59:
         raise Fail("time must be 00:00-23:59")
-    if word in ("daily", "every day"):
-        days = list(range(7))
-    elif word == "weekdays":
-        days = list(range(5))
-    elif word == "weekends":
-        days = [5, 6]
-    else:
-        days = []
-        for d in word.split(","):
-            d = d.strip()[:3]
-            if d not in DAYS:
-                raise Fail('unknown day "%s" (use mon,tue,wed,thu,fri,sat,sun)' % d)
-            days.append(DAYS.index(d))
-        days = sorted(set(days))
-    return {"kind": "calendar", "days": days, "hour": hour, "minute": minute}
+    return {"kind": "calendar", "days": _days(word), "hour": hour, "minute": minute}
+
+
+def _every(secs: int) -> str:
+    return "every %dh" % (secs // 3600) if secs % 3600 == 0 else "every %dm" % (secs // 60)
+
+
+def _days_word(days: list) -> str:
+    return ("daily" if days == list(range(7)) else "weekdays" if days == list(range(5))
+            else "weekends" if days == [5, 6] else ",".join(DAYS[d] for d in days))
 
 
 def describe_when(w: dict) -> str:
     if w["kind"] == "interval":
-        s = w["seconds"]
-        return "every %dh" % (s // 3600) if s % 3600 == 0 else "every %dm" % (s // 60)
+        return _every(w["seconds"])
     if w["kind"] == "hourly":
         return "hourly at :%02d" % w["minute"]
     if w["kind"] == "monthly":
         return "monthly day %d %02d:%02d" % (w["day"], w["hour"], w["minute"])
-    days = w["days"]
-    word = ("daily" if days == list(range(7)) else "weekdays" if days == list(range(5))
-            else "weekends" if days == [5, 6] else ",".join(DAYS[d] for d in days))
-    return "%s %02d:%02d" % (word, w["hour"], w["minute"])
+    if w["kind"] == "window":
+        span = "" if (w["start"], w["end"]) == (0, 24 * 60 - 1) else " %02d:%02d-%02d:%02d" % (
+            w["start"] // 60, w["start"] % 60, w["end"] // 60, w["end"] % 60)
+        return "%s%s %s" % (_days_word(w["days"]), span, _every(w["seconds"]))
+    return "%s %02d:%02d" % (_days_word(w["days"]), w["hour"], w["minute"])
+
+
+def window_times(w: dict, day: dt.date) -> list:
+    """The run times of a window schedule that start on `day` (local time), in order."""
+    if day.weekday() not in w["days"]:
+        return []
+    end = w["end"] if w["end"] >= w["start"] else w["end"] + 24 * 60
+    midnight = dt.datetime(day.year, day.month, day.day)
+    return [(midnight + dt.timedelta(minutes=m)).timestamp()
+            for m in range(w["start"], end + 1, w["seconds"] // 60)]
+
+
+def due_at(s: dict, t: float) -> float:
+    """When schedule `s` next runs, seen at time `t` (at or before `t` = run it now). A run missed while
+    the home base was down happens once, when it is back; a window schedule's missed run only while
+    its window is still open (a market check never runs at night because the home base was off)."""
+    w, base = s["spec"], s.get("last_run") or s.get("created") or t
+    if w["kind"] != "window":
+        return next_due(w, base)
+    day = dt.datetime.fromtimestamp(t).date()
+    past = [x for i in range(0, 2) for x in window_times(w, day - dt.timedelta(days=i)) if x <= t]
+    if past and max(past) > base and t - max(past) < w["seconds"]:
+        return max(past)
+    return next_due(w, max(base, t))
 
 
 def next_due(w: dict, after: float) -> float:
     """The first run time strictly after `after` (local time)."""
     if w["kind"] == "interval":
         return after + w["seconds"]
+    if w["kind"] == "window":
+        day = dt.datetime.fromtimestamp(after).date()
+        for i in range(-1, 9):      # -1: a window that began yesterday may still be running past midnight
+            later = [x for x in window_times(w, day + dt.timedelta(days=i)) if x > after]
+            if later:
+                return later[0]
+        raise Fail("schedule has no days")
     t = dt.datetime.fromtimestamp(after).replace(second=0, microsecond=0)
     if w["kind"] == "hourly":
         c = t.replace(minute=w["minute"])
@@ -1867,6 +1972,16 @@ def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
         p["StartCalendarInterval"] = {"Minute": w["minute"]}
     elif w["kind"] == "monthly":
         p["StartCalendarInterval"] = {"DayOfMonth": w["day"], "Hour": w["hour"], "Minute": w["minute"]}
+    elif w["kind"] == "window":
+        end = w["end"] if w["end"] >= w["start"] else w["end"] + 24 * 60
+        times = []
+        for d in w["days"]:
+            for m in range(w["start"], end + 1, w["seconds"] // 60):
+                # a run past midnight is on the next day; launchd: Weekday 0 = Sunday, ours: 0 = Monday
+                c = {"Weekday": (d + m // (24 * 60) + 1) % 7, "Hour": m % (24 * 60) // 60, "Minute": m % 60}
+                if c not in times:
+                    times.append(c)
+        p["StartCalendarInterval"] = times
     else:
         # launchd: Weekday 0 = Sunday; ours: 0 = Monday
         p["StartCalendarInterval"] = [{"Weekday": (d + 1) % 7, "Hour": w["hour"], "Minute": w["minute"]}
@@ -5769,7 +5884,7 @@ class Home:
                     if not s.get("enabled", True) or s.get("last_status") == "running" and (p.id, s["id"]) in self.running:
                         continue
                     try:
-                        due = next_due(s["spec"], s.get("last_run") or s.get("created") or t)
+                        due = due_at(s, t)
                     except (Fail, KeyError):
                         continue
                     if t >= due:
@@ -5985,7 +6100,8 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             mine = me()
             if p == ["info"] and method == "GET":
-                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "everything", "prefs"]
+                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "everything",
+                         "prefs"]
                 if mine.owner:
                     feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -6660,7 +6776,7 @@ def make_handler(home: Home):
                 items = load_schedules()
                 for s in items:
                     try:
-                        s["next"] = next_due(s["spec"], s.get("last_run") or s.get("created") or now())
+                        s["next"] = due_at(s, now())
                     except (Fail, KeyError):
                         s["next"] = 0
                 return self.send(200, {"schedules": items})
@@ -7919,6 +8035,50 @@ def selftest() -> int:
         pl = plistlib.loads(launchd_plist(new_schedule("monthly 5 19:00", "x"), "/x"))
         ok(pl["StartCalendarInterval"] == {"DayOfMonth": 5, "Hour": 19, "Minute": 0}, "launchd monthly")
 
+        # --- time windows (owner, 2026-12-22: "week days, from 6am to 7pm every 15 minutes")
+        win = {"kind": "window", "days": [0, 1, 2, 3, 4], "start": 360, "end": 1140, "seconds": 900}
+        for form in ("weekdays 06:00-19:00 every 15m", "weekdays every 15m from 6am to 7pm",
+                     "Weekdays, 6am-7pm every 15 minutes", "every 15m weekdays between 6 and 19:00",
+                     "on weekdays from 6:00 am until 7 pm every 15 min"):
+            ok(parse_when(form) == win, "window: " + form)
+        ok(describe_when(win) == "weekdays 06:00-19:00 every 15m", "window: described the way it is written")
+        ok(parse_when("mon,wed 9-5pm every 2h")["start"] == 540 and parse_when("mon,wed 9-5pm every 2h")["end"] == 1020,
+           "window: 9-5pm is 09:00-17:00")
+        ok(parse_when("weekdays 6-7pm every 15m")["start"] == 18 * 60, "window: 6-7pm is 18:00-19:00")
+        ok(parse_when("weekdays 9:00-17:00 hourly")["seconds"] == 3600, "window: hourly inside a window")
+        ok(describe_when(parse_when("weekdays every 30m")) == "weekdays every 30m", "window: days alone = all day")
+        ok(parse_when("every 30m") == {"kind": "interval", "seconds": 1800}, "window: a bare interval is unchanged")
+        for bad in ("weekdays 06:00-19:00 every 5m", "weekdays 06:00-06:00 every 15m", "funday 06:00-19:00 every 15m",
+                    "weekdays 25:00-19:00 every 15m", "weekdays 6-7 every 15m every 30m"):
+            try:
+                parse_when(bad)
+                ok(False, "window: refused " + bad)
+            except Fail:
+                ok(True, "window: refused " + bad)
+        T = lambda *a: dt.datetime(*a).timestamp()       # noqa: E731
+        ok(next_due(win, T(2026, 12, 25, 18, 50)) == T(2026, 12, 25, 19, 0), "window: the end time runs too")
+        ok(next_due(win, T(2026, 12, 25, 19, 0)) == T(2026, 12, 28, 6, 0), "window: after Friday's last run, Monday 06:00")
+        ok(next_due(win, T(2026, 12, 21, 10, 7)) == T(2026, 12, 21, 10, 15), "window: on the grid from the start")
+        sw = {"spec": win, "created": T(2026, 12, 21, 10, 7), "last_run": 0}
+        ok(due_at(sw, T(2026, 12, 21, 10, 10)) == T(2026, 12, 21, 10, 15), "window: a new one waits for the grid")
+        sw["last_run"] = T(2026, 12, 21, 9, 0)
+        ok(due_at(sw, T(2026, 12, 21, 10, 20)) == T(2026, 12, 21, 10, 15),
+           "window: a run missed while down happens once, while the window is open")
+        sw["last_run"] = T(2026, 12, 21, 18, 0)
+        ok(due_at(sw, T(2026, 12, 21, 20, 0)) == T(2026, 12, 22, 6, 0),
+           "window: never a missed run after the window closed")
+        sw["last_run"] = T(2026, 12, 21, 10, 15, 4)
+        ok(due_at(sw, T(2026, 12, 21, 10, 20)) == T(2026, 12, 21, 10, 30), "window: no second run in the same slot")
+        night = parse_when("daily 22:00-02:00 every 1h")
+        ok(next_due(night, T(2026, 12, 21, 23, 30)) == T(2026, 12, 22, 0, 0) and
+           next_due(night, T(2026, 12, 22, 2, 0)) == T(2026, 12, 22, 22, 0) and
+           next_due(night, T(2026, 12, 22, 0, 30)) == T(2026, 12, 22, 1, 0), "window: past midnight")
+        pl = plistlib.loads(launchd_plist(new_schedule("fri 23:00-01:00 every 1h", "x"), "/x"))
+        ok(pl["StartCalendarInterval"] == [{"Weekday": 5, "Hour": 23, "Minute": 0}, {"Weekday": 6, "Hour": 0, "Minute": 0},
+                                           {"Weekday": 6, "Hour": 1, "Minute": 0}], "launchd window (past midnight: Saturday)")
+        ok(len(plistlib.loads(launchd_plist(new_schedule("weekdays 06:00-19:00 every 15m", "x"), "/x"))
+               ["StartCalendarInterval"]) == 5 * 53, "launchd window: every run time")
+
         # --- laptop level: run a text schedule and an agent schedule against the fake host
         set_state(memory=True)
         s = add_schedule(new_schedule("daily 08:00", "Summarise my garden beds", name="Garden check"))
@@ -8227,6 +8387,14 @@ def selftest() -> int:
            and quiet_note("Checked.\n\n" + "a long line\n" * 5 + "NOTHING TO REPORT: calm") == "calm",
            "quiet: the words count after a paragraph too, in capitals or starting a line")
         ok("sched-quiet" in http("GET", hb + "/api/info", H)[1]["features"], "quiet: the page is told it can")
+        ok("sched-window" in http("GET", hb + "/api/info", H)[1]["features"], "window: the page is told it can")
+        st, sw2 = http("POST", hb + "/api/schedules", H, {"when": "weekdays every 15m from 6am to 7pm", "task": "Market watch"})
+        ok(st == 200 and sw2["when"] == "weekdays 06:00-19:00 every 15m", "window: added over HTTP, stored written out")
+        nxt = [x for x in http("GET", hb + "/api/schedules", H)[1]["schedules"] if x["id"] == sw2["id"]][0]["next"]
+        nd = dt.datetime.fromtimestamp(nxt)
+        ok(nd.weekday() < 5 and nd.minute % 15 == 0 and 6 * 60 <= nd.hour * 60 + nd.minute <= 19 * 60 and nxt > now(),
+           "window: its next run is a weekday slot in the window")
+        http("DELETE", hb + "/api/schedules/" + sw2["id"], H)
         watch = {"id": "conv-watch0001", "title": "NVDA", "updated": 5000, "created": 4900,
                  "messages": [{"id": "w1", "role": "user", "content": "watch NVDA for me"},
                               {"id": "w2", "role": "assistant", "content": "ok", "status": "done"}]}

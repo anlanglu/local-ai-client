@@ -100,6 +100,7 @@ move to the home base and stop running on the Mac.
 | `monthly 5 19:00`, `monthly` | day 5 of every month at 19:00; `monthly` alone is day 1 at midnight. Days 29 to 31 run on the last day of shorter months |
 | `hourly`, `hourly :15` | every hour, on the hour or at :15 |
 | `every 30m`, `every 2h` | every so often (15 minutes at least) |
+| `weekdays 06:00-19:00 every 15m` | every 15 minutes inside a window: 06:00, 06:15, … 19:00 on weekdays. Also `mon,wed 9-5pm every 2h`, `weekdays every 15m from 6am to 7pm`, `daily 22:00-02:00 every 1h` (past midnight), `weekdays every 30m` (all day). A run missed while the home base was off happens once, and only while the window is still open |
 
 Add `--tools` to let the task search the web and work with files (and use the MCP servers
 you connected in the chat page's Settings for that model). Without it, the task is one
