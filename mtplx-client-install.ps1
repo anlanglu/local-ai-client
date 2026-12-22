@@ -208,6 +208,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
         # the models that exist, then removed ones: an old config may hold only those
+        foreach ($pid0 in @('mtplx-inkling', 'mtplx-qwen4', 'mtplx-qwen4ou', 'mtplx-qwen4ou8', 'mtplx-qwen48', 'mtplx-gemma4u', 'mtplx-gemma4', 'mtplx-glimmer', 'mtplx-glimmerou', 'mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4u', 'mtplx-qwen35u')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
