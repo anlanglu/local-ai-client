@@ -28,6 +28,7 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 | `mtplx-gemma4` | Gemma 4 31B (dense, full precision) | unrestricted |
 | `mtplx-glimmer` | Muse Glimmer 1.5 30B (Meta, dense, full precision) | unrestricted |
 | `mtplx-glimmerou` | Muse Glimmer 1.5 30B OpenUncensored (full precision) | restricted |
+| `mtplx-mistral5u` | Mistral 5 Nano 95B-A7B OpenUncensored (MoE, experts in their native MXFP4) | restricted |
 | `mtplx-inkling` | Inkling 2 Mini | every key |
 
 The 6-bit `mtplx-qwen4` and `mtplx-qwen4ou` were retired on 2026-12-14. Re-run the
