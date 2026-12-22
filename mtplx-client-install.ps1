@@ -208,7 +208,6 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
         Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
         $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
         # the models that exist, then removed ones: an old config may hold only those
-        foreach ($pid0 in @('mtplx-inkling', 'mtplx-qwen4', 'mtplx-qwen4ou', 'mtplx-qwen4ou8', 'mtplx-qwen48', 'mtplx-gemma4u', 'mtplx-gemma4', 'mtplx', 'mtplx-27b', 'mtplx-35b', 'mtplx-flashnext', 'mtplx-sushi', 'mtplx-qwen4u', 'mtplx-qwen35u')) {
             # Find this provider, then take the first baseURL/apiKey after it:
             # "settings" comes before the (deeply nested) "models", and the
             # baseURL must end in /<provider>/v1 so we never read a neighbour's.
@@ -672,7 +671,7 @@ if ($true) {
     @"
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4"]);
+const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -747,7 +746,7 @@ export default MTPLXSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4"];
+const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2654,6 +2653,8 @@ for prefix, name, display_key in [
     ("mtplx-qwen48",    "MTPLX (Qwen4 35B-A3B 8-bit)","Qwen4-35B-A3B-oQ8e-mtp"),
     ("mtplx-gemma4u",   "MTPLX (Gemma 4 26B-A4B Uncensored)","gemma-4-26B-A4B-it-ultra-uncensored-heretic"),
     ("mtplx-gemma4",    "MTPLX (Gemma 4 31B)",              "gemma-4-31B-it"),
+    ("mtplx-glimmer",   "MTPLX (Muse Glimmer 1.5 30B)",     "Muse-Glimmer-1.5-30B"),
+    ("mtplx-glimmerou", "MTPLX (Muse Glimmer 1.5 30B OpenUncensored)","Muse-Glimmer-1.5-30B-Uncensored"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -2692,6 +2693,8 @@ CONTEXT = {
     "mtplx-qwen48": 458752,
     "mtplx-gemma4u": 262144,
     "mtplx-gemma4": 98304,
+    "mtplx-glimmer": 131072,
+    "mtplx-glimmerou": 131072,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
@@ -2744,7 +2747,7 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # qwen48 default"), else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
+PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
