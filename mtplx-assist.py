@@ -3061,7 +3061,9 @@ CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|`[^`\n]*`")
 MEM_HOWTO = (
     # v4 (owner, 2026-12-22: "I want it more clear for the model when to save to notes and when to save to memory"):
     # what goes in the profile, what goes in a note, and add to the topic's note (note_names lists them all). The
-    # chat page has the same words (chat.js MEM_HOWTO).
+    # chat page has the same words (chat.js MEM_HOWTO). And (owner, same day: "make the model say that it saves
+    # something only after they actually saved"): a reply can't know whether its tags worked, so it doesn't say it
+    # saved anything; the line under the reply does, once it's done (mem_claim marks a reply that says it anyway).
     "You can save short facts about this person for their future chats, in one of two places. "
     "Their profile, with <remember>Vegetarian</remember>: only facts about the person themselves that a chat on any "
     "topic might need: who they are, the people and pets in their life, where they live, languages, tastes, how they "
@@ -3083,8 +3085,11 @@ MEM_HOWTO = (
     "<remember note=\"Garden\" replaces=\"bed 2\">Tomatoes moved to bed 3</remember>, and it takes the old line's "
     "place. A note holds 4,000 characters, the profile 1,600. When they ask you to forget something, end your "
     "reply with <forget>words from that fact</forget> (add note=\"...\" for a fact in a note). The page hides these "
-    "tags, shows the person what was saved or removed, and lets them undo it, so do not write the tags anywhere else "
-    "or explain them. Saved facts apply from their next chat.")
+    "tags and, once a change is done, shows the person what was saved or removed and lets them undo it. So do not "
+    "write the tags anywhere else or explain them, and don't say in words that you saved, updated or forgot "
+    "something (no \"Saved to memory\", \"Noted in your profile\" or \"I'll remember that\"): you can't see whether "
+    "it worked, and the line the page shows under your reply is how they know. Saved facts apply from their next "
+    "chat.")
 ROUTE_RULES = (
     "You file a person's requests into their existing chats. Each chat below has a number, a title and what it "
     "is about. Pick the chat this request belongs in: the one whose topic or ongoing work it continues, or where "
@@ -3250,7 +3255,9 @@ def mem_note(m: dict) -> str:
     parts = []
     for o in ops:
         where = 'the note "%s"' % o["note"] if o.get("note") else "the profile"
-        if o.get("undone"):
+        if o.get("op") == "claim":
+            parts.append("it said it saved something, but nothing was saved: it had no save tag")
+        elif o.get("undone"):
             parts.append("a change to %s, undone by the person" % where)
         elif o.get("error"):
             parts.append("a change to %s failed" % where)
@@ -3440,6 +3447,41 @@ def strip_tags(s: str) -> str:
     return s.rstrip()
 
 
+# A reply that says it saved something but has no save in it (owner, 2026-12-22): marked with a "claim" op, which
+# the page shows as "Nothing was saved to memory" and the next reply's transcript names (mem_note). In the owner's
+# 303 replies these matched the 3 that claimed a save with none and nothing else. chat.js MEM_CLAIM_* are the same.
+MEM_CLAIM_W = "(?:\"[^\"\\n]{1,40}\"|\u201c[^\u201d\\n]{1,40}\u201d|(?!and\\b|or\\b)[A-Za-z][\\w'\u2019-]*)"
+MEM_CLAIM_EN = re.compile(
+    r"\b(?:saved|stored|added|noted|recorded|remembered|put|written|wrote|kept|filed)\b"
+    r"(?:\s+(?:it|that|this|these|them|those|both|all|everything))?\s+(?:to|in|into|under)\s+(?:your|my|the|a)?\s*"
+    r"(?:new\s+)?(?:" + MEM_CLAIM_W + r"\s+){0,2}?(?:memory|memories|profile|notes?)\b(?!\.\w)"
+    r"|\b(?:memory|profile)\s+(?:is\s+|was\s+|has\s+been\s+)?(?:updated|saved)\b"
+    "|\\bI(?:'ll|\u2019ll|\\s+will)\\s+(?:also\\s+)?remember\\b", re.I | re.A)
+MEM_CLAIM_ZH = re.compile(r"(?:已经?|我(?:已经?|会|将|帮你|这就)?)(?:保存|记下|存入|存到|存进|写入|写进|更新)了?[^。！？\n]{0,20}"
+                          r"(?:记忆|个人资料|笔记)|我(?:会|将|已经?)?记住")
+MEM_CLAIM_NOT = re.compile(r"\b(?:as|already|were|was|is|are|not|never|no)\s+$", re.I)
+
+def mem_claim(s: str) -> str:
+    """The sentence of a reply that says it saved something to memory, or ""."""
+    v = re.sub(r"<(remember|forget|schedule|unschedule)\b[^>]*>[\s\S]*?</\1\s*>", " ", s or "", flags=re.I)
+    v = re.sub(r"`([^`\n]*)`", r"\1", re.sub(r"```[\s\S]*?(?:```|$)", " ", v))
+
+    def end(i: int) -> bool:
+        c = v[i]
+        return c == "\n" or c in "。！？" or (c in ".!?" and (i + 1 >= len(v) or v[i + 1].isspace()))
+    for rx in (MEM_CLAIM_EN, MEM_CLAIM_ZH):
+        for m in rx.finditer(v):
+            if MEM_CLAIM_NOT.search(v[max(0, m.start() - 12):m.start()]):
+                continue
+            a, b = m.start(), m.end()
+            while a > 0 and not end(a - 1):
+                a -= 1
+            while b < len(v) and not end(b):
+                b += 1
+            line = re.sub(r"\s+", " ", re.sub(r"^[\s#>]+", "", v[a:b + 1].replace("*", ""))).strip()
+            return line[:159] + "…" if len(line) > 160 else line
+    return ""
+
 def mem_apply(content: str, model: str = "") -> list:
     ops, saves, forgets = [], 0, 0
     for t in real_tags(content or "", MEM_TAG_RE):
@@ -3457,6 +3499,9 @@ def mem_apply(content: str, model: str = "") -> list:
             forgets += 1
             if forgets <= 2:
                 ops.append({"op": op, "text": text, "note": note})
+    if not ops:
+        claim = mem_claim(content)
+        return [{"op": "claim", "text": claim}] if claim else []
     for o in ops:
         try:
             if o["op"] == "remember":
@@ -7927,6 +7972,18 @@ def selftest() -> int:
         ok('NOT saved to the note "Trades": it is full (3990 of 4000 characters)' in mn
            and "saved to the profile, replacing 2 older lines" in mn and 'removed 1 line from the note "Trades"' in mn,
            "the transcript says what the memory tags came to")
+        before = (read_profile(), find_note(list_notes(), "Trades")["text"])
+        cops = mem_apply("Your exit plan: TP $1.05, cut $0.35 — saved to memory.\n\nAnything else?")
+        ok(cops == [{"op": "claim", "text": "Your exit plan: TP $1.05, cut $0.35 — saved to memory."}]
+           and (read_profile(), find_note(list_notes(), "Trades")["text"]) == before,
+           "a reply that says it saved something with no save in it is marked, and changes nothing")
+        ok("nothing was saved" in mem_note({"memOps": cops}), "the next reply is told nothing was saved")
+        ok(mem_apply("Here are your rules, as saved in your notes: no orders before 7.") == []
+           and mem_apply("Notes updated in `trading-notes.md`.") == [] and mem_apply("好的，我会记住。")[0]["op"] == "claim"
+           and mem_claim("Saved to your profile.") and [o["op"] for o in mem_apply("Saved to your profile.\n<forget>qqqzzz</forget>")] == ["forget"],
+           "only a claim with no save behind it is marked (not 'as saved in your notes', a file, or a real save)")
+        ok("don't say in words that you saved, updated or forgot something" in MEM_HOWTO,
+           "the instructions say not to announce a save")
         conv = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "status": "done", "content": "ok",
                                                                  "memOps": ops}]}
         ok("(memory: NOT saved" in agent_task_text(conv, "next", ""), "the next agent task sees it")
