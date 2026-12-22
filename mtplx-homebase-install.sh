@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-22-0900"
+HOMEBASE_INSTALLER_VERSION="2026-12-22-1100"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -2221,6 +2221,17 @@ def sched_chat_id(chat) -> str:
     return chat
 
 
+def sched_model(model) -> str:
+    """The model a schedule runs on: "" = its chat's model, else the person's default (pick_model). Whether
+    the key may use it is checked at each run, where the host's list is."""
+    if not isinstance(model, str):
+        raise Fail("model is a model id")
+    model = model.strip()
+    if model and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$", model):
+        raise Fail("bad model id")
+    return model
+
+
 def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "",
                  chat: str = "", quiet: bool = False) -> dict:
     task = str(task or "").strip()
@@ -2231,7 +2242,7 @@ def new_schedule(when: str, task: str, tools: bool = False, model: str = "", nam
     w = parse_when(when)
     return {"id": uuid.uuid4().hex[:10], "name": (name or task.split("\n")[0])[:60].strip(),
             "when": describe_when(w), "spec": w, "task": task, "tools": bool(tools),
-            "model": model or "", "chat": sched_chat_id(chat), "quiet": bool(quiet), "created": now(),
+            "model": sched_model(model or ""), "chat": sched_chat_id(chat), "quiet": bool(quiet), "created": now(),
             "last_run": 0, "last_status": "", "enabled": True}
 
 
@@ -6436,8 +6447,8 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             mine = me()
             if p == ["info"] and method == "GET":
-                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "everything",
-                         "prefs"]
+                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
+                         "everything", "prefs"]
                 if mine.owner:
                     feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -7123,8 +7134,9 @@ def make_handler(home: Home):
                                               b.get("quiet") is True))
                 return self.send(200, s)
             if len(p) == 1 and method == "PUT":
-                # where the results go, {"chat": "<chat id>"} ("" = a new chat each run), and whether it is a
-                # quiet check, {"quiet": true}; only what is given changes (older pages send only chat)
+                # where the results go, {"chat": "<chat id>"} ("" = a new chat each run), whether it is a quiet
+                # check, {"quiet": true}, and its model, {"model": "<id>"}; only what is given changes (older
+                # pages send only chat)
                 b = self.body()
                 b = b if isinstance(b, dict) else {}
                 change = {}
@@ -7134,6 +7146,10 @@ def make_handler(home: Home):
                     if not isinstance(b["quiet"], bool):
                         raise Fail("quiet is true or false")
                     change["quiet"] = b["quiet"]
+                if "model" in b:
+                    # the model it runs on (owner, 2026-12-22: "If it has its preferred model I need to be able
+                    # to configure it"); "" = its chat's model, else the default (pick_model)
+                    change["model"] = sched_model(b["model"])
                 s = update_schedule(p[0], **change)
                 return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
@@ -8461,6 +8477,10 @@ def selftest() -> int:
         ok("the answer" in Path(r["result"]).read_text(), "result saved")
         ok("/v1/chat/jobs/cj1" in seen["deleted"], "job deleted after reading")
         ok(load_schedules()[0]["last_status"] == "done", "last status recorded")
+        update_schedule(s["id"], model="other")
+        ok(run_schedule(s["id"])["status"] == "done" and seen["jobs"][-1][0]["model"] == "other",
+           "a schedule runs on the model it names")
+        update_schedule(s["id"], model="")
         set_state(memory=False)
         a = add_schedule(new_schedule("every 1h", "Find news", tools=True))
         r = run_schedule(a["id"])
@@ -8882,6 +8902,20 @@ def selftest() -> int:
         ok(st == 200 and v["chat"] == "" and v["quiet"] is False
            and http("PUT", hb + "/api/schedules/" + q["id"], H, {"quiet": "yes"})[0] == 400,
            "quiet: changing the chat leaves it; quiet must be true or false")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"model": "other"})
+        ok(st == 200 and v["model"] == "other" and v["chat"] == "" and v["quiet"] is False
+           and [x for x in load_schedules() if x["id"] == q["id"]][0]["model"] == "other",
+           "model: a schedule's model can be changed, nothing else moves")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"chat": "conv-watch0001"})
+        ok(st == 200 and v["model"] == "other" and v["chat"] == "conv-watch0001", "model: changing the chat leaves it")
+        ok(http("PUT", hb + "/api/schedules/" + q["id"], H, {"model": 5})[0] == 400
+           and http("PUT", hb + "/api/schedules/" + q["id"], H, {"model": "a b"})[0] == 400
+           and http("POST", hb + "/api/schedules", H, {"when": "daily 08:00", "task": "x", "model": "../x"})[0] == 400
+           and [x for x in http("GET", hb + "/api/schedules", H)[1]["schedules"] if x["id"] == q["id"]][0]["model"] == "other",
+           "model: a bad id is refused")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"model": ""})
+        ok(st == 200 and v["model"] == "" and "sched-model" in http("GET", hb + "/api/info", H)[1]["features"],
+           "model: back to its chat's model; the page is told it can")
         globals()["push_schedule_done"] = real_push
         for k in ("qtids", "tid_queue", "agent_answer"):
             seen.pop(k, None)

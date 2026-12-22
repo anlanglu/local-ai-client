@@ -239,7 +239,9 @@ the schedule ran them rather than you.
 - A schedule you ask for in a chat sends its results to that chat, unless you ask for each
   result in a chat of its own.
 - A schedule that doesn't name a model runs on the model of the chat its results go to, else
-  on your default model (Settings → Chat).
+  on your default model (Settings → Chat). To give it a model of its own, or take it away: Settings →
+  **Home base**, then **Model** under the schedule ("Same as Its Chat" or "Default Model" is no model of
+  its own).
 - If you delete that chat, the next result makes a new chat, and the schedule goes back to
   "a new chat each time".
 - If you are typing in that chat when a result arrives, nothing is lost: the result appears
