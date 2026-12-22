@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-22-0700"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-22-0900"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -1832,8 +1832,23 @@ def memory_search(query: str, limit: int = 3, minimum: int = 2) -> list:
     return [n for _, n in hits[:limit]]
 
 
-def memory_block(profile: str, notes: list) -> str:
-    """What a scheduled task's system message gets (the chat page writes the same wording)."""
+NOTE_NAMES_MAX = 60
+
+
+def note_names(shown) -> str:
+    """The names of the notes a memory text doesn't show, so a save goes into the topic's note instead of a new
+    one (the chat page: memOthers)."""
+    names = sorted((n["title"] for n in list_notes() if n["slug"] not in set(shown)), key=str.lower)
+    if not names:
+        return ""
+    more = len(names) - NOTE_NAMES_MAX
+    return ("Their other notes, not shown here: " + ", ".join('"%s"' % t for t in names[:NOTE_NAMES_MAX])
+            + (" and %d more" % more if more > 0 else "") + ".")
+
+
+def memory_block(profile: str, notes: list, others: bool = False) -> str:
+    """What a scheduled task's system message gets (the chat page writes the same wording). `others`: also the
+    names of the notes it doesn't show, where the model can save."""
     parts, hist = [], history_info()
     if profile.strip():
         parts.append("What you remember about the person (their saved profile):\n"
@@ -1841,6 +1856,8 @@ def memory_block(profile: str, notes: list) -> str:
     for n in notes:
         parts.append("Their saved note \"%s\":\n%s" % (n["title"], n["text"])
                      + ("\n" + history_pointer(n["slug"]) if n["slug"] in hist else ""))
+    if others and note_names([n["slug"] for n in notes]):    # where it can save (Everything), not a scheduled run
+        parts.append(note_names([n["slug"] for n in notes]))
     if not parts:
         return ""
     return "\n\n".join(parts) + "\n\nUse this when it helps; do not mention it unless asked."
@@ -3385,11 +3402,22 @@ MEM_ATTR_RE = re.compile(r"(note|replaces)\s*=\s*[\"“]([^\"”]*)[\"”]", re.
 TAGS_ONLY_RE = re.compile(r"(?:\s*<(remember|forget|schedule|unschedule)\b[^>]*>[\s\S]*?</\1\s*>)*\s*", re.I)
 CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|`[^`\n]*`")
 MEM_HOWTO = (
-    "You can save short facts about this person for their future chats. To save one, end your reply with "
-    "a line like <remember>Vegetarian</remember>, or <remember note=\"Garden\">Tomatoes are in bed 2</remember> for "
-    "one of their projects. Save when they ask you to remember something, and also on your own when you learn "
-    "something lasting: who they are (work, where they live, languages), how they want you to answer, or an ongoing "
-    "project and its key decisions. Do not save one-off requests, guesses or things already saved; never passwords, "
+    # v4 (owner, 2026-12-22: "I want it more clear for the model when to save to notes and when to save to memory"):
+    # what goes in the profile, what goes in a note, and add to the topic's note (note_names lists them all). The
+    # chat page has the same words (chat.js MEM_HOWTO).
+    "You can save short facts about this person for their future chats, in one of two places. "
+    "Their profile, with <remember>Vegetarian</remember>: only facts about the person themselves that a chat on any "
+    "topic might need: who they are, the people and pets in their life, where they live, languages, tastes, how they "
+    "want you to answer. Every chat, scheduled run and request reads the profile. "
+    "A note, with <remember note=\"Garden\">Tomatoes are in bed 2</remember>: what belongs to one topic or project "
+    "(trading, health, a trip, a hobby): its rules, targets, decisions and current plan. A note is read only in chats "
+    "and scheduled runs about its topic, so keep each topic in one note, its rules above all: when a note named above "
+    "covers the topic, use its exact name (if several do, the broadest one, where the topic's rules are). Make a new note only for a topic none of them covers, and name it after the "
+    "topic in a word or two (\"Garden\", \"Health\", \"Japan trip\"), never after one fact, day or item (not "
+    "\"Watering time\", \"Dec 17 plan\" or \"AAPL position\"). Never make a note called \"Profile\". If you're unsure, "
+    "ask whether a chat on another topic would need it: if so, the profile; if not, the topic's note. "
+    "Save when they ask you to remember something, and also on your own when you learn something lasting about them "
+    "or one of their topics. Do not save one-off requests, guesses or things already saved; never passwords, "
     "keys or other secrets. Memory is not a log: don't save day-by-day entries, running totals or each update of a "
     "list or status. Keep those in the chat, or in a file in your work folder when you have one, and save only what "
     "lasts (a target, a rule, a decision, the current plan). At most 2 per reply, each one short. When something you "
@@ -3397,7 +3425,7 @@ MEM_HOWTO = (
     "status, a list), don't add another copy: save the new version with replaces=\"words from the old line\", like "
     "<remember note=\"Garden\" replaces=\"bed 2\">Tomatoes moved to bed 3</remember>, and it takes the old line's "
     "place. A note holds 4,000 characters, the profile 1,600. When they ask you to forget something, end your "
-    "reply with <forget>words from that fact</forget> (add note=\"...\" for a project note). The page hides these "
+    "reply with <forget>words from that fact</forget> (add note=\"...\" for a fact in a note). The page hides these "
     "tags, shows the person what was saved or removed, and lets them undo it, so do not write the tags anywhere else "
     "or explain them. Saved facts apply from their next chat.")
 ROUTE_RULES = (
@@ -3626,19 +3654,22 @@ def chat_history(conv: dict) -> list:
 MEM_HOWTO_START = "You can save short facts about this person"
 
 
-MEM_TEXT_V = 3
+MEM_TEXT_V = 4
 
 
 def mem_text(mem: dict) -> str:
     """A chat's memory text. It is kept word for word for the whole chat, so an older one (v2 added replaces=,
-    v3 "memory is not a log", both 2026-12-18) gets the current saving instructions in place of its old ones.
-    The chat page takes a fresh copy then (memRenew, with the notes the chat saves to) and stores it; Chinese
-    ones are left to the page."""
+    v3 "memory is not a log", both 2026-12-18; v4 profile or note, 2026-12-22) gets the current saving
+    instructions in place of its old ones, and from v4 on the names of the notes it doesn't show. The chat page
+    takes a fresh copy then (memRenew, with the notes the chat saves to) and stores it; Chinese ones are left to
+    the page."""
     t = str(mem.get("text") or "")
     if mem.get("save") and mem.get("v") != MEM_TEXT_V:
         i = t.find(MEM_HOWTO_START)
         if i >= 0:
-            t = t[:i] + MEM_HOWTO
+            names = "" if "Their other notes, not shown here" in t else note_names(
+                [x.get("slug") for x in mem.get("notes") or [] if isinstance(x, dict)])
+            t = t[:i] + (names + "\n\n" if names else "") + MEM_HOWTO
     return t
 
 
@@ -4281,7 +4312,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
         notes = memory_search(a["text"], 3, 3)
-        mem = memory_block(read_profile(), notes)
+        mem = memory_block(read_profile(), notes, others=True)
         names = ["- %s%s" % (one_line(chat_title(c), 80), " (pinned)" if c.get("pinned") else "") for c in chats[:40]]
         system = "\n\n".join(x for x in (
             mem, MEM_HOWTO,
@@ -8175,6 +8206,28 @@ def selftest() -> int:
         memory_save("Uses raised beds", "Garden")
         blk = memory_block(read_profile(), memory_search("garden beds", 3, 3))
         ok("Prefers short answers" in blk and 'note "Garden"' in blk, "memory block")
+        # v4 (2026-12-22): where the model can save, it is told the names of the notes it isn't shown, so a fact
+        # goes into its topic's note instead of a new one
+        memory_save("Files by the 15th", "taxes")
+        memory_save("Kyoto in April", "Japan trip")
+        blk2 = memory_block(read_profile(), memory_search("garden beds", 3, 3), others=True)
+        ok('Their other notes, not shown here: "Japan trip", "taxes".\n\nUse this when it helps' in blk2 and "not shown here" not in blk,
+           "Everything is told the names of the notes it isn't shown (sorted); a scheduled run isn't")
+        ok("not shown here" not in memory_block("", [find_note(list_notes(), x) for x in ("Garden", "taxes", "Japan trip")], others=True),
+           "no names line when every note is shown")
+        old3 = {"text": blk + "\n\nYou can save short facts about this person ... (v3)", "save": True, "v": 3,
+                "notes": [{"slug": "garden", "title": "Garden"}]}
+        t4 = mem_text(old3)
+        ok(t4.startswith(blk) and t4.endswith(MEM_HOWTO) and "(v3)" not in t4
+           and t4.count('Their other notes, not shown here: "Japan trip", "taxes".\n\nYou can save') == 1,
+           "an older chat's memory text gets the names of the notes it doesn't show, before the new instructions")
+        ok(mem_text(dict(old3, text=t4.replace(MEM_HOWTO, MEM_HOWTO_START + " ... (v3)"))).count("not shown here") == 1,
+           "and never twice")
+        ok("in one of two places" in MEM_HOWTO and 'Never make a note called \\"Profile\\"' not in MEM_HOWTO
+           and 'Never make a note called "Profile"' in MEM_HOWTO and "when a note named above covers the topic, use its exact name" in MEM_HOWTO,
+           "the instructions say profile or note, and to use a named note")
+        memory_forget("", "taxes")
+        memory_forget("", "Japan trip")
 
         # --- replaces: a new version takes the old one's place (owner, 2026-12-18: a running list was saved
         # again each day until the note was full, and the newest one wasn't saved)

@@ -435,7 +435,8 @@ export default Plugin.define({
               content:
                 `The user's saved profile:\n${m.profile || "(nothing saved yet)"}\n` +
                 (h[PROFILE_SLUG] ? "(Older lines of the profile are in its history.)\n" : "") +
-                `\nProject notes (look one up with memory_search when a task is about it):\n${notes}\n\n` +
+                `\nNotes, one per topic (look one up with memory_search when a task is about it; save a fact ` +
+                `about one of these topics to its note, by this exact name):\n${notes}\n\n` +
                 (anyHistory ? "Notes are tidied when they get long: the lines taken out are kept word for word in " +
                   "the note's history. Before saying something wasn't saved or logged, look with memory_search " +
                   "(it searches histories too) or memory_history.\n\n" : "") +
@@ -498,15 +499,23 @@ export default Plugin.define({
         name: "memory_save",
         options: { codemode: false }, // a normal tool call, not hidden behind Code Mode search
         description:
-          "Save one short fact to the user's memory, for future conversations. Save when they ask you to " +
-          "remember something, and also on your own when you learn something lasting: who they are (work, " +
-          "where they live, languages), how they want you to work, or an ongoing project and its key " +
-          "decisions (use `note`). Do not save one-off requests, guesses or things already saved; never " +
+          "Save one short fact to the user's memory, for future conversations, in one of two places. Without " +
+          "`note` it goes in their profile: only facts about the person themselves that a conversation on any " +
+          "topic might need (who they are, the people and pets in their life, where they live, languages, " +
+          "tastes, how they want you to work); every conversation reads it. With `note` it goes in that topic's " +
+          "note: what belongs to one topic or project (its rules, targets, decisions, current plan), read only " +
+          "when a task is about that topic, so keep each topic in one note, its rules above all: use the exact " +
+          "name of a note memory_recall listed when one covers the topic (if several do, the broadest one, where " +
+          "the topic's rules are), and make a new note only for a topic " +
+          "none covers, named after the topic in a word or two (\"Garden\", \"Japan trip\"), never after one " +
+          "fact, day or item, and never \"Profile\". If unsure, ask whether a conversation on another topic would " +
+          "need it: if so, the profile; if not, the topic's note. Save when they ask you to remember something, " +
+          "and also on your own when you learn something lasting. Do not save one-off requests, guesses or " +
+          "things already saved; never " +
           "passwords, keys or other secrets. Memory is not a log: don't save day-by-day entries, running " +
           "totals or each update of a list or status (keep those in the project's files), only what lasts (a " +
           "target, a rule, a decision, the current plan). At most 2 saves per reply. Each time you save, tell the user in one short line what you " +
-          "saved, so they can ask you to forget it. Without `note` it goes in their profile (who they are, how " +
-          "they like answers); with `note` it goes in that project's note, created if needed. When something " +
+          "saved, so they can ask you to forget it. When something " +
           "saved has changed (a plan, a status, a list), don't save another copy: pass `replaces` with words " +
           "from the old line, and the new version takes its place. A note holds 4,000 characters, the profile " +
           "1,600. Saved facts apply from the next conversation.",
@@ -514,7 +523,7 @@ export default Plugin.define({
           type: "object",
           properties: {
             fact: { type: "string", description: "One short fact, in plain words." },
-            note: { type: "string", description: "Project name, for a fact about a project. Omit for the profile." },
+            note: { type: "string", description: "The topic's note: the exact name of a listed note, or a new topic's name in a word or two. Omit for the profile." },
             replaces: {
               type: "string",
               description: "Words from an older saved line that this fact updates; every line with them is replaced (at least 3 letters).",
