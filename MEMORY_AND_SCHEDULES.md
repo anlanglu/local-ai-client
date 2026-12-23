@@ -550,13 +550,20 @@ your phone or anywhere else the chat page reaches your home base:
    tool), the choices show under the messages: pick or type your answers and press **Send
    Answers**; **Dismiss** leaves them unanswered, and OpenCode stops that run.
 4. **New Session** starts one: pick one of OpenCode's projects (the folders it has worked in on
-   that computer), then type the first message.
-5. To rename a session, swipe it left on a phone (or point at it with a mouse) and tap the
+   that computer) and a model, then type the first message. The model you pick is the one picked
+   next time.
+5. To change a session's model, tap its name under the session's title (next to the project) and
+   pick another. OpenCode uses it from the session's next model call on: the next reply, or the
+   next step of one that is working. A change made in OpenCode itself shows here too. The list has
+   the Local AI models in OpenCode's settings only. OpenCode's own models (its free ones, Ollama)
+   are left out, since they would send your work somewhere else. A session still on one of them
+   shows its name, marked "not a Local AI model", until you pick another.
+6. To rename a session, swipe it left on a phone (or point at it with a mouse) and tap the
    pencil, or double-click its name; type the new name and press Enter (Escape keeps the old one).
    Leave the name empty and OpenCode names it again from what was said. The new name shows in
    OpenCode on that computer too. Renaming counts as activity there, so the session moves to the
    top of the list.
-6. To delete a session, swipe it left on a phone (or point at it with a mouse) and tap the bin.
+7. To delete a session, swipe it left on a phone (or point at it with a mouse) and tap the bin.
    To delete several, tap **Select** under the sessions, tick them (or **Select All**), then
    **Delete**. Either way it asks first. Deleting is for good: the session and its messages go
    from OpenCode on that computer, along with any sub-sessions its agents started, and one that

@@ -5018,7 +5018,7 @@ def oc_view(sid: str) -> dict:
     d = str((s.get("location") or {}).get("directory") or "")
     return {"id": sid, "title": one_line(s.get("title"), 120) or "Untitled", "directory": d,
             "project": os.path.basename(d.rstrip("/")) or d, "busy": sid in oc_active(),
-            "messages": msgs, "older": older, "permissions": perms, "forms": oc_forms(sid)}
+            "model": oc_model_ref(s.get("model")), "messages": msgs, "older": older, "permissions": perms, "forms": oc_forms(sid)}
 
 
 def oc_projects() -> list:
@@ -5070,15 +5070,65 @@ def oc_prompt(sid: str, text: str, images) -> None:
     oc_ok(*oc("POST", "/api/session/%s/prompt" % sid, body, timeout=60), "session")
 
 
-def oc_new(directory: str, text: str, images) -> str:
-    """A new session in one of OpenCode's projects, started with its first message."""
+def oc_model_ref(m) -> dict:
+    """OpenCode's model reference ({id, providerID}) as the chat page uses it; {} for none."""
+    if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
+        return {}
+    return {"provider": str(m["providerID"]), "id": str(m["id"])}
+
+
+def oc_models() -> dict:
+    """The models a session can be given from the chat page, and the one a session without a choice
+    uses. Only the Local AI providers in OpenCode's settings: OpenCode's own models (its free ones,
+    Ollama) would send the work somewhere else. Names only: OpenCode's list also carries each
+    provider's settings, keys included."""
+    v = oc_ok(*oc("GET", "/api/model", timeout=15), "model list")
+    out = []
+    for m in (v or {}).get("data") or []:
+        if not isinstance(m, dict) or (m.get("type") or "chat") != "chat" or m.get("enabled") is False:
+            continue
+        prov, mid = str(m.get("providerID") or ""), str(m.get("id") or "")
+        if not prov.startswith((PREFIX, OLD_PREFIX)) or not MODEL_ID.match(prov) or not MODEL_ID.match(mid):
+            continue
+        try:
+            ctx = int((m.get("limit") or {}).get("context") or 0)
+        except (TypeError, ValueError):
+            ctx = 0
+        out.append({"provider": prov, "id": mid, "name": one_line(m.get("name") or mid, 80), "context": ctx})
+    out.sort(key=lambda m: m["name"].lower())
+    st, d = oc("GET", "/api/model/default", timeout=15)
+    return {"models": out, "default": oc_model_ref((d or {}).get("data")) if st == 200 else {}}
+
+
+def oc_model_pick(model) -> dict:
+    """A model the page asked for, as OpenCode takes it, if it is one of oc_models()."""
+    model = model if isinstance(model, dict) else {}
+    want = (str(model.get("provider") or ""), str(model.get("id") or ""))
+    if any((m["provider"], m["id"]) == want for m in oc_models()["models"]):
+        return {"id": want[1], "providerID": want[0]}
+    raise Fail("that isn't one of the Local AI models in OpenCode's settings")
+
+
+def oc_set_model(sid: str, model) -> dict:
+    """The model a session uses from its next model call on (a running session takes it at its next step)."""
+    ref = oc_model_pick(model)
+    oc_ok(*oc("POST", "/api/session/%s/model" % sid, {"model": ref}), "session")
+    log("opencode: a session's model was changed from the chat page")
+    return oc_model_ref(ref)
+
+
+def oc_new(directory: str, text: str, images, model=None) -> str:
+    """A new session in one of OpenCode's projects, started with its first message (and a model, if given)."""
     d = str(directory or "").rstrip("/") or "/"
     if d not in [x["directory"] for x in oc_projects()]:
         raise Fail("start a session in one of OpenCode's projects (that folder isn't one)")
     oc_files(images)                    # checked before a session is made for it
     if not str(text or "").strip() and not images:
         raise Fail("the message is empty")
-    v = oc_ok(*oc("POST", "/api/session", {"location": {"directory": d}}), "project")
+    body = {"location": {"directory": d}}
+    if model:
+        body["model"] = oc_model_pick(model)
+    v = oc_ok(*oc("POST", "/api/session", body), "project")
     sid = str(((v or {}).get("data") or {}).get("id") or "")
     if not OC_SID.match(sid):
         raise Fail("OpenCode didn't make the session")
@@ -6657,7 +6707,7 @@ def make_handler(home: Home):
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
                          "everything", "prefs"]
                 if mine.owner:
-                    feats += ["opencode", "people"] + (["browser"] if browser_installed() else [])
+                    feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
                                             "person": {"name": mine.name, "owner": mine.owner,
                                                        "shared": bool(people_list())},
@@ -6887,10 +6937,12 @@ def make_handler(home: Home):
                 return self.send(200, {"sessions": oc_sessions()})
             if p == ["projects"] and method == "GET":
                 return self.send(200, {"projects": oc_projects()})
+            if p == ["models"] and method == "GET":
+                return self.send(200, oc_models())
             if p == ["sessions"] and method == "POST":
                 b = self.body()
                 return self.send(200, {"id": oc_new(str(b.get("directory") or ""), str(b.get("text") or ""),
-                                                    b.get("images"))})
+                                                    b.get("images"), b.get("model"))})
             if len(p) < 2 or p[0] != "sessions" or not OC_SID.match(p[1]):
                 return self.send(404, {"error": "not found"})
             sid = p[1]
@@ -6914,6 +6966,8 @@ def make_handler(home: Home):
                     time.sleep(0.7 if view["busy"] else 1.5)
             if p[2:] == ["title"] and method == "PUT":
                 return self.send(200, {"title": oc_rename(sid, self.body().get("title"))})
+            if p[2:] == ["model"] and method == "PUT":
+                return self.send(200, {"model": oc_set_model(sid, self.body())})
             if p[2:] == ["prompt"] and method == "POST":
                 b = self.body()
                 oc_prompt(sid, str(b.get("text") or ""), b.get("images"))
@@ -9611,7 +9665,10 @@ def selftest() -> int:
 
         # --- OpenCode: the sessions on this computer, driven from the chat page (a fake OpenCode service)
         ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True, "form": True, "long": False,
-               "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": [], "renamed": []}
+               "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": [], "renamed": [],
+               "model": None, "set_model": []}
+        ocq48 = {"provider": "local-ai-qwen48", "id": "local-ai-qwen4-35b-a3b-8bit"}
+        ocglim = {"provider": "local-ai-glimmer", "id": "local-ai-muse-glimmer-1.5-30b"}
         ocproj = tmp / "oc-project"
         ocproj.mkdir()
         ocpng = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=")
@@ -9639,6 +9696,21 @@ def selftest() -> int:
                 u = urllib.parse.urlsplit(self.path).path
                 sess = {"id": "ses_garden0001", "title": "Fix the watering timer", "location": {"directory": "/Users/x/garden-app"},
                         "time": {"created": 1, "updated": 2}}
+                if ocs["model"]:
+                    sess["model"] = ocs["model"]
+                if u == "/api/model":           # what OpenCode lists: its own models too, and each provider's settings
+                    keys = {"settings": {"apiKey": "mtr_secretinsettings00", "baseURL": "https://host/local-ai-qwen48/v1"}}
+                    return self.out(200, {"data": [
+                        dict(keys, id=ocq48["id"], providerID=ocq48["provider"], type="chat", name="Qwen4 35B-A3B 8-bit",
+                             limit={"context": 458752, "output": 32768}),
+                        dict(keys, id=ocglim["id"], providerID=ocglim["provider"], type="chat", name="Muse Glimmer 1.5",
+                             limit={"context": 131072}),
+                        {"id": "deepseek-free", "providerID": "opencode", "type": "chat", "name": "DeepSeek Free"},
+                        {"id": "embedder", "providerID": "local-ai-qwen48", "type": "embedding", "name": "Embedder"},
+                        {"id": "off-model", "providerID": "local-ai-off", "type": "chat", "enabled": False, "name": "Off"},
+                        dict(keys, id="mtplx-qwen4-35b-a3b-oq8e", providerID="mtplx-qwen4ou8", type="chat", name="Old Name Qwen")]})
+                if u == "/api/model/default":
+                    return self.out(200, {"data": {"id": ocq48["id"], "providerID": ocq48["provider"], "name": "Qwen4 35B-A3B 8-bit"}})
                 if u == "/api/info":
                     return self.out(200, {"version": "2.4.5"})
                 if u == "/api/session":
@@ -9692,6 +9764,10 @@ def selftest() -> int:
                 if u == "/api/session/ses_garden0001/prompt":
                     ocs["prompts"].append(body)
                     return self.out(200, {"data": {"id": "msg_9"}})
+                if u == "/api/session/ses_garden0001/model":
+                    ocs["set_model"].append(body)
+                    ocs["model"] = dict(body.get("model") or {}, variant="default")
+                    return self.out(204)
                 if u == "/api/session/ses_garden0001/interrupt":
                     ocs["interrupts"].append(1)
                     return self.out(200, {"interrupted": True})
@@ -9813,6 +9889,37 @@ def selftest() -> int:
            and http("PUT", tpath, H, {"title": 5})[0] == 400 and len(ocs["renamed"]) == 3
            and http("PUT", hb + "/api/opencode/sessions/ses_gone00001/title", H, {"title": "x"})[0] == 400,
            "opencode: a session renamed, on one line (an empty name: OpenCode names it again); not text, or unknown, refused")
+        mv = http("GET", hb + "/api/opencode/models", H)[1]
+        ok([(m["provider"], m["id"]) for m in mv["models"]] == [(ocglim["provider"], ocglim["id"]),
+                                                                ("mtplx-qwen4ou8", "mtplx-qwen4-35b-a3b-oq8e"),
+                                                                (ocq48["provider"], ocq48["id"])]
+           and mv["models"][2] == dict(ocq48, name="Qwen4 35B-A3B 8-bit", context=458752) and mv["default"] == ocq48
+           and "secretinsettings" not in json.dumps(mv) and "baseURL" not in json.dumps(mv),
+           "opencode: models for a session: the Local AI ones by name (old names too), never OpenCode's own, an off one, "
+           "or the providers' settings; and the default")
+        mpath = hb + "/api/opencode/sessions/ses_garden0001/model"
+        before = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)[1]
+        st, v = http("PUT", mpath, H, ocglim)
+        after = http("GET", hb + "/api/opencode/sessions/ses_garden0001", H)[1]
+        ok(before["model"] == {} and st == 200 and v["model"] == ocglim
+           and ocs["set_model"] == [{"model": {"id": ocglim["id"], "providerID": ocglim["provider"]}}]
+           and after["model"] == ocglim and after["stamp"] != before["stamp"],
+           "opencode: a session's model changed (none before: OpenCode's default), and the session shows it")
+        ok(http("PUT", mpath, H, {"provider": "opencode", "id": "deepseek-free"})[0] == 400
+           and http("PUT", mpath, H, {"provider": "local-ai-qwen48", "id": "embedder"})[0] == 400
+           and http("PUT", mpath, H, {"provider": "local-ai-off", "id": "off-model"})[0] == 400
+           and http("PUT", mpath, H, {"id": ocq48["id"]})[0] == 400
+           and http("PUT", hb + "/api/opencode/sessions/ses_gone00001/model", H, ocq48)[0] == 400
+           and len(ocs["set_model"]) == 1,
+           "opencode: a model OpenCode runs elsewhere, not for chat, turned off, half named, or for an unknown session, refused")
+        n = len(ocs["created"])
+        ok(http("POST", hb + "/api/opencode/sessions", H, {"directory": str(ocproj), "text": "x",
+                                                           "model": {"provider": "opencode", "id": "deepseek-free"}})[0] == 400
+           and len(ocs["created"]) == n
+           and http("POST", hb + "/api/opencode/sessions", H, {"directory": str(ocproj), "text": "go", "model": ocq48})[0] == 200
+           and ocs["created"][-1] == {"location": {"directory": str(ocproj)},
+                                      "model": {"id": ocq48["id"], "providerID": ocq48["provider"]}},
+           "opencode: a new session with a model; a model it can't have, refused before the session is made")
         st, v = http("DELETE", hb + "/api/opencode/sessions/ses_stuck00001", H)
         ok(http("DELETE", hb + "/api/opencode/sessions/ses_notes00001", H)[0] == 200 and ocs["deleted"] == ["ses_notes00001"]
            and http("DELETE", hb + "/api/opencode/sessions/ses_gone00001", H)[0] == 200
