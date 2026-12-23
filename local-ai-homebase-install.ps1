@@ -1,268 +1,404 @@
-#!/usr/bin/env bash
-#
-# mtplx-homebase-install.sh
-#
-# Version: 2026-12-14-2358
-#
-# Makes an always-on Mac or Linux computer of yours your MTPLX *home base* (a Windows PC: the
-# .ps1). It keeps your memory, chat history and schedules for all your devices, and runs
-# schedules at any hour.
-#
-# This is a separate setup from the client installer (mtplx-client-install.sh). Run it
-# only on the one computer you want as your home base; your other computers and phones just
-# connect to it. Nothing here goes on the shared host, and live chats never pass through
-# the home base: they go straight to the host, as before.
-#
-#   1. Checks this computer (macOS or Linux, the system Python) and your key: from OpenCode's
-#      config if the client installer ran here, otherwise it asks for it once
-#   2. Installs ~/.mtplx/bin/mtplx-assist (one Python file) and, for notifications on your
-#      phone or computer when a schedule finishes, Python's `cryptography` package from PyPI
-#      into ~/.mtplx/pylib (not with --laptop; if it cannot be downloaded, only that is off;
-#      on Linux the system's own copy is used when there is one, e.g. python3-cryptography);
-#      and, if Node.js and Google Chrome are here, the browser the agent can use for you
-#      (Playwright MCP from npm, into ~/.mtplx/browser; off until you turn it on in the chat page)
-#   3. Starts the home base: a launchd job in your account (Linux: a systemd user service),
-#      listening on 127.0.0.1 only
-#   4. Makes it reachable from your own tailnet (tailscale serve), after asking; and, only if
-#      you say so, from the internet too (Tailscale Funnel), so a phone needs no Tailscale
-#   5. Checks that it answers, and the power settings an always-on computer needs (Linux:
-#      also that it starts at boot before anyone logs in, which may ask for your password)
-#
-#   --laptop      no home base: only schedules, run by launchd while this Mac is awake (Mac only)
-#   --port N      the local port (default 8765)
-#   --no-browser  do not set up the browser
-#   --no-serve    leave Tailscale alone (prints the command to run instead)
-#   --yes         do not ask before running tailscale serve (never makes it public)
-#   --public      also reachable from the internet (Tailscale Funnel). It still opens only
-#                 with your key, and 10 wrong keys lock a device out for 15 minutes, but
-#                 anyone who gets your key could read your memory and chats
-#   --private     your tailnet only again (turns Funnel off)
-#   --uninstall   stop the home base and its schedule jobs and remove mtplx-assist,
-#                 ~/.mtplx/pylib and ~/.mtplx/browser; your memory, chats and schedules stay
-#   -h | --help
-#
-# Re-running it is safe: it updates mtplx-assist and keeps your data.
-#
-# How-to: MEMORY_AND_SCHEDULES.md in the client repo.
-# ---------------------------------------------------------------------------
-set -euo pipefail
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Makes an always-on Windows PC of yours your Local AI home base.
+.DESCRIPTION
+    Version: 2026-12-15-1300
 
-if [ -t 1 ]; then
-  B=$'\033[1m'; D=$'\033[0;2m'; G=$'\033[0;32m'; R=$'\033[0;31m'; O=$'\033[0;33m'
-  C=$'\033[0m'
-else
-  B=""; D=""; G=""; R=""; O=""; C=""
-fi
-say()  { printf '%s\n' "${B}${*}${C}"; }
-ok()   { printf '%s\n' "${G}  ✓${C} ${*}"; }
-info() { printf '%s\n' "${D}  · ${*}${C}"; }
-warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
-err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
-step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
+    The home base keeps your memory, chat history and schedules for all your
+    devices, and runs schedules at any hour. This is the Windows version of
+    local-ai-homebase-install.sh (a Mac), and a separate setup from the client
+    installer. Run it only on the one PC you want as your home base; your other
+    computers and phones just connect to it. Nothing here goes on the shared host,
+    and live chats never pass through the home base: they go straight to the host.
 
-HOMEBASE_INSTALLER_VERSION="2026-12-22-1500"
+      1. Checks this PC (Windows, Python 3.9 or later: installed for you if missing)
+         and your key: from OpenCode's config if the client installer ran here,
+         otherwise it asks for it once
+      2. Installs ~/.local_ai/bin/local-ai-assist (one Python file) and, for notifications
+         on your phone or computer when a schedule finishes, Python's `cryptography`
+         package from PyPI into ~/.local_ai/pylib (if it cannot be downloaded, only
+         notifications are off)
+      3. Starts the home base: a Task Scheduler task in your account that starts it
+         when you log in, listening on 127.0.0.1 only. No admin rights needed.
+      4. Makes it reachable from your own tailnet (tailscale serve), after asking;
+         and, only if you say so, from the internet too (Tailscale Funnel), so a
+         phone needs no Tailscale
+      5. Checks that it answers, and the power settings an always-on PC needs
 
-LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --laptop)    LAPTOP=1; shift ;;
-    --no-browser) NO_BROWSER=1; shift ;;
-    --port)      PORT="${2:-}"; PORT_GIVEN=1; shift 2 ;;
-    --no-serve)  NO_SERVE=1; shift ;;
-    --yes)       YES=1; shift ;;
-    --public)    PUBLIC=yes; shift ;;
-    --private)   PUBLIC=no; shift ;;
-    --uninstall) UNINSTALL=1; shift ;;
-    -h|--help)   usage; exit 0 ;;
-    *) err "unknown argument: $1"; usage; exit 2 ;;
-  esac
-done
-case "$PORT" in ''|*[!0-9]*) err "--port needs a number"; exit 2 ;; esac
+    Re-running it is safe: it updates local-ai-assist and keeps your data.
+    On Windows, schedules run only in a home base (there is no --laptop level).
+    How-to: MEMORY_AND_SCHEDULES.md in the client repo.
+.PARAMETER Port
+    The local port (default 8765).
+.PARAMETER NoServe
+    Leave Tailscale alone (prints the command to run instead).
+.PARAMETER Yes
+    Do not ask before running tailscale serve (never makes it public).
+.PARAMETER Public
+    Also reachable from the internet (Tailscale Funnel). It still opens only with
+    your key, and 10 wrong keys lock a device out for 15 minutes, but anyone who
+    gets your key could read your memory and chats.
+.PARAMETER Private
+    Your tailnet only again (turns Funnel off).
+.PARAMETER Uninstall
+    Stop the home base, remove its Task Scheduler task, local-ai-assist and
+    ~/.local_ai/pylib. Your memory, chats and schedules stay in ~/.local_ai.
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\local-ai-homebase-install.ps1
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\local-ai-homebase-install.ps1 -Public
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\local-ai-homebase-install.ps1 -Uninstall
+#>
+[CmdletBinding()]
+param(
+    [int]$Port = 8765,
+    [switch]$NoServe,
+    [switch]$Yes,
+    [switch]$Public,
+    [switch]$Private,
+    [switch]$Uninstall,
+    [switch]$Help
+)
 
-PY=/usr/bin/python3                 # launchd runs the home base with this one
-MTPLX="$HOME/.mtplx"
-ASSIST="$MTPLX/bin/mtplx-assist"
-KEYFILE="$MTPLX/homebase.key"
-# without --port, the port it was installed on: an uninstall or re-run after `--port 9000` must
-# turn off the serve/Funnel that points at 9000, not look for 8765 (audit 2026-12-11, I10)
-if [ "${PORT_GIVEN:-0}" = "0" ] && [ -f "$MTPLX/homebase.json" ]; then
-  _p="$("$PY" -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("port") or 0))' "$MTPLX/homebase.json" 2>/dev/null || echo 0)"
-  case "$_p" in ''|0|*[!0-9]*) : ;; *) PORT="$_p" ;; esac
-fi
-PYLIB="$MTPLX/pylib"                # Python's cryptography package, for notifications only
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
 
-# Tailscale's command: on PATH, or the copy inside the Mac app
-TS=""
-if command -v tailscale >/dev/null 2>&1; then
-  TS="tailscale"
-elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
-  TS="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-fi
+$HOMEBASE_INSTALLER_VERSION = "2026-12-23-0100"
 
-# "free", "ours" (already serving 127.0.0.1:$PORT at /) or "busy" (something else is set)
-serve_state() {
-  "$TS" serve status --json 2>/dev/null | "$PY" -c '
-import json, sys
-port = sys.argv[1]
-try:
-    cfg = json.load(sys.stdin) or {}
-except ValueError:
-    cfg = {}
-if not cfg:
-    print("free"); sys.exit()
-proxies = [h.get("Proxy", "") for w in (cfg.get("Web") or {}).values()
-           for p, h in (w.get("Handlers") or {}).items()]
-ours = [p for p in proxies if p.rstrip("/") in ("http://127.0.0.1:" + port, "http://localhost:" + port)]
-print("ours" if ours and len(proxies) == len(ours) and set((cfg.get("TCP") or {}).keys()) <= {"443"} else "busy")
-' "$PORT"
+# Messages go to the console (Write-Host), never into a function's return value.
+function Say($text)  { Write-Host $text }
+function Ok($text)   { Write-Host "  [OK] $text" -ForegroundColor Green }
+function Info($text) { Write-Host "  [.] $text" -ForegroundColor DarkGray }
+function Warn($text) { Write-Host "  [!] $text" -ForegroundColor Yellow }
+function Err($text)  { Write-Host "  [x] $text" -ForegroundColor Red }
+function Step($text) { Write-Host ""; Write-Host "== $text ==" -ForegroundColor Cyan }
+
+if ($Help) {
+    Get-Help $PSCommandPath -Detailed | Out-String | Write-Host
+    exit 0
 }
-funnel_on() {   # "yes" when Tailscale Funnel publishes this computer's serve config to the internet
-  "$TS" serve status --json 2>/dev/null | "$PY" -c '
-import json, sys
-try:
-    cfg = json.load(sys.stdin) or {}
-except ValueError:
-    cfg = {}
-print("yes" if any((cfg.get("AllowFunnel") or {}).values()) else "no")'
+if ($Public -and $Private) {
+    Err "-Public and -Private do not go together."
+    exit 2
 }
-# On Linux only root may change tailscale serve until this account is Tailscale's "operator"
-# (tailscale up --operator=$USER, or tailscale set). Asked once, with sudo, only when needed.
-ts_operator() {
-  [ "$OS" = "Linux" ] || return 0
-  local out
-  out="$("$TS" serve status 2>&1 || true)"
-  printf '%s' "$out" | grep -qiE 'access denied|permission|operator' || return 0
-  if [ "$NO_SERVE" != "1" ] && have_tty && ask_yes "Tailscale lets only root change its settings here. Make your account its operator (sudo tailscale set --operator=$USER)?"; then
-    sudo "$TS" set --operator="$USER" && ok "your account can now run tailscale serve"
-  else
-    info "to let your account run tailscale serve: sudo tailscale set --operator=$USER"
-  fi
+if ($Port -lt 1 -or $Port -gt 65535) {
+    Err "-Port needs a number from 1 to 65535."
+    exit 2
 }
-dns_name() {
-  "$TS" status --json 2>/dev/null | "$PY" -c '
-import json, sys
-try:
-    print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))
-except Exception:
-    pass'
+$WANT_PUBLIC = ""
+if ($Public) { $WANT_PUBLIC = "yes" }
+if ($Private) { $WANT_PUBLIC = "no" }
+
+# Tailscale's HTTPS needs TLS 1.2, which Windows PowerShell 5.1 does not always turn on.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+# The data folder was ~\.mtplx until the rename (2026-12-22). Move it to ~\.local_ai and leave
+# ~\.mtplx as a junction to it, so anything that still uses the old path finds the same files.
+# A move Windows refuses (a file in use) leaves it where it is: local-ai-assist and the plugins
+# then use it there, and the next run tries again.
+function Move-DataFolder {
+    $old = Join-Path $env:USERPROFILE ".mtplx"
+    $new = Join-Path $env:USERPROFILE ".local_ai"
+    $item = Get-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    if (Test-Path -LiteralPath $new) {
+        Warn "both ~\.mtplx and ~\.local_ai exist: ~\.local_ai is used. Move what you need from ~\.mtplx by hand."
+        return
+    }
+    try {
+        Move-Item -LiteralPath $old -Destination $new -ErrorAction Stop
+    } catch {
+        Warn "could not move ~\.mtplx to ~\.local_ai ($($_.Exception.Message)); it is used where it is"
+        return
+    }
+    try {
+        New-Item -ItemType Junction -Path $old -Target $new -ErrorAction Stop | Out-Null
+        Ok "moved ~\.mtplx to ~\.local_ai (~\.mtplx still leads there)"
+    } catch {
+        Ok "moved ~\.mtplx to ~\.local_ai"
+        Warn "could not leave a link at ~\.mtplx ($($_.Exception.Message))"
+    }
 }
-have_tty() { { true < /dev/tty; } 2>/dev/null; }   # a terminal we can ask in
-OS="$(uname -s)"
-# ping_ok URL SECONDS: the URL answers (curl when it is here; a fresh Ubuntu has none, so Python)
-ping_ok() {
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time "$2" "$1" >/dev/null 2>&1
-  else
-    "$PY" -c 'import sys, urllib.request
-try:
-    urllib.request.urlopen(sys.argv[1], timeout=float(sys.argv[2])).read()
-except Exception:
-    sys.exit(1)' "$1" "$2" >/dev/null 2>&1
-  fi
+
+# The home base from before the rename runs from ~\.mtplx and keeps files there open: stop it
+# first (its task, and a copy started from the Startup folder, by its pid file), so the folder
+# can move. local-ai-assist home setup removes its task and Startup file.
+function Stop-OldHomeBase {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & schtasks /End /TN "MTPLX home base" 2>&1 | Out-Null } catch { }
+    $ErrorActionPreference = $old
+    $pidFile = Join-Path $env:USERPROFILE ".mtplx\homebase.pid"
+    if (Test-Path -LiteralPath $pidFile) {
+        try {
+            $p = Get-Process -Id ([int]((Get-Content -Raw -LiteralPath $pidFile).Trim())) -ErrorAction Stop
+            if ($p.ProcessName -match '^pythonw?[0-9.]*$') { Stop-Process -Id $p.Id -Force -ErrorAction Stop }
+        } catch { }
+        Start-Sleep -Seconds 1
+    }
 }
-chrome_here() {
-  if [ "$OS" = "Darwin" ]; then [ -d "/Applications/Google Chrome.app" ]; return; fi
-  [ -x /opt/google/chrome/chrome ] || command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1
+Stop-OldHomeBase
+Move-DataFolder
+
+$LOCAL_AI   = Join-Path $env:USERPROFILE ".local_ai"
+# without -Port, the port it was installed on: an uninstall or re-run after -Port 9000 must turn
+# off the serve/Funnel that points at 9000, not look for 8765 (audit 2026-12-11, I10)
+if (-not $PSBoundParameters.ContainsKey("Port")) {
+    try {
+        $hbConf = Get-Content -Raw -Path (Join-Path $LOCAL_AI "homebase.json") -ErrorAction Stop | ConvertFrom-Json
+        if ($hbConf.port -and [int]$hbConf.port -ge 1 -and [int]$hbConf.port -le 65535) { $Port = [int]$hbConf.port }
+    } catch { }
 }
-ask_yes() {   # ask_yes "question": default yes; no terminal means no
-  [ "$YES" = "1" ] && return 0
-  have_tty || return 1
-  local a
-  printf '%s' "${B}$1 [Y/n] ${C}" > /dev/tty
-  read -r a < /dev/tty || return 1
-  case "$a" in ''|y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
-}
-ask_no() {    # ask_no "question": default no; --yes and no terminal mean no
-  [ "$YES" = "1" ] && return 1
-  have_tty || return 1
-  local a
-  printf '%s' "${B}$1 [y/N] ${C}" > /dev/tty
-  read -r a < /dev/tty || return 1
-  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
-}
+$BIN     = Join-Path $LOCAL_AI "bin"
+$ASSIST  = Join-Path $BIN "local-ai-assist"
+$KEYFILE = Join-Path $LOCAL_AI "homebase.key"
+$PYLIB   = Join-Path $LOCAL_AI "pylib"       # Python's cryptography package, for notifications only
+$LOGS    = Join-Path $LOCAL_AI "logs"
+$TASK    = "Local AI home base"              # the same name as WIN_TASK in local-ai-assist
+$UTF8    = New-Object System.Text.UTF8Encoding($false)
 
 # ---------------------------------------------------------------------------
-# --uninstall
+# Helpers
 # ---------------------------------------------------------------------------
-if [ "$UNINSTALL" = "1" ]; then
-  step "Removing the home base"
-  if [ -f "$ASSIST" ]; then
-    "$PY" "$ASSIST" uninstall
-    rm -f "$ASSIST"
-    ok "mtplx-assist removed"
-  else
-    info "mtplx-assist is not installed"
-  fi
-  if [ -d "$PYLIB" ]; then
-    rm -rf "$PYLIB"
-    ok "removed Python's cryptography package from $PYLIB"
-  fi
-  if [ -d "$MTPLX/browser" ]; then
-    rm -rf "$MTPLX/browser"
-    ok "removed the browser (and its Chrome profile, with any sign-ins) from $MTPLX/browser"
-  fi
-  if [ -f "$KEYFILE" ]; then
-    rm -f "$KEYFILE"
-    ok "removed the copy of your key in $KEYFILE"
-  fi
-  if [ -n "$TS" ]; then
-    case "$(serve_state)" in
-      ours)
-        "$TS" funnel --https=443 off >/dev/null 2>&1 || true
-        "$TS" serve --https=443 off >/dev/null 2>&1 || true
-        if [ "$(serve_state)" = "free" ]; then ok "tailscale serve (and Funnel, if it was on) turned off"
-        else warn "turn it off yourself: $TS serve reset"; fi ;;
-      busy) info "tailscale serve has other settings, so it was left alone (see: $TS serve status)" ;;
-    esac
-  fi
-  exit 0
-fi
+function Test-Interactive {
+    try { return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) } catch { return $false }
+}
+function Read-YesDefault([string]$q) {     # default yes; -Yes means yes; no console means no
+    if ($Yes) { return $true }
+    if (-not (Test-Interactive)) { return $false }
+    $a = Read-Host "$q [Y/n]"
+    return ($a -eq "" -or $a -match '^\s*(y|yes)\s*$')
+}
+function Read-NoDefault([string]$q) {      # default no; -Yes and no console mean no
+    if ($Yes) { return $false }
+    if (-not (Test-Interactive)) { return $false }
+    $a = Read-Host "$q [y/N]"
+    return ($a -match '^\s*(y|yes)\s*$')
+}
 
-say "MTPLX home base setup (version $HOMEBASE_INSTALLER_VERSION)"
+# Run a program and return its output as one string; its exit code goes to $script:LastExit.
+# Windows PowerShell 5.1 turns a program's stderr into errors that stop the script when
+# $ErrorActionPreference is Stop, so it is relaxed for the call.
+$script:LastExit = 0
+function Invoke-Native([string]$exe, [string[]]$argv) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $exe @argv 2>&1 | ForEach-Object { "$_" }
+        $script:LastExit = $LASTEXITCODE
+        return ((@($out) -join "`n").Trim())
+    } catch {
+        $script:LastExit = 1
+        return "$_"
+    } finally {
+        $ErrorActionPreference = $old
+    }
+}
+
+# Python 3.9 or later. "python" on a fresh Windows can be the Microsoft Store shortcut, which
+# runs nothing, so each candidate is run and checked. $script:Py is the real python.exe.
+$script:Py = $null
+function Find-Python {
+    $cands = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in @("python", "python3", "py -3")) {
+        $parts = @($spec -split ' ')
+        $c = Get-Command $parts[0] -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c -and $c.Source) { $cands.Add(@{ Exe = $c.Source; Pre = @($parts | Select-Object -Skip 1) }) }
+    }
+    # where the winget / python.org installers put it (a fresh install is not on this window's PATH yet)
+    foreach ($root in @("$env:LOCALAPPDATA\Programs\Python", $env:ProgramFiles)) {
+        if ($root -and (Test-Path $root)) {
+            foreach ($f in @(Get-ChildItem $root -Directory -Filter "Python3*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $exe = Join-Path $f.FullName "python.exe"
+                if (Test-Path $exe) { $cands.Add(@{ Exe = $exe; Pre = @() }) }
+            }
+        }
+    }
+    foreach ($c in $cands) {
+        $argv = @($c.Pre) + @("-c", "import sys; print(sys.executable if sys.version_info >= (3, 9) else '')")
+        $out = Invoke-Native $c.Exe $argv
+        $exe = (@($out -split "`n") | Select-Object -Last 1).Trim()
+        if ($script:LastExit -eq 0 -and $exe -and (Test-Path $exe)) {
+            $script:Py = $exe
+            return $true
+        }
+    }
+    return $false
+}
+
+function Install-Python {
+    Info "Python 3.9 or later was not found (or only the Microsoft Store shortcut). Installing Python for this account..."
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Info "winget install Python.Python.3.12"
+        $o = Invoke-Native "winget" @("install", "-e", "--id", "Python.Python.3.12", "--scope", "user", "--silent",
+                                      "--accept-package-agreements", "--accept-source-agreements")
+        if ($script:LastExit -ne 0) { Info ($o -split "`n" | Select-Object -Last 3) }
+        if (Find-Python) { return }
+    }
+    try {
+        $arch = "amd64"
+        try { if ((Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12) { $arch = "arm64" } } catch {}
+        $url = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-$arch.exe"
+        $tmp = Join-Path $env:TEMP "python-3.12.10-$arch.exe"
+        Info "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+        Info "Running the Python installer (silent, this account only)..."
+        Start-Process -FilePath $tmp -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_test=0", "Include_doc=0") -Wait | Out-Null
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    } catch {
+        Warn "Could not install Python automatically: $_"
+    }
+}
+
+function Invoke-Py([string[]]$argv) { return (Invoke-Native $script:Py $argv) }
+
+# The real tailscale.exe (called by its full path: PATH may not have it yet after an install)
+function Resolve-Tailscale {
+    foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($d) {
+            $c = Join-Path (Join-Path $d "Tailscale") "tailscale.exe"
+            if (Test-Path $c) { return $c }
+        }
+    }
+    $cmd = Get-Command tailscale -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -like "*.exe" } | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# This PC's tailnet name, and whether `tailscale serve` is free, ours or busy, and Funnel on:
+# local-ai-assist reads Tailscale's JSON (the same rules as the Mac installer).
+function Get-TsInfo {
+    $none = [pscustomobject]@{ name = ""; serve = "free"; funnel = $false }
+    if (-not $script:TsExe -or -not (Test-Path $ASSIST)) { return $none }
+    $out = Invoke-Py @($ASSIST, "home", "tailscale", $script:TsExe, "$Port")
+    if ($script:LastExit -ne 0) { return $none }
+    try { return ((@($out -split "`n") | Select-Object -Last 1) | ConvertFrom-Json) } catch { return $none }
+}
+
+# Does a URL answer with 200? (no proxy for this PC's own address)
+function Test-Url([string]$Url, [int]$TimeoutSec) {
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Timeout = $TimeoutSec * 1000
+        $req.ReadWriteTimeout = $TimeoutSec * 1000
+        if ($Url.StartsWith("http://127.0.0.1")) { $req.Proxy = $null }
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        return ($code -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+# Readable by this account only (and Windows itself), like chmod 700 / 600 on a Mac
+function Protect-Path([string]$path, [bool]$folder) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($folder) {
+        $o = Invoke-Native "icacls" @($path, "/inheritance:r", "/grant:r", "*${sid}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
+    } else {
+        $o = Invoke-Native "icacls" @($path, "/inheritance:r", "/grant:r", "*${sid}:F", "*S-1-5-18:F")
+    }
+    return ($script:LastExit -eq 0)
+}
+
+function Remove-TaskDirect {     # when local-ai-assist cannot run (no Python): remove what it set up
+    foreach ($t in @($TASK, "MTPLX home base")) {      # and the task from before the rename
+        $null = Invoke-Native "schtasks" @("/End", "/TN", $t)
+        $null = Invoke-Native "schtasks" @("/Query", "/TN", $t)
+        if ($script:LastExit -eq 0) { $null = Invoke-Native "schtasks" @("/Delete", "/TN", $t, "/F") }
+    }
+    foreach ($f in @("local-ai-homebase.cmd", "mtplx-homebase.cmd")) {
+        $startup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\$f"
+        if (Test-Path $startup) { Remove-Item $startup -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+if ($env:OS -ne "Windows_NT") {
+    Err "this installer is for Windows. On a Mac, use local-ai-homebase-install.sh."
+    exit 1
+}
+$script:TsExe = Resolve-Tailscale
 
 # ---------------------------------------------------------------------------
-step "1. This computer"
+# -Uninstall
 # ---------------------------------------------------------------------------
-case "$OS" in
-  Darwin) ;;
-  Linux)
-    if [ "$LAPTOP" = "1" ]; then
-      err "--laptop is for a Mac. On Linux, schedules run in a home base: run this again without --laptop."
-      exit 2
-    fi
-    if ! command -v systemctl >/dev/null 2>&1; then
-      err "this Linux has no systemd, which starts the home base. Run 'mtplx-assist home serve' some other way."
-      exit 1
-    fi ;;
-  *)
-    err "this installer is for a Mac or Linux. On Windows, use mtplx-homebase-install.ps1."
-    exit 1 ;;
-esac
-if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
-  if [ "$OS" = "Darwin" ]; then
-    err "the system Python is missing. Install Apple's command line tools (xcode-select --install), then run this again."
-  else
-    err "/usr/bin/python3 (3.9 or later) is missing. Install it (Ubuntu: sudo apt install python3), then run this again."
-  fi
-  exit 1
-fi
-if [ "$OS" = "Darwin" ]; then OSNAME=macOS; else OSNAME="$( . /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo Linux)"; fi
-ok "$OSNAME with $("$PY" -c 'import platform; print("Python " + platform.python_version())')"
-mkdir -p "$MTPLX/bin"
-chmod 700 "$MTPLX"
+if ($Uninstall) {
+    Step "Removing the home base"
+    $ti = [pscustomobject]@{ name = ""; serve = "free"; funnel = $false }
+    if ((Test-Path $ASSIST) -and (Find-Python)) {
+        $ti = Get-TsInfo          # while local-ai-assist is still here to read Tailscale's settings
+        $o = Invoke-Py @($ASSIST, "uninstall")
+        if ($o) { Info $o }
+    }
+    Remove-TaskDirect
+    Remove-Item (Join-Path $BIN "mtplx-assist") -Force -ErrorAction SilentlyContinue   # from before the rename
+    if (Test-Path $ASSIST) {
+        Remove-Item $ASSIST -Force
+        Ok "local-ai-assist and its Task Scheduler task removed"
+    } else {
+        Info "local-ai-assist is not installed"
+    }
+    if (Test-Path $PYLIB) {
+        Remove-Item $PYLIB -Recurse -Force
+        Ok "removed Python's cryptography package from $PYLIB"
+    }
+    if (Test-Path $KEYFILE) {
+        Remove-Item $KEYFILE -Force
+        Ok "removed the copy of your key in $KEYFILE"
+    }
+    if ($ti.serve -eq "ours") {
+        $null = Invoke-Native $script:TsExe @("funnel", "--https=443", "off")
+        $null = Invoke-Native $script:TsExe @("serve", "--https=443", "off")
+        if ($script:LastExit -eq 0) { Ok "tailscale serve (and Funnel, if it was on) turned off" }
+        else { Warn "turn it off yourself: tailscale serve reset" }
+    } elseif ($ti.serve -eq "busy") {
+        Info "tailscale serve has other settings, so it was left alone (see: tailscale serve status)"
+    }
+    Say "Your memory, chats and schedules stay in $LOCAL_AI."
+    exit 0
+}
+
+Say "Local AI home base setup for Windows (version $HOMEBASE_INSTALLER_VERSION)"
 
 # ---------------------------------------------------------------------------
-step "2. mtplx-assist"
+Step "1. This PC"
 # ---------------------------------------------------------------------------
-# >>> mtplx-assist (a copy of mtplx-assist.py: run embed.py after editing that file)
-write_assist() {
-cat > "$1" <<'MTPLX_ASSIST'
+if (-not (Find-Python)) {
+    Install-Python
+    if (-not (Find-Python)) {
+        Err "Python 3.9 or later is needed, and it could not be installed automatically."
+        Err "Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'),"
+        Err "or run: winget install Python.Python.3.12   -- then open a NEW PowerShell window and run this again."
+        Err "(If 'python' opens the Microsoft Store, turn that off in Settings > Apps > Advanced app settings > App execution aliases.)"
+        exit 1
+    }
+}
+$pyVer = Invoke-Py @("-c", "import platform; print(platform.python_version())")
+Ok "Windows with Python $pyVer ($script:Py)"
+New-Item -ItemType Directory -Path $BIN -Force | Out-Null
+New-Item -ItemType Directory -Path $LOGS -Force | Out-Null
+if (Protect-Path $LOCAL_AI $true) {
+    Ok "$LOCAL_AI is readable by your account only"
+} else {
+    Warn "could not limit $LOCAL_AI to your account (icacls failed); it stays as private as your user folder"
+}
+
+# ---------------------------------------------------------------------------
+Step "2. local-ai-assist"
+# ---------------------------------------------------------------------------
+# >>> local-ai-assist (a copy of local-ai-assist.py: run embed.py after editing that file)
+$AssistText = @'
 #!/usr/bin/env python3
-"""mtplx-assist: schedules and the optional home base for MTPLX.
+"""local-ai-assist: schedules and the optional home base for Local AI.
 
-It is installed by mtplx-homebase-install.sh (a Mac or a Linux computer) or
-mtplx-homebase-install.ps1 (a Windows PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
+It is installed by local-ai-homebase-install.sh (a Mac or a Linux computer) or
+local-ai-homebase-install.ps1 (a Windows PC), a separate setup from the client installer: people who only use the host never get it. (The client installer adds just the OpenCode
 memory plugin, which stays off until /memory on.)
 
 Everything here runs on YOUR machines. The shared host only runs models and stores none
@@ -270,10 +406,10 @@ of it: a note reaches the host only inside a chat request, like anything you typ
 
 Levels (the same files at every level, so moving up keeps everything):
   none        nothing here is used (the default)
-  laptop      `mtplx-homebase-install.sh --laptop`: schedules run by launchd while this
+  laptop      `local-ai-homebase-install.sh --laptop`: schedules run by launchd while this
               Mac is awake (a run missed while asleep happens when it wakes). Mac only.
   home base   the home base installer on an always-on Mac, Linux computer or Windows PC of yours: it runs
-              `mtplx-assist home serve`, keeps your memory, chat history and schedules,
+              `local-ai-assist home serve`, keeps your memory, chat history and schedules,
               and runs schedules at any hour. Your devices reach it over your own
               tailnet. Live chats never pass through it: they go straight to the shared
               host, as before. It also answers "Everything", the one chat that files each
@@ -311,12 +447,12 @@ so it never makes a live chat wait.
 line, which is only recorded (when it checked, and what); only a run that found something or did
 something is saved as a result and notifies you. A failure is told once, not at every run.
 
-Your key comes from the OpenCode config the MTPLX client installer wrote, or from
-~/.mtplx/homebase.key (mode 600; the home base installer asks for it). The home base itself
+Your key comes from the OpenCode config the Local AI client installer wrote, or from
+~/.local_ai/homebase.key (mode 600; the home base installer asks for it). The home base itself
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
 shared host. Runs on Python 3.9 or later (a Mac's system Python) with the standard library, except notifications
 to your phone or computer when a schedule finishes (Web Push): they need Python's
-`cryptography` package, which the home base installer puts in ~/.mtplx/pylib (on Linux it uses the
+`cryptography` package, which the home base installer puts in ~/.local_ai/pylib (on Linux it uses the
 system's own copy, e.g. Ubuntu's python3-cryptography, when there is one).
 """
 import base64
@@ -349,15 +485,24 @@ from typing import Optional
 WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
-SD_UNIT = "mtplx-homebase.service"      # the systemd user service that runs the home base on Linux
+SD_UNIT = "local-ai-homebase.service"      # the systemd user service that runs the home base on Linux
 if WINDOWS:
     import msvcrt
 else:
     import fcntl
 
 VERSION = "2026-12-13"
-HOME = Path(os.environ.get("MTPLX_HOME") or (Path.home() / ".mtplx"))
-OPENCODE_CONFIG = Path(os.environ.get("MTPLX_OPENCODE_CONFIG")
+def data_home() -> Path:
+    """~/.local_ai. Until the rename (2026-12-22) it was ~/.mtplx: the installers move it and leave
+    ~/.mtplx as a link; one not moved yet (a copy of this script run by hand) is used where it is."""
+    if os.environ.get("LOCAL_AI_HOME"):
+        return Path(os.environ["LOCAL_AI_HOME"])
+    new, old = Path.home() / ".local_ai", Path.home() / ".mtplx"
+    return old if not new.exists() and old.is_dir() and not old.is_symlink() else new
+
+
+HOME = data_home()
+OPENCODE_CONFIG = Path(os.environ.get("LOCAL_AI_OPENCODE_CONFIG")
                        or (Path.home() / ".config" / "opencode" / "opencode.jsonc"))
 MEM = HOME / "memory"
 NOTES = MEM / "notes"
@@ -371,34 +516,47 @@ HB_KEY = HOME / "homebase.key"
 HB_NEXT_KEY = HOME / "homebase.next-key"      # a new key while it is being swapped in (see Home.rekey_*)
 KEYREQ_SEEN = HOME / "key-requests-seen.json"  # key requests already announced to an approver
 LOGS = HOME / "logs"
-PYLIB = Path(os.environ.get("MTPLX_PYLIB") or (HOME / "pylib"))    # `cryptography`, for notifications
+PYLIB = Path(os.environ.get("LOCAL_AI_PYLIB") or (HOME / "pylib"))    # `cryptography`, for notifications
 PROFILE_MAX, NOTE_MAX = 1600, 4000
 FACT_MAX = NOTE_MAX          # no limit of its own (owner, 2026-12-15): a fact only has to fit where it goes
 CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
-PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit"]   # as the chat page's PREFERRED
+PREFERRED = ["local-ai-qwen4-35b-a3b-8bit", "local-ai-qwen4-35b-a3b-openuncensored-8bit"]   # as the chat page's PREFERRED
 # The 6-bit Qwen4 packs were retired 2026-12-14; a schedule, request or chat that still names
 # one runs on its 8-bit successor (same base model and access class), as the router does.
 # Inkling and the two Gemmas (retired 2026-12-22) run on the default model of their class.
-SUCCESSOR = {"mtplx-qwen4-35b-a3b": "mtplx-qwen4-35b-a3b-8bit",
-             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit",
-             "mtplx-inkling-2-mini-optimized-quality": "mtplx-qwen4-35b-a3b-8bit",
-             "mtplx-gemma-4-31b": "mtplx-qwen4-35b-a3b-8bit",
-             "mtplx-gemma-4-26b-a4b-uncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
+# Every model id started with "mtplx-" until the rename (2026-12-22); a stored schedule, chat or
+# setting that names one gets the current name (current_model), and the retired ones only ever had
+# the old name.
+PREFIX, OLD_PREFIX = "local-ai-", "mtplx-"
+SUCCESSOR = {OLD_PREFIX + k: PREFIX + v for k, v in {
+    "qwen4-35b-a3b": "qwen4-35b-a3b-8bit",
+    "qwen4-35b-a3b-openuncensored": "qwen4-35b-a3b-openuncensored-8bit",
+    "inkling-2-mini-optimized-quality": "qwen4-35b-a3b-8bit",
+    "gemma-4-31b": "qwen4-35b-a3b-8bit",
+    "gemma-4-26b-a4b-uncensored": "qwen4-35b-a3b-openuncensored-8bit"}.items()}
 
 
 def current_model(mid: str) -> str:
-    return SUCCESSOR.get(mid, mid) if isinstance(mid, str) else mid
+    if not isinstance(mid, str):
+        return mid
+    if mid in SUCCESSOR:
+        return SUCCESSOR[mid]
+    return PREFIX + mid[len(OLD_PREFIX):] if mid.startswith(OLD_PREFIX) else mid
 SECRET = re.compile(r"mtr_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                     r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|"
                     r"\b(password|passwd|passcode|pin)\s*[:=]", re.I)
 CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SLUG_OK = re.compile(r"^[^/\\.\x00-\x1f][^/\\\x00-\x1f]{0,79}$")
-LAUNCHD_PREFIX = "com.mtplx.schedule."
-HB_LABEL = "com.mtplx.homebase"
-WIN_TASK = "MTPLX home base"        # the Task Scheduler task that starts it on Windows
+LAUNCHD_PREFIX = "com.local-ai.schedule."
+HB_LABEL = "com.local-ai.homebase"
+WIN_TASK = "Local AI home base"        # the Task Scheduler task that starts it on Windows
+# The same jobs before the rename (2026-12-22), stopped and removed by retire_old_jobs.
+OLD_HB_LABEL, OLD_LAUNCHD_PREFIX = "com.mtplx.homebase", "com.mtplx.schedule."
+OLD_SD_UNIT, OLD_WIN_TASK, OLD_WIN_STARTUP = "mtplx-homebase.service", "MTPLX home base", "mtplx-homebase.cmd"
+OLD_SCRIPT = "mtplx-assist"
 WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)", re.I)
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MIN_INTERVAL = 15 * 60
@@ -573,14 +731,14 @@ class Locked:
 # computer, with the owner's sign-ins.
 #
 # Sealed at rest, once it is shared: each person's files are encrypted (AES-256-GCM) with a data key
-# of their own, stored wrapped by a key made from their MTPLX key (HKDF-SHA256), and a file is bound
+# of their own, stored wrapped by a key made from their Local AI key (HKDF-SHA256), and a file is bound
 # to its place (the person and its path go in as associated data). The home base keeps each person's
-# MTPLX key, because it runs their schedules and Everything requests on the host as them, so this
+# Local AI key, because it runs their schedules and Everything requests on the host as them, so this
 # computer's own account can still open everything (the owner chose that over a key that is never
 # stored, which would stop schedules while the person is away). What sealing keeps out is anything
 # that reads the files without the home base: another program, a search, a copied folder.
-# The owner's files stay where they always were (~/.mtplx/...); an invited person's are in
-# ~/.mtplx/people/<id>/, with their key in `key` there (mode 600, like homebase.key).
+# The owner's files stay where they always were (~/.local_ai/...); an invited person's are in
+# ~/.local_ai/people/<id>/, with their key in `key` there (mode 600, like homebase.key).
 #
 # Every request and background job works for one person (me()); a thread that forgot to say whose
 # work it does stops (RuntimeError) instead of using the owner's files.
@@ -636,8 +794,8 @@ class Person:
     dekfile = property(lambda self: self.root / "seal.dek")
 
     def keys(self) -> list:
-        """The MTPLX keys saved here for this person, the one in use first. The owner's: the OpenCode
-        config's (or MTPLX_KEY), then homebase.key, then a new key being swapped in."""
+        """The Local AI keys saved here for this person, the one in use first. The owner's: the OpenCode
+        config's (or LOCAL_AI_KEY), then homebase.key, then a new key being swapped in."""
         if not self.owner:
             try:
                 k = read_text(self.keyfile).strip()
@@ -659,7 +817,7 @@ class Person:
     def key(self) -> str:
         ks = self.keys()
         if not ks:
-            raise Fail("no MTPLX key is saved for %s on this home base" % ("you" if self.owner else "this person"))
+            raise Fail("no Local AI key is saved for %s on this home base" % ("you" if self.owner else "this person"))
         return ks[0]
 
     def dek(self) -> Optional[bytes]:
@@ -739,7 +897,7 @@ def spawn(fn, *args) -> threading.Thread:
 
 
 def seal_lib() -> dict:
-    """AES-GCM and HKDF from Python's `cryptography` package (~/.mtplx/pylib, as for notifications)."""
+    """AES-GCM and HKDF from Python's `cryptography` package (~/.local_ai/pylib, as for notifications)."""
     if _seal_lib:
         return _seal_lib
     if PYLIB.is_dir() and str(PYLIB) not in sys.path:
@@ -927,13 +1085,13 @@ def people_invite(name: str) -> dict:
 
 
 def people_join(invite: str, key: str, port: int = 0) -> Person:
-    """Someone joins with an invite and their own MTPLX key, which the host must accept. The key is
+    """Someone joins with an invite and their own Local AI key, which the host must accept. The key is
     kept here (sealed files open with it; their schedules run with it)."""
     invite, key = str(invite or "").strip(), str(key or "").strip()
     if not invite.startswith("mti_") or not invite.isascii() or len(invite) > 64:
         raise Fail("that isn't an invite code")
     if not KEY_OK.match(key):
-        raise Fail("that isn't an MTPLX key")
+        raise Fail("that isn't a Local AI key")
     conf = read_json(HB_CONF, {})
     h, tok = sha_hex(invite), home_token(key)
 
@@ -1849,17 +2007,17 @@ def credentials(owner: bool = False) -> tuple:
     (tests), then the OpenCode config, then homebase.key. `owner` asks for the owner's whatever the
     work is."""
     if not owner and not me().owner:
-        base = os.environ.get("MTPLX_BASE") or read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net"
+        base = os.environ.get("LOCAL_AI_BASE") or read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net"
         return base.rstrip("/"), me().key()
-    if os.environ.get("MTPLX_KEY") and os.environ.get("MTPLX_BASE"):
-        return os.environ["MTPLX_BASE"].rstrip("/"), os.environ["MTPLX_KEY"]
+    if os.environ.get("LOCAL_AI_KEY") and os.environ.get("LOCAL_AI_BASE"):
+        return os.environ["LOCAL_AI_BASE"].rstrip("/"), os.environ["LOCAL_AI_KEY"]
     base = key = ""
     try:
         cfg = json.loads(strip_jsonc(OPENCODE_CONFIG.read_text("utf-8")))
         provs = cfg.get("providers") or cfg.get("provider") or {}
         for name, p in provs.items():
             s = p.get("settings") or p.get("options") or {}
-            if name.startswith("mtplx-") and s.get("apiKey") and s.get("baseURL"):
+            if name.startswith((PREFIX, OLD_PREFIX)) and s.get("apiKey") and s.get("baseURL"):   # old: before the rename
                 u = urllib.parse.urlsplit(s["baseURL"])
                 base, key = "%s://%s" % (u.scheme, u.netloc), s["apiKey"]
                 break
@@ -1872,7 +2030,7 @@ def credentials(owner: bool = False) -> tuple:
             pass
         base = base or (read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net")
     if not key.startswith("mtr_"):
-        raise Fail("no MTPLX key found: run the home base installer again (it asks for it), or put "
+        raise Fail("no Local AI key found: run the home base installer again (it asks for it), or put "
                    "your key alone in %s (readable by your account only)" % HB_KEY)
     return base.rstrip("/"), key
 
@@ -1901,7 +2059,7 @@ LOCK_TRIES, LOCK_WINDOW, LOCK_FOR = 10, 600, 900   # 10 wrong keys in 10 minutes
 
 def http(method: str, url: str, key: str = "", body=None, timeout: float = 60,
          headers: Optional[dict] = None, raw: bool = False):
-    h = {"User-Agent": "mtplx-assist/" + VERSION, "x-mtplx-client": "mtplx-assist"}
+    h = {"User-Agent": "local-ai-assist/" + VERSION, "x-local-ai-client": "local-ai-assist"}
     if key:
         h["Authorization"] = "Bearer " + key
     data = None
@@ -2250,7 +2408,7 @@ def new_schedule(when: str, task: str, tools: bool = False, model: str = "", nam
 
 
 def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
-    script = script or str(HOME / "bin" / "mtplx-assist")
+    script = script or str(HOME / "bin" / "local-ai-assist")
     w = s["spec"]
     p = {"Label": LAUNCHD_PREFIX + s["id"],
          "ProgramArguments": ["/usr/bin/python3", script, "schedule", "run", s["id"]],
@@ -2285,7 +2443,7 @@ def launchd_path(sid: str) -> Path:
 
 
 def launchctl(*args) -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD") or not MAC:
         return
     subprocess.run(["launchctl"] + list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -2294,7 +2452,7 @@ def launchd_restart(label: str, path: Path) -> bool:
     """Stop the job if it runs, then start it from `path`. Right after a bootout, bootstrap can fail
     for a moment while launchd is still removing the old copy, so it is retried for up to 10 s.
     (On 2026-12-10 an update left the owner's home base stopped that way.) True once it is loaded."""
-    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD") or not MAC:
         return True
     dom = "gui/%d" % os.getuid()
     launchctl("bootout", "%s/%s" % (dom, label))
@@ -2308,7 +2466,7 @@ def launchd_restart(label: str, path: Path) -> bool:
 
 
 def install_launchd(s: dict) -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD") or not MAC:
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD") or not MAC:
         return
     LOGS.mkdir(parents=True, exist_ok=True)
     path = launchd_path(s["id"])
@@ -2326,12 +2484,57 @@ def remove_launchd(sid: str) -> None:
         pass
 
 
+def retire_old_jobs(home_base: bool) -> None:
+    """Stop and remove what runs the copy from before the rename (2026-12-22). home_base: also the
+    home base's own job (home setup starts the new one right after); otherwise only the schedule
+    jobs of the laptop level, each put back under its new name."""
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
+        return
+    if MAC:
+        agents = Path.home() / "Library" / "LaunchAgents"
+        old = sorted(agents.glob(OLD_LAUNCHD_PREFIX + "*.plist"))
+        if home_base:
+            old.append(agents / (OLD_HB_LABEL + ".plist"))
+        for path in old:
+            if path.exists():
+                launchctl("bootout", "gui/%d/%s" % (os.getuid(), path.name[:-len(".plist")]))
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+        if not is_home_base():
+            for sch in load_schedules():
+                install_launchd(sch)
+    elif LINUX and home_base:
+        unit = sd_unit_path().with_name(OLD_SD_UNIT)
+        if unit.exists():
+            systemctl_user("disable", "--now", OLD_SD_UNIT)
+            try:
+                unit.unlink()
+            except FileNotFoundError:
+                pass
+            systemctl_user("daemon-reload")
+    elif WINDOWS and home_base:
+        if win_run("schtasks", "/Query", "/TN", OLD_WIN_TASK).returncode == 0:
+            win_run("schtasks", "/End", "/TN", OLD_WIN_TASK)
+            win_run("schtasks", "/Delete", "/TN", OLD_WIN_TASK, "/F")
+        try:
+            win_startup_file().with_name(OLD_WIN_STARTUP).unlink()
+        except OSError:
+            pass
+    if home_base or not is_home_base():          # nothing runs the old script any more
+        try:
+            (HOME / "bin" / OLD_SCRIPT).unlink()
+        except OSError:
+            pass
+
+
 def add_schedule(s: dict) -> dict:
-    if not is_home_base() and not MAC and not os.environ.get("MTPLX_NO_LAUNCHD"):
+    if not is_home_base() and not MAC and not os.environ.get("LOCAL_AI_NO_LAUNCHD"):
         raise Fail("on %s, schedules run in a home base: run %s, or "
-                   "`mtplx-assist home use <address>` to use your home base elsewhere"
-                   % (("Windows", "mtplx-homebase-install.ps1") if WINDOWS else
-                      ("Linux", "mtplx-homebase-install.sh")))
+                   "`local-ai-assist home use <address>` to use your home base elsewhere"
+                   % (("Windows", "local-ai-homebase-install.ps1") if WINDOWS else
+                      ("Linux", "local-ai-homebase-install.sh")))
     with Locked(me().schedules):
         items = load_schedules()
         if len(items) >= 50:
@@ -2383,7 +2586,7 @@ def chat_job(base: str, key: str, model: str, messages: list, session: str, dead
     started = now()
     st, v = http("POST", base + "/v1/chat/jobs", key,
                  {"model": model, "messages": messages, "max_tokens": max_tokens},
-                 headers={"x-mtplx-session-id": session})
+                 headers={"x-local-ai-session-id": session})
     if st != 202:
         raise Fail("the host did not take the job (%d: %s)" % (st, err_text(v)))
     jid = v["id"]
@@ -2435,7 +2638,7 @@ def live_job_id(base: str, key: str, resume: str) -> str:
 def live_chat(base: str, key: str, model: str, messages: list, session: str, deadline: float,
               max_tokens: int = 8000, on_id=None) -> dict:
     """One plain reply someone is waiting for (an Everything request), sent as the chat page sends
-    one: a streamed chat with x-mtplx-resume, which the host runs as a job with its reader attached.
+    one: a streamed chat with x-local-ai-resume, which the host runs as a job with its reader attached.
     So the host counts it as a chat, not background work: media jobs wait while it is queued or
     running and for 2 minutes after it (the gap before the agent's first model call). A background
     chat job (chat_job) didn't: on 2026-12-15 a 92 GB video took the memory 1.4 s after Everything
@@ -2444,9 +2647,9 @@ def live_chat(base: str, key: str, model: str, messages: list, session: str, dea
     resume = "hb-" + uuid.uuid4().hex
     data = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True,
                        "stream_options": {"include_usage": True}}).encode("utf-8")
-    h = {"User-Agent": "mtplx-assist/" + VERSION, "x-mtplx-client": "mtplx-assist",
+    h = {"User-Agent": "local-ai-assist/" + VERSION, "x-local-ai-client": "local-ai-assist",
          "Authorization": "Bearer " + key, "Content-Type": "application/json",
-         "Accept": "text/event-stream", "x-mtplx-resume": resume, "x-mtplx-session-id": session}
+         "Accept": "text/event-stream", "x-local-ai-resume": resume, "x-local-ai-session-id": session}
     started, jid, tries = now(), "", 0
     try:
         while True:
@@ -2722,7 +2925,7 @@ def safe_rel(rel: str) -> bool:
 
 
 def notify(title: str, text: str) -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD") or sys.platform != "darwin":
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD") or sys.platform != "darwin":
         return
     esc = lambda x: str(x).replace("\\", "\\\\").replace('"', '\\"')[:200]
     subprocess.run(["osascript", "-e", 'display notification "%s" with title "%s"' % (esc(text), esc(title))],
@@ -2758,7 +2961,7 @@ def unb64u(s: str) -> bytes:
 
 def push_lib() -> dict:
     """Python's `cryptography` package, which notifications need (elliptic curves and AES-GCM are
-    not in the standard library). The home base installer puts it in ~/.mtplx/pylib."""
+    not in the standard library). The home base installer puts it in ~/.local_ai/pylib."""
     if _push_lib:
         return _push_lib
     if PYLIB.is_dir() and str(PYLIB) not in sys.path:
@@ -2769,7 +2972,7 @@ def push_lib() -> dict:
         from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
-        raise Fail("notifications need the home base's latest update: run mtplx-homebase-install.sh on it again")
+        raise Fail("notifications need the home base's latest update: run local-ai-homebase-install.sh on it again")
     _push_lib.update(ec=ec, hashes=hashes, AESGCM=AESGCM, dss=decode_dss_signature,
                      point=lambda key: key.public_bytes(serialization.Encoding.X962,
                                                         serialization.PublicFormat.UncompressedPoint))
@@ -2890,7 +3093,7 @@ def push_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
     req = urllib.request.Request(sub["endpoint"], data=body, method="POST", headers={
         "Authorization": vapid_auth(sub["endpoint"]), "Content-Encoding": "aes128gcm",
         "Content-Type": "application/octet-stream", "TTL": str(ttl), "Urgency": "normal",
-        "User-Agent": "mtplx-home/" + VERSION})
+        "User-Agent": "local-ai-home/" + VERSION})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status
@@ -3081,7 +3284,7 @@ def run_schedule(sid: str) -> dict:
             push_schedule_done(s, status, error, cid)
         else:
             posted = True
-            notify("MTPLX: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
+            notify("Local AI: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
                    else "Failed: " + error)
     except Exception as e:  # noqa: BLE001 — the result could not be saved: the status still is (H6)
         status, error = "error", (error + "; " if error else "") + "could not save the result (%s)" % e
@@ -3325,7 +3528,7 @@ AGENT_MINUTES = 20                  # the chat page's default time limit with To
 AGENT_MINUTES_MAX = 120             # the host's limit
 ASK_FILES_MAX = 500                 # files an agent may send with a request, as the host takes
 ASK_FILES_BYTES = 20 << 20
-QUEUE_NOTICE_RE = re.compile(r"\[mtplx\] Queued for [^\n]*?once it is admitted\.\s*")
+QUEUE_NOTICE_RE = re.compile(r"\[(?:local-ai|mtplx)\] Queued for [^\n]*?once it is admitted\.\s*")   # mtplx: before the rename
 SCHED_TAG_RE = re.compile(r"<(schedule|unschedule)\b([^>]*)>([\s\S]*?)</\1\s*>", re.I)
 MEM_TAG_RE = re.compile(r"<(remember|forget)((?:\s+(?:note|replaces)\s*=\s*[\"“][^\"”]*[\"”])*)\s*>([\s\S]*?)</\1\s*>",
                         re.I)
@@ -4362,7 +4565,7 @@ EVERYTHING_RULES = (
     "as the person would write it: it is filed into the chat it belongs to (or answered in Everything when none "
     "fits) and answered there with that chat's history, so you get the answer they would get in that chat. The "
     "request and the answer are saved in that chat, where the person sees them. It answers as a full agent on the "
-    "mtplx host (shell, files, web search, the person's connected servers), so it can do work as well as answer: "
+    "Local AI host (shell, files, web search, the person's connected servers), so it can do work as well as answer: "
     "send material it needs with files or context. An answer can take minutes: ask waits up to 45 seconds, then "
     "gives an id for check_ask.")
 
@@ -4500,7 +4703,7 @@ def everything_file(aid: str, path: str) -> dict:
 
 KNOWN_AGENTS = {"claude-code": "Claude Code", "claude-ai": "Claude", "claude": "Claude", "codex": "Codex",
                 "codex-mcp-client": "Codex", "opencode": "OpenCode", "cursor": "Cursor", "cursor-vscode": "Cursor",
-                "mtplx-tasks": "the host's agent"}
+                "local-ai-tasks": "the host's agent"}
 
 
 def agent_name(info) -> str:
@@ -4537,7 +4740,7 @@ class EverythingMCP:
                 res = {"protocolVersion": v if v in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
                        else "2025-06-18",
                        "capabilities": {"tools": {}}, "instructions": EVERYTHING_RULES,
-                       "serverInfo": {"name": "mtplx-everything", "title": "Everything", "version": VERSION}}
+                       "serverInfo": {"name": "local-ai-everything", "title": "Everything", "version": VERSION}}
             elif method == "ping":
                 res = {}
             elif method == "tools/list":
@@ -4608,7 +4811,7 @@ EVERYTHING_MCP = EverythingMCP()
 # through the home base, with the owner's key. Off until the owner turns it on (Settings > Home Base
 # > OpenCode), because with it on the owner's key drives an agent that can run commands here.
 
-OC_SERVICE = Path(os.environ.get("MTPLX_OPENCODE_SERVICE")
+OC_SERVICE = Path(os.environ.get("LOCAL_AI_OPENCODE_SERVICE")
                   or (Path.home() / ".local" / "state" / "opencode" / "service.json"))
 OC_SESSIONS_MAX = 60
 OC_MESSAGES_MAX = 80
@@ -4925,7 +5128,7 @@ def oc_stamp(view: dict) -> str:
 # claude.ai's connectors (and Claude Desktop's) can't send a key with each request: they sign in with
 # OAuth 2.1, so the home base is its own sign-in server for /everything/mcp, as the host's task server
 # is for its own. The app registers itself (RFC 7591; the client id is signed here, nothing is
-# stored), opens /oauth/authorize, where the person types their mtplx key (or Everything key) on this
+# stored), opens /oauth/authorize, where the person types their Local AI key (or Everything key) on this
 # home base's page, and swaps the code (PKCE S256) for tokens that open Everything and nothing else:
 # access 24 hours, refresh 90 days and replaced at each use. homebase.json keeps only their hashes,
 # per app; Settings > Home Base > Everything lists the apps and signs them out, and a new owner key
@@ -5167,7 +5370,7 @@ your memory and your Tools, and saved in that chat.</li>
 <p class=muted>After you connect, you go back to <b>%s</b>. Only continue if you started this there.</p>
 <form method=post autocomplete=on>%s
 <input type=text name=username value=mtplx autocomplete=username hidden>
-<label for=key>Your mtplx key</label>
+<label for=key>Your Local AI key</label>
 <input id=key type=password name=key placeholder="mtr_..." autocomplete=current-password required>
 %s
 <div class=row><button class=primary name=action value=connect>Connect</button>
@@ -5189,7 +5392,7 @@ def html_escape(s: str) -> str:
 # ---------------------------------------------------------------------- the browser (home base)
 #
 # The home base can run a web browser for the host's agent, for things like a restaurant table:
-# Playwright MCP (Microsoft's browser server, put in ~/.mtplx/browser by `mtplx-assist browser
+# Playwright MCP (Microsoft's browser server, put in ~/.local_ai/browser by `local-ai-assist browser
 # setup`) driving Google Chrome with a profile of its own, in which the person signs in to the sites
 # once. The agent reaches it as a connected MCP server, <home base>/browser/mcp, opened with a browser
 # key (mtb_...) that opens nothing else on the home base. The home base stands in between:
@@ -5315,7 +5518,7 @@ def read_text_or(path: Path, default: str = "") -> str:
 
 
 def browser_installed() -> bool:
-    return bool(os.environ.get("MTPLX_BROWSER_CMD")) or (browser_cli().exists() and bool(browser_node()))
+    return bool(os.environ.get("LOCAL_AI_BROWSER_CMD")) or (browser_cli().exists() and bool(browser_node()))
 
 
 def norm_site(x: str) -> str:
@@ -5485,8 +5688,8 @@ class Browser:
 
     # -- the child process
     def command(self) -> list:
-        if os.environ.get("MTPLX_BROWSER_CMD"):            # the selftest's stand-in
-            return json.loads(os.environ["MTPLX_BROWSER_CMD"])
+        if os.environ.get("LOCAL_AI_BROWSER_CMD"):            # the selftest's stand-in
+            return json.loads(os.environ["LOCAL_AI_BROWSER_CMD"])
         return [browser_node(), str(browser_cli()), "--browser", "chrome",
                 "--user-data-dir", str(BROWSER_DIR / "profile"), "--output-dir", str(BROWSER_DIR / "out"),
                 "--no-webmcp", "--block-service-workers", "--ignore-roots", "--viewport-size", "1280x900",
@@ -5523,7 +5726,7 @@ class Browser:
             return                                  # its process group went with the old home base
         try:
             cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
-            if "playwright" in cmd or "MTPLX_BROWSER" in cmd or "browserstub" in cmd:
+            if "playwright" in cmd or "LOCAL_AI_BROWSER" in cmd or "browserstub" in cmd:
                 os.killpg(pid, signal.SIGTERM)
                 time.sleep(1)
         except OSError:
@@ -5854,7 +6057,7 @@ class Browser:
                 v = params.get("protocolVersion")
                 res = {"protocolVersion": v if v in ("2025-06-18", "2025-03-26", "2024-11-05") else "2025-06-18",
                        "capabilities": {"tools": {}}, "instructions": BROWSER_RULES,
-                       "serverInfo": {"name": "mtplx-home-browser", "version": VERSION}}
+                       "serverInfo": {"name": "local-ai-home-browser", "version": VERSION}}
             elif method == "ping":
                 res = {}
             elif method == "tools/list":
@@ -5901,7 +6104,7 @@ LINUX_CHROME = [Path("/opt/google/chrome/chrome"), Path("/usr/bin/google-chrome"
 
 
 def browser_setup() -> str:
-    """Installs Playwright MCP into ~/.mtplx/browser with npm. Needs Node.js and Google Chrome."""
+    """Installs Playwright MCP into ~/.local_ai/browser with npm. Needs Node.js and Google Chrome."""
     node = shutil.which("node") or next((x for x in ("/opt/homebrew/bin/node", "/usr/local/bin/node")
                                           if Path(x).exists()), "")
     if not node:
@@ -6017,7 +6220,7 @@ class Home:
     # 1. rekey_start(new key), sent with the old key's code: the new code is accepted too.
     # 2. The page swaps the key at the host (POST /v1/keys/replace).
     # 3. rekey_confirm(): once the host accepts the new key, it replaces the old one everywhere
-    #    on this computer (the OpenCode config and the MTPLX plugins in it, homebase.key) and the
+    #    on this computer (the OpenCode config and the Local AI plugins in it, homebase.key) and the
     #    old code stops working. The scheduler tries this every minute too, so a page that went
     #    away after step 2 is fine. After REKEY_WAIT, a swap is dropped if the host still takes the
     #    old key (it never happened); while the host cannot be asked, it keeps waiting.
@@ -6032,7 +6235,7 @@ class Home:
         return conf
 
     def _saved_keys(self) -> list:
-        """Keys saved on this computer: the OpenCode config's (or MTPLX_KEY), then homebase.key."""
+        """Keys saved on this computer: the OpenCode config's (or LOCAL_AI_KEY), then homebase.key."""
         found = []
         try:
             found.append(credentials(owner=True)[1])
@@ -6049,7 +6252,7 @@ class Home:
         return next((k for k in self._saved_keys() if hmac.compare_digest(home_token(k), self.owner)), "")
 
     def rekey_start(self, new_key: str) -> dict:
-        # a new key is always one the chat page just made, in the host's format (mtplx_keys.KEY_RE);
+        # a new key is always one the chat page just made, in the host's format (local_ai_keys.KEY_RE);
         # KEY_OK is wider on purpose: it still takes older keys (review Q30)
         if not re.match(r"^mtr_[A-Za-z0-9_-]{32,64}$", new_key or ""):
             raise Fail("that is not a new key")
@@ -6109,7 +6312,8 @@ class Home:
             raise Fail("the host says that key did not replace this home base's key")
         dek = OWNER.dek()                   # still opened with the old key: wrapped for the new one below
         places = []
-        files = [OPENCODE_CONFIG] + sorted((OPENCODE_CONFIG.parent / "plugins").glob("mtplx-*/*.js"))
+        files = [OPENCODE_CONFIG] + sorted((OPENCODE_CONFIG.parent / "plugins").glob("local-ai-*/*.js")) \
+            + sorted((OPENCODE_CONFIG.parent / "plugins").glob("mtplx-*/*.js"))   # before the rename
         for f in files:
             try:
                 text = f.read_text("utf-8")
@@ -6315,7 +6519,7 @@ class HomeServer(ThreadingHTTPServer):
 
 def make_handler(home: Home):
     class H(BaseHTTPRequestHandler):
-        server_version = "mtplx-home/" + VERSION
+        server_version = "local-ai-home/" + VERSION
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):     # no request log: paths can name notes
@@ -6414,7 +6618,7 @@ def make_handler(home: Home):
                     return self.join(client)
                 who, person = home.who(self.headers.get("Authorization", ""))
                 if who == "old":
-                    return self.send(401, {"error": "update needed: reload the chat page, or run the MTPLX "
+                    return self.send(401, {"error": "update needed: reload the chat page, or run the Local AI "
                                                     "installer again with --update", "update": True})
                 if who == "replaced":
                     return self.send(401, {"error": "this key was replaced with a new one: use the new key",
@@ -6759,7 +6963,7 @@ def make_handler(home: Home):
 
         def everything_mcp(self, method: str) -> None:
             """Everything as an MCP server for the owner's other AI agents, opened with an Everything key, an
-            app's sign-in, or the owner's own mtplx key (OpenCode on their computers already holds it)."""
+            app's sign-in, or the owner's own Local AI key (OpenCode on their computers already holds it)."""
             client = client_of(self)
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
@@ -6983,7 +7187,7 @@ def make_handler(home: Home):
             key = params.get("key", "").strip()
             person = None
             if key and key.isascii():
-                # whose Everything this signs in to: the person whose mtplx key or Everything key it is
+                # whose Everything this signs in to: the person whose Local AI key or Everything key it is
                 person = everything_key_person(key) if key.startswith("mte_") else home.who("Bearer " + key)[1]
             if not person:
                 home.wrong_try(ip)
@@ -7173,7 +7377,7 @@ def make_handler(home: Home):
 def serve(port: Optional[int] = None, ready=None) -> None:
     conf = read_json(HB_CONF, None)
     if not conf or not conf.get("owner"):
-        raise Fail("this computer is not set up as a home base: run `mtplx-assist home setup`")
+        raise Fail("this computer is not set up as a home base: run `local-ai-assist home setup`")
     try:
         _, key = credentials()
     except Fail:
@@ -7186,7 +7390,7 @@ def serve(port: Optional[int] = None, ready=None) -> None:
             atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
             log("home base: switched to its own sign-in code (pages and plugins need their latest update)")
         else:
-            raise Fail("this home base was set up by an older version: run mtplx-homebase-install.sh again")
+            raise Fail("this home base was set up by an older version: run local-ai-homebase-install.sh again")
     home = Home(conf, host_hash(key) if key else "")
     port = port if port is not None else (conf.get("port") or DEFAULT_PORT)
     tries = 0
@@ -7267,13 +7471,13 @@ def win_user() -> str:
 
 
 def win_task_xml(command: str, script: str, user: str, workdir: str) -> str:
-    """The task: at this account's logon, `pythonw mtplx-assist home serve`, no time limit, also on
+    """The task: at this account's logon, `pythonw local-ai-assist home serve`, no time limit, also on
     battery, restarted every minute if it fails."""
     e = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
     return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>MTPLX home base: your memory, chats and schedules for all your devices (mtplx-assist home serve)</Description>
+    <Description>Local AI home base: your memory, chats and schedules for all your devices (local-ai-assist home serve)</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -7324,7 +7528,7 @@ def win_task_xml(command: str, script: str, user: str, workdir: str) -> str:
 
 def win_startup_file() -> Path:
     appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
-    return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "mtplx-homebase.cmd"
+    return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "local-ai-homebase.cmd"
 
 
 def win_has_task() -> bool:
@@ -7333,7 +7537,7 @@ def win_has_task() -> bool:
 
 def win_stop() -> None:
     """Stop the running home base: the task's copy, and one started any other way (its pid file)."""
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
         return
     win_run("schtasks", "/End", "/TN", WIN_TASK)
     pidfile = HOME / "homebase.pid"
@@ -7357,7 +7561,7 @@ def win_stop() -> None:
 
 def win_install(script: Path) -> str:
     """Register the task (or the Startup file) and start the home base now. Returns how it starts."""
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
         return "test"
     win_stop()                                  # an older copy keeps the port and the old code
     pyw, startup = win_python(), win_startup_file()
@@ -7394,7 +7598,7 @@ def win_install(script: Path) -> str:
 
 def win_uninstall() -> None:
     win_stop()
-    if not os.environ.get("MTPLX_NO_LAUNCHD") and win_has_task():
+    if not os.environ.get("LOCAL_AI_NO_LAUNCHD") and win_has_task():
         win_run("schtasks", "/Delete", "/TN", WIN_TASK, "/F")
     for f in (win_startup_file(), HOME / "homebase.pid"):
         try:
@@ -7421,7 +7625,7 @@ def linux_unit(script: Path) -> str:
     pct = lambda p: str(p).replace("%", "%%")      # % starts a systemd specifier
     q = lambda p: '"%s"' % pct(p).replace("\\", "\\\\").replace('"', '\\"')   # ExecStart takes quotes
     return ("[Unit]\n"
-            "Description=MTPLX home base (memory, chats and schedules)\n\n"
+            "Description=Local AI home base (memory, chats and schedules)\n\n"
             "[Service]\n"
             "ExecStart=/usr/bin/python3 %s home serve\n"
             "WorkingDirectory=%s\n"
@@ -7436,7 +7640,7 @@ def linux_unit(script: Path) -> str:
 
 def linux_install(script: Path) -> tuple:
     """Write the systemd user service, enable it and (re)start it now: (started, why not)."""
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
         return True, ""
     atomic_write(sd_unit_path(), linux_unit(script), 0o644)
     for args in (("daemon-reload",), ("enable", SD_UNIT), ("restart", SD_UNIT)):
@@ -7447,7 +7651,7 @@ def linux_install(script: Path) -> tuple:
 
 
 def linux_uninstall() -> None:
-    if os.environ.get("MTPLX_NO_LAUNCHD"):
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
         return
     systemctl_user("disable", "--now", SD_UNIT)
     try:
@@ -7538,8 +7742,9 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     # schedules now run inside the home base, not as separate launchd jobs
     for s in load_schedules():
         remove_launchd(s["id"])
-    script = HOME / "bin" / "mtplx-assist"
+    script = HOME / "bin" / "local-ai-assist"
     LOGS.mkdir(parents=True, exist_ok=True)
+    retire_old_jobs(home_base=True)     # the copy from before the rename holds the port otherwise
     if WINDOWS:
         how = win_install(script)
         if quiet:
@@ -7578,6 +7783,7 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
 
 def uninstall() -> None:
     """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
+    retire_old_jobs(home_base=True)
     if WINDOWS:
         win_uninstall()
     elif LINUX:
@@ -7610,6 +7816,7 @@ def check_key() -> str:
 
 
 def home_stop() -> None:
+    retire_old_jobs(home_base=True)
     if WINDOWS:
         win_uninstall()
     elif LINUX:
@@ -7768,7 +7975,7 @@ def main(argv: list) -> int:
             if st == 401:
                 raise Fail("that home base belongs to someone else (it did not accept your key)")
             if st != 200 or v.get("app") != "mtplx-home":
-                raise Fail("%s is not an MTPLX home base (it answered %d)" % (url, st))
+                raise Fail("%s is not a Local AI home base (it answered %d)" % (url, st))
             # this computer's own schedules move to the home base: left here they kept running
             # from launchd while `schedule list` showed only the home base's (audit H11)
             moved = []
@@ -7854,6 +8061,9 @@ def main(argv: list) -> int:
         raise Fail("usage: browser setup | status")
     if cmd == "uninstall":
         uninstall()
+        return 0
+    if cmd == "migrate":                # run by the installers after the rename (2026-12-22)
+        retire_old_jobs(home_base=False)
         return 0
     if cmd == "selftest":
         return selftest()
@@ -7942,11 +8152,11 @@ for line in sys.stdin:
 
 
 def selftest() -> int:
-    """Offline: a fake host, a temp ~/.mtplx and the real home base server on a spare port."""
+    """Offline: a fake host, a temp ~/.local_ai and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
     global OC_SERVICE
-    tmp = Path(tempfile.mkdtemp(prefix="mtplx-assist-test-"))
+    tmp = Path(tempfile.mkdtemp(prefix="local-ai-assist-test-"))
     OPENCODE_CONFIG = tmp / "opencode" / "opencode.jsonc"     # never the real one
     OC_SERVICE = tmp / "opencode-service.json"                 # nor the real OpenCode service
     HB_NEXT_KEY, KEYREQ_SEEN = tmp / "homebase.next-key", tmp / "key-requests-seen.json"
@@ -7957,7 +8167,7 @@ def selftest() -> int:
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
     BROWSER_DIR = tmp / "browser"
     ASKS = tmp / "everything" / "asks.json"
-    os.environ["MTPLX_NO_LAUNCHD"] = "1"
+    os.environ["LOCAL_AI_NO_LAUNCHD"] = "1"
     passed = [0]
 
     def ok(cond, what):
@@ -8009,7 +8219,7 @@ def selftest() -> int:
             if p == "/v1/key-requests":
                 return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
-                return self.reply(200, {"data": [{"id": "mtplx-qwen4-35b-a3b-8bit"}, {"id": "other"}]})
+                return self.reply(200, {"data": [{"id": "local-ai-qwen4-35b-a3b-8bit"}, {"id": "other"}]})
             if p == "/v1/chat/jobs":                  # live_chat looks for its job here
                 return self.reply(200, {"object": "list", "data": [{"id": "cj1", "resume": seen.get("resume", "")}]})
             if p == "/v1/chat/jobs/cj1":
@@ -8055,23 +8265,23 @@ def selftest() -> int:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             seen.setdefault("by", []).append((self.path, (self.headers.get("Authorization") or "")[7:]))
             if self.path == "/v1/chat/jobs":
-                seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
+                seen["jobs"].append((body, self.headers.get("x-local-ai-session-id")))
                 seen.setdefault("bg_jobs", []).append(body)
                 return self.reply(202, {"id": "cj1"})
             if self.path == "/v1/chat/completions":
-                rk = self.headers.get("x-mtplx-resume") or ""
+                rk = self.headers.get("x-local-ai-resume") or ""
                 again = rk and rk == seen.get("resume")
                 seen["resume"] = rk
                 seen.setdefault("live", []).append((rk, body.get("stream"), again))
                 if not again:                            # a resend reattaches: still one reply
-                    seen["jobs"].append((body, self.headers.get("x-mtplx-session-id")))
+                    seen["jobs"].append((body, self.headers.get("x-local-ai-session-id")))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 ans = seen.get("job_answer", " the answer ")
                 frames = [b": keepalive\n\n",
-                          b'data: {"id": "chatcmpl-mtplx-queued-1", "choices": [{"delta": {"content": "[mtplx] Queued"}}]}\n\n',
+                          b'data: {"id": "chatcmpl-mtplx-queued-1", "choices": [{"delta": {"content": "[local-ai] Queued"}}]}\n\n',
                           b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "hm"}}]}).encode() + b"\n\n",
                           b"data: " + json.dumps({"choices": [{"delta": {"content": ans[:3]}}]}).encode() + b"\n\n"]
                 if seen.get("live_drop") and not again:  # the connection drops halfway
@@ -8101,11 +8311,51 @@ def selftest() -> int:
 
     fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
-    os.environ["MTPLX_BASE"] = "http://127.0.0.1:%d" % fake.server_address[1]
-    os.environ["MTPLX_KEY"] = KEY
+    os.environ["LOCAL_AI_BASE"] = "http://127.0.0.1:%d" % fake.server_address[1]
+    os.environ["LOCAL_AI_KEY"] = KEY
 
     try:
         # --- format helpers (must match the plugin and the chat page)
+        # the rename (2026-12-22): ids, the queue notice and the data folder from before it
+        ok(current_model("mtplx-qwen4-35b-a3b-8bit") == "local-ai-qwen4-35b-a3b-8bit", "an old id gets its new name")
+        ok(current_model("mtplx-gemma-4-31b") == "local-ai-qwen4-35b-a3b-8bit", "a retired old id: its successor")
+        ok(current_model("local-ai-qwen4-35b-a3b-8bit") == "local-ai-qwen4-35b-a3b-8bit"
+           and current_model("other") == "other" and current_model(None) is None, "current ids stay")
+        ok(clean_reply("[mtplx] Queued for m (position 2 in queue). x once it is admitted.\n\nHi") == "Hi"
+           and clean_reply("[local-ai] Queued for m (position 2 in queue). x once it is admitted. Hi") == "Hi",
+           "the queue notice under either name")
+        _env = os.environ.pop("LOCAL_AI_KEY"), os.environ.pop("LOCAL_AI_BASE")
+        _had = OPENCODE_CONFIG.read_text("utf-8") if OPENCODE_CONFIG.exists() else None
+        try:
+            OPENCODE_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+            OPENCODE_CONFIG.write_text('{"providers": {"mine": {"settings": {"apiKey": "x", "baseURL": "https://a/b"}},'
+                                       ' "mtplx-qwen48": {"settings": {"apiKey": "%s", "baseURL": "https://h.ts.net/'
+                                       'mtplx-qwen48/v1"}}}}' % KEY)
+            ok(credentials(owner=True) == ("https://h.ts.net", KEY), "the key from an OpenCode config with the old names")
+        finally:
+            os.environ["LOCAL_AI_KEY"], os.environ["LOCAL_AI_BASE"] = _env
+            if _had is None:
+                OPENCODE_CONFIG.unlink()
+            else:
+                OPENCODE_CONFIG.write_text(_had)
+        _h = tmp / "datahome"
+        (_h / ".mtplx").mkdir(parents=True)
+        _saved = os.environ.pop("LOCAL_AI_HOME", None), os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = str(_h)
+            ok(data_home() == _h / ".mtplx", "an unmoved ~/.mtplx is used where it is")
+            (_h / ".mtplx").rename(_h / ".local_ai")
+            (_h / ".mtplx").symlink_to(".local_ai")
+            ok(data_home() == _h / ".local_ai", "after the move: ~/.local_ai")
+            (_h / ".mtplx").unlink()
+            ok(data_home() == _h / ".local_ai", "a new install: ~/.local_ai")
+            os.environ["LOCAL_AI_HOME"] = str(_h / "x")
+            ok(data_home() == _h / "x", "LOCAL_AI_HOME wins")
+        finally:
+            os.environ.pop("LOCAL_AI_HOME", None)
+            if _saved[0] is not None:
+                os.environ["LOCAL_AI_HOME"] = _saved[0]
+            os.environ["HOME"] = _saved[1]
         ok(slugify("Garden Project!") == "garden-project" and slugify("  ") == "note", "slugify")
         ok(slugify("我的 花园") == "我的-花园", "slugify keeps CJK")
         ok(score("my garden layout", {"title": "Garden", "text": "tomatoes on the left"}) >= 3, "title match")
@@ -8135,13 +8385,13 @@ def selftest() -> int:
         finally:
             WINDOWS = was
         import xml.etree.ElementTree as ET
-        tx = win_task_xml("C:\\Py\\pythonw.exe", "C:\\Users\\a&b\\.mtplx\\bin\\mtplx-assist",
-                          "S-1-5-21-1-2-3-1001", "C:\\Users\\a&b\\.mtplx")
+        tx = win_task_xml("C:\\Py\\pythonw.exe", "C:\\Users\\a&b\\.local_ai\\bin\\local-ai-assist",
+                          "S-1-5-21-1-2-3-1001", "C:\\Users\\a&b\\.local_ai")
         ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
         root = ET.fromstring(tx.split("?>", 1)[1])
         ok(root.find("t:Actions/t:Exec/t:Command", ns).text == "C:\\Py\\pythonw.exe"
            and root.find("t:Actions/t:Exec/t:Arguments", ns).text
-           == '"C:\\Users\\a&b\\.mtplx\\bin\\mtplx-assist" home serve', "Windows task: the command")
+           == '"C:\\Users\\a&b\\.local_ai\\bin\\local-ai-assist" home serve', "Windows task: the command")
         ok(root.find("t:Triggers/t:LogonTrigger/t:UserId", ns).text
            == root.find("t:Principals/t:Principal/t:UserId", ns).text == "S-1-5-21-1-2-3-1001"
            and root.find("t:Principals/t:Principal/t:LogonType", ns).text == "InteractiveToken",
@@ -8153,13 +8403,13 @@ def selftest() -> int:
 
         # --- the installer's key check
         ok("accepts your key" in check_key(), "check: key accepted")
-        os.environ["MTPLX_KEY"] = "mtr_wrong_key_0123456789"
+        os.environ["LOCAL_AI_KEY"] = "mtr_wrong_key_0123456789"
         try:
             check_key()
             ok(False, "check: wrong key refused")
         except Fail as e:
             ok("did not accept" in str(e), "check: wrong key refused")
-        os.environ["MTPLX_KEY"] = KEY
+        os.environ["LOCAL_AI_KEY"] = KEY
 
         # --- memory store
         ok(memory_save("Prefers short answers")["ok"], "save to profile")
@@ -8277,13 +8527,13 @@ def selftest() -> int:
         note_write("trades", note_file({"title": "Trades", "text": old_text}))
         seen["job_answer"] = "Here you go:\n- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\nThat's all."
         n_jobs = len(seen["jobs"])
-        r = memory_save("Open: MU 700p", "Trades", "", True, "mtplx-qwen4-35b-a3b-8bit")
+        r = memory_save("Open: MU 700p", "Trades", "", True, "local-ai-qwen4-35b-a3b-8bit")
         t = find_note(list_notes(), "Trades")["text"]
         ask = seen["jobs"][-1][0] if len(seen["jobs"]) > n_jobs else {}
         ok(r["ok"] and r["tidied"]["before"] == old_text and r["tidied"]["size"] == len(old_text)
            and t == "- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\n- Open: MU 700p" and r["tidied"]["to"] == len(t),
            "a full note is tidied (only its '- ' lines kept), then the fact is added; the old text comes back for Undo")
-        ok(ask.get("model") == "mtplx-qwen4-35b-a3b-8bit" and ask["messages"][0]["content"].startswith("You tidy one of")
+        ok(ask.get("model") == "local-ai-qwen4-35b-a3b-8bit" and ask["messages"][0]["content"].startswith("You tidy one of")
            and 'The note "Trades" (oldest lines first)' in ask["messages"][1]["content"]
            and "- Open: MU 700p" in ask["messages"][1]["content"], "the tidy request: the rules, the note, the new fact, the model asked")
         note_write("trades", note_file({"title": "Trades", "text": old_text}))
@@ -8303,7 +8553,7 @@ def selftest() -> int:
         seen["job_answer"] = "- key: mtr_abcdefghijklmnop"
         ok("secret" in memory_save("Open: MU 700p", "Trades").get("tidy_error", ""), "a tidied note with a secret is refused")
         seen["job_answer"] = "- Exit rule: TP 1.5x"
-        ops = mem_apply('<remember note="Trades">Open: MU 700p</remember>', "mtplx-qwen4-35b-a3b-8bit")
+        ops = mem_apply('<remember note="Trades">Open: MU 700p</remember>', "local-ai-qwen4-35b-a3b-8bit")
         ok(ops[0]["done"] and ops[0]["tidied"]["size"] == len(old_text)
            and "after tidying it to make room (%d to " % len(old_text) in mem_note({"memOps": ops}),
            "tags: a tidied save says so, in the op and in the transcript")
@@ -8346,14 +8596,14 @@ def selftest() -> int:
             "- Dec %d (Mon) lunch: %s" % (i, "w" * 300) for i in range(1, 9))}))
         seen["job_answer"] = "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short"
         n_jobs = len(seen["jobs"])
-        r = memory_save("Dec 9 (Tue) lunch: salad", "Trades", "", True, "mtplx-qwen4-35b-a3b-8bit")
+        r = memory_save("Dec 9 (Tue) lunch: salad", "Trades", "", True, "local-ai-qwen4-35b-a3b-8bit")
         ok(r["ok"] and r.get("tidying") is True and "tidied" not in r, "a save that leaves a note long answers at once, tidying")
         TIDY_THREADS[(me().id, "trades")].join(30)
         t = find_note(list_notes(), "Trades")["text"]
         ask = seen["jobs"][-1][0]
         ok(t == "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short\n- Dec 9 (Tue) lunch: salad",
            "the background tidy shortened it and the new fact stayed last, word for word: " + t[:80])
-        ok(len(seen["jobs"]) == n_jobs + 1 and ask.get("model") == "mtplx-qwen4-35b-a3b-8bit"
+        ok(len(seen["jobs"]) == n_jobs + 1 and ask.get("model") == "local-ai-qwen4-35b-a3b-8bit"
            and "Day-by-day entries" in ask["messages"][0]["content"] and "kept word for word in the note's history" in ask["messages"][0]["content"]
            and "- Dec 9 (Tue) lunch: salad" in ask["messages"][1]["content"] and "Dec 9" not in ask["messages"][1]["content"].split("The new fact")[0],
            "the tidy request: day-by-day rule, history promise, the fact apart from the lines")
@@ -8476,7 +8726,7 @@ def selftest() -> int:
         body, session = seen["jobs"][-1]
         ok(body["messages"][0]["role"] == "system" and "Prefers short answers" in body["messages"][0]["content"]
            and "raised beds" in body["messages"][0]["content"], "profile and matching note in the system message")
-        ok(session == "sched-" + s["id"] and body["model"] == "mtplx-qwen4-35b-a3b-8bit", "session id and model")
+        ok(session == "sched-" + s["id"] and body["model"] == "local-ai-qwen4-35b-a3b-8bit", "session id and model")
         ok("the answer" in Path(r["result"]).read_text(), "result saved")
         ok("/v1/chat/jobs/cj1" in seen["deleted"], "job deleted after reading")
         ok(load_schedules()[0]["last_status"] == "done", "last status recorded")
@@ -8523,7 +8773,7 @@ def selftest() -> int:
             {"role": "assistant", "kind": "agent", "status": "done", "agent": {"id": "agent_chat0001"}},
             {"role": "user", "content": "x"},
             {"role": "assistant", "kind": "agent", "status": "error", "agent": {"id": "agent_failed01"}}]}))
-        base_ = os.environ["MTPLX_BASE"]
+        base_ = os.environ["LOCAL_AI_BASE"]
         ok(carried_files(base_, KEY, dict(a, chat="conv-carry0001"), True) == (["agent_chat0001"], []),
            "on a home base, a run into a chat starts from that chat's last finished agent reply")
         a = next(x for x in load_schedules() if x["id"] == a["id"])
@@ -8888,7 +9138,7 @@ def selftest() -> int:
         cl = v.get("checks") or []
         ok(st == 200 and [c["status"] for c in cl] == ["quiet", "error-again", "error", "posted", "quiet", "quiet", "quiet"]
            and cl[0]["at"] >= cl[1]["at"], "quiet: its log lists every run, newest first, with how each went")
-        ok(cl[0]["note"] == "NVDA at 183.10" and cl[0]["model"] == "mtplx-qwen4-35b-a3b-8bit" and cl[0]["steps"] == 2
+        ok(cl[0]["note"] == "NVDA at 183.10" and cl[0]["model"] == "local-ai-qwen4-35b-a3b-8bit" and cl[0]["steps"] == 2
            and cl[0]["tools"] == [{"tool": "websearch", "input": "x", "status": "done"}] and cl[0]["ended"] >= cl[0]["at"]
            and "may not use the agent" in cl[1]["error"] and cl[3]["answer"].startswith("NVDA crossed 185"),
            "quiet: each run's log has its line, model, steps, tool calls, and any error or posted answer")
@@ -8934,7 +9184,7 @@ def selftest() -> int:
                     break
             return v
         t0 = int(now() * 1000)
-        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "mtplx-qwen4-35b-a3b-8bit", "updated": t0,
+        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "local-ai-qwen4-35b-a3b-8bit", "updated": t0,
                   "active": t0, "memory": {"text": "MEMORY-FOR-GARDEN", "save": True},
                   "messages": [{"id": "g1", "role": "user", "content": "What should I plant in bed 2?"},
                                {"id": "g2", "role": "assistant", "content": "Tomatoes.", "status": "done",
@@ -8969,7 +9219,7 @@ def selftest() -> int:
         ok(task["inherit"] == ["agent_chat0001", "agent_qgarden1"] and "What should I plant in bed 2?" in task["task"]
            and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
            and task["system"] == "MEMORY-FOR-GARDEN" and task["session"] == "conv-garden01"
-           and task["model"] == "mtplx-qwen4-35b-a3b-8bit",
+           and task["model"] == "local-ai-qwen4-35b-a3b-8bit",
            "everything: it runs as that chat would: tools, history, files (with a quiet check's newer ones), memory, model")
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
@@ -9010,7 +9260,7 @@ def selftest() -> int:
         lv = seen.get("live", [])
         ok(len(lv) >= 3 and all(rk.startswith("hb-") and stream is True for rk, stream, _ in lv[-3:])
            and not seen.get("bg_jobs") and "/v1/chat/jobs/cj1" in seen["deleted"],
-           "everything: filing and a plain reply are live chats (x-mtplx-resume), not background jobs, "
+           "everything: filing and a plain reply are live chats (x-local-ai-resume), not background jobs, "
            "so media waits for them; the job is deleted after reading")
         seen["live_drop"] = True
         n = len(seen["jobs"])
@@ -9056,11 +9306,11 @@ def selftest() -> int:
         v = ask_done(a["id"])
         ok(v["status"] == "done" and seen["jobs"][-1][0]["model"] == "other",
            "prefs: a new default doesn't change a chat that has its model")
-        ok(http("GET", hb + "/api/chats/conv-taxes001", H)[1].get("model") == "mtplx-qwen4-35b-a3b-8bit",
+        ok(http("GET", hb + "/api/chats/conv-taxes001", H)[1].get("model") == "local-ai-qwen4-35b-a3b-8bit",
            "prefs: a chat Everything answered first keeps the model it was answered with")
         b_, k_ = credentials()
-        ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "mtplx-qwen4-35b-a3b-8bit"
-           and pick_model(b_, k_, "", "not-allowed") == "mtplx-qwen4-35b-a3b-8bit"
+        ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-qwen4-35b-a3b-8bit"
+           and pick_model(b_, k_, "", "not-allowed") == "local-ai-qwen4-35b-a3b-8bit"
            and chat_model("conv-recipe001") == "other" and chat_model("../x") == "",
            "prefs: a schedule without a model uses its chat's model, else the default")
         prefs_save(default_model="other")
@@ -9169,7 +9419,7 @@ def selftest() -> int:
             "message": "Water the basil?", "chat": "Garden plan", "wait_seconds": 20}}}, KEY, osid)
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(st == 200 and not v["result"]["isError"] and g["messages"][-2]["desk"]["via"] == "OpenCode",
-           "everything mcp: the owner's own mtplx key opens it too (OpenCode already holds it)")
+           "everything mcp: the owner's own Local AI key opens it too (OpenCode already holds it)")
 
         # what the host's task server offers, through Everything: files, context, model, time limit, stop
         def etool(name, args, key=None, sid_=None):
@@ -9281,7 +9531,7 @@ def selftest() -> int:
         cid, verifier, q, st, got, _ = sign_in()
         page = raw("GET", "/oauth/authorize?" + urllib.parse.urlencode(q))[2].decode()
         ok(st == 302 and got.get("code") and got.get("state") == "S1" and got.get("iss") == hb
-           and "<b>Claude</b>" in page and "Your mtplx key" in page,
+           and "<b>Claude</b>" in page and "Your Local AI key" in page,
            "everything sign-in: the page names the app; the owner's key signs in")
         tok = lambda form: (lambda r: (r[0], json.loads(r[2] or b"{}")))(raw("POST", "/oauth/token", form))
         base_form = {"grant_type": "authorization_code", "client_id": cid, "code": got["code"], "redirect_uri": redir}
@@ -9582,7 +9832,7 @@ def selftest() -> int:
         # --- the browser: a stand-in for Playwright MCP behind the real guard
         stub, did = tmp / "browserstub.py", tmp / "browserstub.log"
         stub.write_text(BROWSER_STUB)
-        os.environ["MTPLX_BROWSER_CMD"] = json.dumps([sys.executable, str(stub), str(did)])
+        os.environ["LOCAL_AI_BROWSER_CMD"] = json.dumps([sys.executable, str(stub), str(did)])
         try:
             ok("browser" in http("GET", hb + "/api/info", H)[1]["features"], "browser: the page is told it can")
             st, b = http("GET", hb + "/api/browser", H)
@@ -9747,20 +9997,20 @@ def selftest() -> int:
                "take over: not while the browser is off")
         finally:
             BROWSER.stop()
-            os.environ.pop("MTPLX_BROWSER_CMD", None)
+            os.environ.pop("LOCAL_AI_BROWSER_CMD", None)
 
-        # --- phone notifications (need `cryptography`: the installer puts it in ~/.mtplx/pylib)
+        # --- phone notifications (need `cryptography`: the installer puts it in ~/.local_ai/pylib)
         try:
             c = push_lib()
         except Fail:
             c = None
         if not c:
             st, v = http("GET", hb + "/api/push", H)
-            ok(st == 200 and not v["ok"] and "mtplx-homebase-install.sh" in v["error"],
+            ok(st == 200 and not v["ok"] and "local-ai-homebase-install.sh" in v["error"],
                "no cryptography package: the page is told to run the installer again")
             st, v = http("POST", hb + "/api/push/subscribe", H, {"subscription": {}})
             ok(st == 400, "no cryptography package: subscribing is refused")
-            print("selftest: notification checks skipped (no cryptography package; set MTPLX_PYLIB)")
+            print("selftest: notification checks skipped (no cryptography package; set LOCAL_AI_PYLIB)")
         else:
             ec, mac = c["ec"], lambda k, m: hmac.new(k, m, hashlib.sha256).digest()
             # RFC 8291 section 5: the exact message for its keys, salt and text
@@ -9898,7 +10148,7 @@ def selftest() -> int:
         if not can_seal:
             st, v = http("POST", hb + "/api/people/invite", H, {"name": "Robin"})
             ok(st == 400 and "installer" in v["error"], "sharing: refused without the cryptography package")
-            print("selftest: sharing checks skipped (no cryptography package; set MTPLX_PYLIB)")
+            print("selftest: sharing checks skipped (no cryptography package; set LOCAL_AI_PYLIB)")
         else:
             box["home"].fails.clear()
             GK, GK2 = "mtr_grace_key_0123456789abcdef", "mtr_" + "G" * 40
@@ -10087,10 +10337,10 @@ def selftest() -> int:
         # --- a new key for the owner (replaced in the chat page): swapped in everywhere
         NEW = "mtr_" + "N" * 40
         H2 = home_token(NEW)
-        plug = OPENCODE_CONFIG.parent / "plugins" / "mtplx-memory" / "index.js"
+        plug = OPENCODE_CONFIG.parent / "plugins" / "local-ai-memory" / "index.js"
         plug.parent.mkdir(parents=True, exist_ok=True)
-        OPENCODE_CONFIG.write_text('{\n  // my settings\n  "provider": {"mtplx-a": {"options": {"apiKey": "%s"}},'
-                                   ' "mtplx-b": {"options": {"apiKey": "%s"}}}\n}\n' % (KEY, KEY))
+        OPENCODE_CONFIG.write_text('{\n  // my settings\n  "provider": {"local-ai-a": {"options": {"apiKey": "%s"}},'
+                                   ' "local-ai-b": {"options": {"apiKey": "%s"}}}\n}\n' % (KEY, KEY))
         plug.write_text('const KEY = "%s";\n' % KEY)
         os.chmod(plug, 0o644)
         ok(http("GET", hb + "/api/info", H2)[0] == 401, "rekey: the new key's code does not open it yet")
@@ -10113,7 +10363,7 @@ def selftest() -> int:
         cfg = OPENCODE_CONFIG.read_text()
         ok(st == 200 and v["done"] and cfg.count(NEW) == 2 and KEY not in cfg and "// my settings" in cfg
            and plug.read_text() == 'const KEY = "%s";\n' % NEW and oct(plug.stat().st_mode & 0o777) == "0o644",
-           "rekey: the OpenCode config and the MTPLX plugins have the new key, the rest untouched: %s" % v)
+           "rekey: the OpenCode config and the Local AI plugins have the new key, the rest untouched: %s" % v)
         st, v = http("GET", hb + "/api/info", H)
         ok(st == 401 and v.get("replaced") and http("GET", hb + "/api/info", H2)[0] == 200,
            "rekey: the old code no longer opens it, and is told it was replaced")
@@ -10133,7 +10383,7 @@ def selftest() -> int:
            "(audit H5)")
         # the page went away after the host swap: the scheduler finishes it; one never swapped expires
         NEW2, NEW3, NEW4 = "mtr_" + "M" * 40, "mtr_" + "P" * 40, "mtr_" + "Q" * 40
-        os.environ["MTPLX_KEY"] = NEW
+        os.environ["LOCAL_AI_KEY"] = NEW
         hk = Home(read_json(HB_CONF, {}))
         hk.rekey_start(NEW2)
         hk.rekey_tick()
@@ -10143,7 +10393,7 @@ def selftest() -> int:
         hk.rekey_tick()
         ok(not hk.next_owner and read_json(HB_CONF, {}).get("owner") == home_token(NEW2)
            and NEW2 in OPENCODE_CONFIG.read_text(), "rekey: the scheduler completes it once the host takes it")
-        os.environ["MTPLX_KEY"] = NEW2
+        os.environ["LOCAL_AI_KEY"] = NEW2
         hk.rekey_start(NEW3)
         hk.next_at -= REKEY_WAIT + 1
         hk.rekey_tick()
@@ -10156,7 +10406,7 @@ def selftest() -> int:
         hk.rekey_tick()
         ok(not hk.next_owner and read_json(HB_CONF, {}).get("owner") == home_token(NEW3),
            "rekey: a swap made while this computer slept still completes")
-        os.environ["MTPLX_KEY"] = NEW3
+        os.environ["LOCAL_AI_KEY"] = NEW3
         hk.rekey_start(NEW4)                # the host has replaced the old key but cannot confirm the new one yet
         hk.next_at -= REKEY_WAIT + 1
         seen["replaced_keys"] = {NEW3}
@@ -10169,7 +10419,7 @@ def selftest() -> int:
             ok(False, "rekey: refused when the owner's key is not on this computer")
         except Fail:
             ok(True, "rekey: refused when the owner's key is not on this computer")
-        os.environ["MTPLX_KEY"] = KEY
+        os.environ["LOCAL_AI_KEY"] = KEY
         print("selftest: %d checks passed" % passed[0])
         return 0
     finally:
@@ -10187,304 +10437,259 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except Fail as e:
-        sys.stderr.write("mtplx-assist: %s\n" % e)
+        sys.stderr.write("local-ai-assist: %s\n" % e)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
-MTPLX_ASSIST
+'@
+# <<< local-ai-assist
+[System.IO.File]::WriteAllText("$ASSIST.new", $AssistText + "`n", $UTF8)
+$null = Invoke-Py @("-c", "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())", "$ASSIST.new")
+if ($script:LastExit -ne 0) {
+    Remove-Item "$ASSIST.new" -Force -ErrorAction SilentlyContinue
+    Err "the copy of local-ai-assist did not come out whole. Download the installer again and re-run it."
+    exit 1
 }
-# <<< mtplx-assist
-write_assist "$ASSIST.new"
-chmod 700 "$ASSIST.new"
-mv -f "$ASSIST.new" "$ASSIST"
-ok "installed $ASSIST"
+Move-Item -Path "$ASSIST.new" -Destination $ASSIST -Force
+Ok "installed $ASSIST"
 
 # Notifications to your devices when a schedule finishes (Web Push) need elliptic curves and
 # AES-GCM, which Python's standard library lacks: Python's `cryptography` package, put in a
-# folder of its own that only mtplx-assist uses. Ready-made builds only (--only-binary).
-has_crypto() { PYTHONPATH="$1" "$PY" -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; }
-if [ "$LAPTOP" != "1" ]; then
-  if [ ! -d "$PYLIB" ] && has_crypto ""; then
-    ok "notifications: Python's cryptography package is installed on this computer"
-  elif has_crypto "$PYLIB"; then
-    ok "notifications: Python's cryptography package is in $PYLIB"
-  else
-    info "notifications need Python's cryptography package: downloading it from PyPI (about 5 MB)…"
-    mkdir -p "$MTPLX/logs"
-    rm -rf "$PYLIB.new"
-    if "$PY" -m pip install --disable-pip-version-check --no-input --quiet --only-binary :all: \
-         --target "$PYLIB.new" 'cryptography>=41' > "$MTPLX/logs/pip.log" 2>&1 && has_crypto "$PYLIB.new"; then
-      rm -rf "$PYLIB"
-      mv "$PYLIB.new" "$PYLIB"
-      ok "notifications: installed Python's cryptography package in $PYLIB"
-    else
-      rm -rf "$PYLIB.new"
-      warn "could not install Python's cryptography package (see $MTPLX/logs/pip.log), so notifications are off. Everything else works; run this again later to retry."
-      if [ "$OS" = "Linux" ]; then
-        info "or install your system's copy and run this again (Ubuntu and Debian: sudo apt install python3-cryptography; Fedora: sudo dnf install python3-cryptography)"
-      fi
-    fi
-  fi
-fi
+# folder of its own that only local-ai-assist uses. Ready-made builds only (--only-binary).
+function Test-Crypto([string]$dir) {
+    $had = $env:PYTHONPATH
+    $env:PYTHONPATH = $dir
+    try {
+        $null = Invoke-Py @("-c", "from cryptography.hazmat.primitives.ciphers.aead import AESGCM")
+        return ($script:LastExit -eq 0)
+    } finally {
+        if ($null -eq $had) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue } else { $env:PYTHONPATH = $had }
+    }
+}
+if (Test-Crypto $PYLIB) {
+    Ok "notifications: Python's cryptography package is in $PYLIB"
+} else {
+    Info "notifications need Python's cryptography package: downloading it from PyPI (about 5 MB)..."
+    $newLib = "$PYLIB.new"
+    if (Test-Path $newLib) { Remove-Item $newLib -Recurse -Force }
+    $pipLog = Join-Path $LOGS "pip.log"
+    $o = Invoke-Py @("-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--quiet",
+                     "--only-binary", ":all:", "--target", $newLib, "cryptography>=41")
+    [System.IO.File]::WriteAllText($pipLog, $o + "`n", $UTF8)
+    if ($script:LastExit -eq 0 -and (Test-Crypto $newLib)) {
+        if (Test-Path $PYLIB) { Remove-Item $PYLIB -Recurse -Force }
+        Move-Item -Path $newLib -Destination $PYLIB
+        Ok "notifications: installed Python's cryptography package in $PYLIB"
+    } else {
+        if (Test-Path $newLib) { Remove-Item $newLib -Recurse -Force -ErrorAction SilentlyContinue }
+        Warn "could not install Python's cryptography package (see $pipLog), so notifications are off. Everything else works; run this again later to retry."
+    }
+}
 
-# The browser the agent can use (bookings and the like): Playwright MCP from npm, driving Google
-# Chrome with a profile of its own. Off until the person turns it on in the chat page.
-NODE="$(command -v node || true)"
-[ -z "$NODE" ] && for n in /opt/homebrew/bin/node /usr/local/bin/node; do [ -x "$n" ] && NODE="$n" && break; done
-if [ "$LAPTOP" = "1" ] || [ "$NO_BROWSER" = "1" ]; then
-  :
-elif [ -z "$NODE" ] || ! chrome_here; then
-  if [ "$OS" = "Darwin" ]; then
-    info "the browser for the agent needs Node.js (brew install node) and Google Chrome; set them up and run this again to add it."
-  else
-    info "the browser for the agent needs Node.js and Google Chrome (google.com/chrome); set them up and run this again to add it."
-  fi
-else
-  info "setting up the browser for the agent (Playwright MCP from npm, about 20 MB)…"
-  mkdir -p "$MTPLX/logs"
-  if PATH="$(dirname "$NODE"):$PATH" "$PY" "$ASSIST" browser setup > "$MTPLX/logs/browser-setup.log" 2>&1; then
-    ok "browser: set up in $MTPLX/browser (off until you turn it on: chat page → Settings → Home base → Browser)"
-  else
-    warn "could not set up the browser (see $MTPLX/logs/browser-setup.log). Everything else works."
-  fi
-fi
-
-# Your key: OpenCode's config (client installer) first, then ~/.mtplx/homebase.key
-CHECK="$("$PY" "$ASSIST" check 2>&1)" || true
-if printf '%s' "$CHECK" | grep -q "no MTPLX key found"; then
-  if ! have_tty; then
-    err "no MTPLX key here. Put your key alone in $KEYFILE (chmod 600), or run this in Terminal."
+# Your key: OpenCode's config (client installer) first, then ~/.local_ai/homebase.key
+$check = Invoke-Py @($ASSIST, "check")
+if ($check -match "no Local AI key found") {
+    if (-not (Test-Interactive)) {
+        Err "no Local AI key here. Put your key alone in $KEYFILE, or run this in a PowerShell window."
+        exit 1
+    }
+    $sec = Read-Host -AsSecureString "Paste your Local AI key (mtr_...; it is not shown)"
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { $newKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    $newKey = $newKey -replace '\s', ''
+    if ($newKey -notmatch '^mtr_[A-Za-z0-9_-]{8,}$') {
+        Err "that does not look like a Local AI key (it starts with mtr_)."
+        exit 1
+    }
+    [System.IO.File]::WriteAllText($KEYFILE, $newKey + "`n", $UTF8)
+    Remove-Variable newKey
+    if (Protect-Path $KEYFILE $false) { Ok "key saved in $KEYFILE (readable by your account only)" }
+    else { Warn "key saved in $KEYFILE, but icacls could not limit it to your account" }
+    $check = Invoke-Py @($ASSIST, "check")
+}
+if ($check -match "accepts your key") {
+    Ok $check
+} elseif ($check -match "did not accept") {
+    Err "the host did not accept this key. If it is the one in $KEYFILE, delete that file and run this again."
     exit 1
-  fi
-  printf '%s' "${B}Paste your MTPLX key (mtr_…; it is not shown): ${C}" > /dev/tty
-  if ! read -rs NEWKEY < /dev/tty; then
-    printf '\n' > /dev/tty
-    err "no key entered."
+} else {
+    Warn "$($check -replace '^local-ai-assist: ', '') (memory and chats still work; schedules need the host)"
+}
+
+# ---------------------------------------------------------------------------
+Step "3. Starting the home base"
+# ---------------------------------------------------------------------------
+$o = Invoke-Py @($ASSIST, "home", "setup", "--port", "$Port", "--quiet")
+if ($script:LastExit -ne 0) {
+    Err "local-ai-assist home setup failed: $o"
     exit 1
-  fi
-  printf '\n' > /dev/tty
-  NEWKEY="$(printf '%s' "$NEWKEY" | tr -d '[:space:]')"
-  if ! printf '%s' "$NEWKEY" | grep -Eq '^mtr_[A-Za-z0-9_-]{8,}$'; then
-    err "that does not look like an MTPLX key (it starts with mtr_)."
-    exit 1
-  fi
-  (umask 077; printf '%s\n' "$NEWKEY" > "$KEYFILE")
-  chmod 600 "$KEYFILE"
-  unset NEWKEY
-  ok "key saved in $KEYFILE (readable by your account only)"
-  CHECK="$("$PY" "$ASSIST" check 2>&1)" || true
-fi
-case "$CHECK" in
-  *"accepts your key"*) ok "${CHECK}" ;;
-  *"did not accept"*)
-    err "the host did not accept this key. If it is the one in $KEYFILE, delete that file and run this again."
-    exit 1 ;;
-  *) warn "${CHECK#mtplx-assist: } (memory and chats still work; schedules need the host)" ;;
-esac
+}
+foreach ($line in @($o -split "`n")) { if ($line.Trim()) { Info ($line -replace '^\S+ \S+ ', '') } }
+$startup = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\local-ai-homebase.cmd"
+if ($env:LOCAL_AI_NO_LAUNCHD) {
+    Info "LOCAL_AI_NO_LAUNCHD is set (a test run): it was not started."
+} else {
+    $up = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        if (Test-Url "http://127.0.0.1:$Port/api/ping" 2) { $up = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($up -and (Test-Path $startup)) {
+        Ok "running on 127.0.0.1:$Port (your Startup folder starts it again when you log in)"
+    } elseif ($up) {
+        Ok "running on 127.0.0.1:$Port (Task Scheduler starts it again when you log in: task `"$TASK`")"
+    } else {
+        Err "it did not start: see $(Join-Path $LOGS 'homebase.log'). To start it yourself: schtasks /Run /TN `"$TASK`""
+        exit 1
+    }
+}
 
 # ---------------------------------------------------------------------------
-if [ "$LAPTOP" = "1" ]; then
-  step "Done: schedules on this Mac"
-  info "they run while this Mac is awake; a run missed while it slept happens when it wakes."
-  if [ -f "$MTPLX/homebase.json" ]; then
-    info "this Mac is also a home base already; --laptop left it running (stop it with --uninstall)."
-  fi
-  echo "  $ASSIST schedule add \"weekdays 08:00\" \"Summarise this week's news about home batteries\""
-  echo "  $ASSIST schedule list"
-  exit 0
-fi
+Step "4. Reachable from your devices"
+# ---------------------------------------------------------------------------
+$ADDR = ""
+$NAME = ""
+$serveCmd = "tailscale serve --bg http://127.0.0.1:$Port"
+if (-not $script:TsExe) {
+    Warn "Tailscale is not installed. Install it (https://tailscale.com/download/windows), log in to your own tailnet, then run:"
+    Say "    $serveCmd"
+} else {
+    $ti = Get-TsInfo
+    $NAME = [string]$ti.name
+    if (-not $NAME) {
+        Warn "Tailscale is not logged in. Log in to your own tailnet, then run:"
+        Say "    $serveCmd"
+    } elseif ($ti.serve -eq "ours") {
+        $ADDR = "https://$NAME"
+        Ok "already served at $ADDR"
+    } elseif ($ti.serve -eq "busy") {
+        Warn "tailscale serve on this PC already has other settings, so it was left alone."
+        Info "see them with: tailscale serve status. A second port works too: tailscale serve --bg --https=8443 http://127.0.0.1:$Port"
+    } elseif ($NoServe) {
+        Info "-NoServe: when you are ready, run: $serveCmd"
+    } elseif (Read-YesDefault "Make it reachable at https://$NAME from your own tailnet devices?") {
+        $o = Invoke-Native $script:TsExe @("serve", "--bg", "http://127.0.0.1:$Port")
+        if ($script:LastExit -eq 0) {
+            $ADDR = "https://$NAME"
+            Ok "served at $ADDR (your tailnet only; not on the internet)"
+        } else {
+            Warn "tailscale serve did not finish ($o); run it again yourself: $serveCmd"
+        }
+    } else {
+        Info "skipped. When you are ready, run: $serveCmd"
+    }
+}
+$PUBLIC_NOW = $false
+if ($ADDR) {
+    $PUBLIC_NOW = [bool](Get-TsInfo).funnel
+    $want = $WANT_PUBLIC
+    if (-not $want -and $PUBLIC_NOW) { $want = "yes" }                  # keep what is there
+    if (-not $want -and -not $Yes -and (Test-Interactive)) {
+        Info "Your phone and other devices can reach it without Tailscale if you also put it on the"
+        Info "internet (Tailscale Funnel). It still opens only with your key, and 10 wrong keys lock a"
+        Info "device out for 15 minutes, but anyone who gets your key could read your memory and chats."
+        if (Read-NoDefault "Also make it reachable from the internet?") { $want = "yes" } else { $want = "no" }
+    }
+    if (-not $want) { $want = "no" }
+    if ($want -eq "yes" -and -not $PUBLIC_NOW) {
+        $o = Invoke-Native $script:TsExe @("funnel", "--bg", "http://127.0.0.1:$Port")
+        if ($script:LastExit -eq 0 -and (Get-TsInfo).funnel) {
+            $PUBLIC_NOW = $true
+            Ok "also on the internet at $ADDR (it opens only with your key)"
+        } else {
+            $short = ($o -replace '\s+', ' ')
+            if ($short.Length -gt 200) { $short = $short.Substring(0, 200) }
+            Warn "Tailscale Funnel did not turn on: $short"
+            Info "it may need allowing in your tailnet's access controls (Funnel); it stays on your tailnet only."
+        }
+    } elseif ($want -eq "no" -and $PUBLIC_NOW) {
+        $null = Invoke-Native $script:TsExe @("funnel", "--https=443", "off")
+        $null = Invoke-Native $script:TsExe @("serve", "--bg", "http://127.0.0.1:$Port")
+        $ti = Get-TsInfo
+        if (-not $ti.funnel -and $ti.serve -eq "ours") {
+            $PUBLIC_NOW = $false
+            Ok "on your tailnet only again (Funnel is off)"
+        } else {
+            Warn "could not turn Funnel off; see: tailscale serve status"
+        }
+    } elseif ($PUBLIC_NOW) {
+        Ok "also on the internet (it opens only with your key; -Private turns that off)"
+    } else {
+        Info "on your tailnet only. To reach it from a phone without Tailscale: run this again with -Public"
+    }
+}
+if ($ADDR -and -not $env:LOCAL_AI_NO_LAUNCHD) {
+    # The first time, Tailscale fetches an HTTPS certificate on the first request,
+    # which can take a minute or two. Keep trying for up to 2 minutes.
+    $answered = $false
+    $t0 = Get-Date
+    $waited = $false
+    while ($true) {
+        if (Test-Url "$ADDR/api/ping" 10) { $answered = $true; break }
+        if (((Get-Date) - $t0).TotalSeconds -ge 120) { break }
+        if (-not $waited) { Info "waiting for Tailscale's HTTPS certificate (the first time takes up to 2 minutes)..."; $waited = $true }
+        Start-Sleep -Seconds 5
+    }
+    if ($answered) { Ok "answers at $ADDR" }
+    else { Warn "$ADDR does not answer yet. Check again in a few minutes: open $ADDR/api/ping in a browser (it answers `"local-ai-home`")" }
+}
 
 # ---------------------------------------------------------------------------
-step "3. Starting the home base"
+Step "5. Always on"
 # ---------------------------------------------------------------------------
-"$PY" "$ASSIST" home setup --port "$PORT" --quiet
-if [ -n "${MTPLX_NO_LAUNCHD:-}" ]; then
-  info "MTPLX_NO_LAUNCHD is set (a test run): launchd was not asked to start it."
-else
-  up=0
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if ping_ok "http://127.0.0.1:$PORT/api/ping" 2; then up=1; break; fi
-    sleep 0.5
-  done
-  if [ "$up" = "1" ] && [ "$OS" = "Darwin" ]; then
-    ok "running on 127.0.0.1:$PORT (launchd starts it again after a restart, once you log in)"
-  elif [ "$up" = "1" ]; then
-    ok "running on 127.0.0.1:$PORT (a systemd user service: systemctl --user status mtplx-homebase)"
-  elif [ "$OS" = "Darwin" ]; then
-    err "it did not start: see $MTPLX/logs/homebase.log. To start it yourself: launchctl bootstrap gui/$(id -u) $HOME/Library/LaunchAgents/com.mtplx.homebase.plist"
-    exit 1
-  else
-    err "it did not start: see $MTPLX/logs/homebase.log and: systemctl --user status mtplx-homebase"
-    exit 1
-  fi
-fi
+# powercfg prints the plugged-in (AC) and battery (DC) values last, in hex, in any language.
+function Get-PowerAC([string]$setting) {
+    $out = Invoke-Native "powercfg" @("/query", "SCHEME_CURRENT", "SUB_SLEEP", $setting)
+    $hex = [regex]::Matches($out, '0x[0-9a-fA-F]{8}')
+    if ($script:LastExit -ne 0 -or $hex.Count -lt 2) { return $null }
+    return [Convert]::ToInt64($hex[$hex.Count - 2].Value, 16)
+}
+$sleepAC = Get-PowerAC "STANDBYIDLE"
+$hibAC = Get-PowerAC "HIBERNATEIDLE"
+if ($sleepAC -eq 0 -and ($hibAC -eq 0 -or $null -eq $hibAC)) {
+    Ok "this PC does not go to sleep when plugged in"
+} elseif ($null -eq $sleepAC) {
+    Info "could not read the sleep settings: make sure this PC never sleeps when plugged in"
+} else {
+    Warn "this PC sleeps when idle, and a sleeping PC runs no schedules. Settings > System > Power (& battery) >"
+    Warn "Screen and sleep: when plugged in, put my device to sleep after: Never. Or run:"
+    Say "    powercfg /change standby-timeout-ac 0; powercfg /change hibernate-timeout-ac 0"
+}
+Info "After a restart (Windows Update restarts PCs on its own), log in once: the home base starts then."
+Info "Settings > Accounts > Sign-in options > `"Use my sign-in info to automatically finish setting up after an update`" can do that log-in for you."
+Info "To start again after a power cut, turn on `"Restore on AC power loss`" (or similar) in the PC's BIOS/UEFI settings."
+# BitLocker / Device encryption, read without admin rights: 1 on, 3 encrypting, 6 on and locked
+$bl = $null
+try {
+    $bl = (New-Object -ComObject Shell.Application).NameSpace("$env:SystemDrive\").Self.ExtendedProperty("System.Volume.BitLockerProtection")
+} catch {}
+if ($bl -eq 1 -or $bl -eq 3 -or $bl -eq 6) {
+    Ok "the system drive is encrypted (BitLocker / Device encryption)"
+} elseif ($bl -eq 2 -or $bl -eq 5 -or $bl -eq 8) {
+    Warn "the system drive is not encrypted (or BitLocker is suspended). Your memory and chats are stored on this PC:"
+    Warn "turn on Device encryption or BitLocker (Settings > Privacy & security > Device encryption)."
+} else {
+    Info "could not tell whether the system drive is encrypted. Your memory and chats are stored on this PC: encryption is worth having."
+}
 
 # ---------------------------------------------------------------------------
-step "4. Reachable from your devices"
+Step "Done"
 # ---------------------------------------------------------------------------
-ADDR="" NAME=""
-SERVE_CMD="${TS:-tailscale} serve --bg http://127.0.0.1:$PORT"
-if [ -z "$TS" ]; then
-  warn "Tailscale is not installed. Install it, log in to your own tailnet, then run:"
-  echo "    tailscale serve --bg http://127.0.0.1:$PORT"
-else
-  NAME="$(dns_name)"
-  if [ -z "$NAME" ]; then
-    warn "Tailscale is not logged in. Log in to your own tailnet, then run:"
-    echo "    $SERVE_CMD"
-  else
-    case "$(serve_state)" in
-      ours) ADDR="https://$NAME"; ok "already served at $ADDR" ;;
-      busy)
-        warn "tailscale serve on this computer already has other settings, so it was left alone."
-        info "see them with: $TS serve status. A second port works too: $TS serve --bg --https=8443 http://127.0.0.1:$PORT" ;;
-      *)
-        if [ "$NO_SERVE" = "1" ]; then
-          info "--no-serve: when you are ready, run: $SERVE_CMD"
-        elif ask_yes "Make it reachable at https://$NAME from your own tailnet devices?"; then
-          ts_operator
-          if "$TS" serve --bg "http://127.0.0.1:$PORT"; then
-            ADDR="https://$NAME"
-            ok "served at $ADDR (your tailnet only; not on the internet)"
-          else
-            warn "tailscale serve did not finish; run it again yourself: $SERVE_CMD"
-          fi
-        else
-          info "skipped. When you are ready, run: $SERVE_CMD"
-        fi ;;
-    esac
-  fi
-fi
-PUBLIC_NOW=no
-if [ -n "$ADDR" ]; then
-  PUBLIC_NOW="$(funnel_on)"
-  WANT="$PUBLIC"
-  if [ -z "$WANT" ] && [ "$PUBLIC_NOW" = "yes" ]; then WANT=yes; fi    # keep what is there
-  if [ -z "$WANT" ] && [ "$YES" != "1" ] && have_tty; then
-    info "Your phone and other devices can reach it without Tailscale if you also put it on the"
-    info "internet (Tailscale Funnel). It still opens only with your key, and 10 wrong keys lock a"
-    info "device out for 15 minutes, but anyone who gets your key could read your memory and chats."
-    if ask_no "Also make it reachable from the internet?"; then WANT=yes; else WANT=no; fi
-  fi
-  WANT="${WANT:-no}"
-  if [ "$WANT" = "yes" ] && [ "$PUBLIC_NOW" != "yes" ]; then
-    if "$TS" funnel --bg "http://127.0.0.1:$PORT" >/dev/null 2>"$MTPLX/logs/funnel.err" && [ "$(funnel_on)" = "yes" ]; then
-      PUBLIC_NOW=yes
-      ok "also on the internet at $ADDR (it opens only with your key)"
-    else
-      warn "Tailscale Funnel did not turn on: $(tr '\n' ' ' < "$MTPLX/logs/funnel.err" | cut -c1-200)"
-      info "it may need allowing in your tailnet's access controls (Funnel); it stays on your tailnet only."
-    fi
-  elif [ "$WANT" = "no" ] && [ "$PUBLIC_NOW" = "yes" ]; then
-    "$TS" funnel --https=443 off >/dev/null 2>&1 || true
-    "$TS" serve --bg "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
-    if [ "$(funnel_on)" = "no" ] && [ "$(serve_state)" = "ours" ]; then
-      PUBLIC_NOW=no
-      ok "on your tailnet only again (Funnel is off)"
-    else
-      warn "could not turn Funnel off; see: $TS serve status"
-    fi
-  elif [ "$PUBLIC_NOW" = "yes" ]; then
-    ok "also on the internet (it opens only with your key; --private turns that off)"
-  else
-    info "on your tailnet only. To reach it from a phone without Tailscale: run this again with --public"
-  fi
-fi
-if [ -n "$ADDR" ] && [ -z "${MTPLX_NO_LAUNCHD:-}" ]; then
-  # The first time, Tailscale fetches an HTTPS certificate on the first request,
-  # which can take a minute or two. Keep trying for up to 2 minutes.
-  answered=""; t0=$SECONDS
-  while :; do
-    if ping_ok "$ADDR/api/ping" 10; then answered=1; break; fi
-    [ $((SECONDS - t0)) -ge 120 ] && break
-    [ -z "${waited:-}" ] && { info "waiting for Tailscale's HTTPS certificate (the first time takes up to 2 minutes)..."; waited=1; }
-    sleep 5
-  done
-  if [ -n "$answered" ]; then
-    ok "answers at $ADDR"
-  else
-    warn "$ADDR does not answer yet. Check again in a few minutes: curl $ADDR/api/ping (it answers with \"mtplx-home\")"
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-step "5. Always on"
-# ---------------------------------------------------------------------------
-if [ "$OS" = "Linux" ]; then
-  # starting at boot, before anyone logs in: systemd's "linger" for this account
-  if [ -n "${MTPLX_NO_LAUNCHD:-}" ]; then
-    info "MTPLX_NO_LAUNCHD is set (a test run): start at boot not checked."
-  else
-    linger() { loginctl show-user "$(id -u)" -p Linger --value 2>/dev/null || true; }
-    if [ "$(linger)" != "yes" ]; then loginctl enable-linger >/dev/null 2>&1 || true; fi
-    if [ "$(linger)" != "yes" ] && [ "$YES" != "1" ] && have_tty && ask_yes "Start the home base when this computer starts, before anyone logs in (sudo loginctl enable-linger $USER)?"; then
-      sudo loginctl enable-linger "$USER" || true
-    fi
-    if [ "$(linger)" = "yes" ]; then ok "it starts when this computer starts, before anyone logs in"
-    else warn "it starts only once you log in. To start it at boot: sudo loginctl enable-linger $USER"; fi
-  fi
-  SLEEP_AC="$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 2>/dev/null || true)"
-  # GNOME: a timeout of 0 means it never suspends, whatever the type says
-  SLEEP_T="$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-timeout 2>/dev/null || true)"
-  SLEEP_T="${SLEEP_T##* }"
-  if [ "$(systemctl is-enabled suspend.target 2>/dev/null || true)" = "masked" ] || [ "$SLEEP_AC" = "'nothing'" ] || [ "$SLEEP_T" = "0" ]; then
-    ok "it does not go to sleep when plugged in"
-  elif [ -n "$SLEEP_AC" ]; then
-    warn "this computer sleeps when idle: Settings → Power → Automatic Suspend → off when plugged in"
-  else
-    info "make sure this computer does not sleep when idle (your desktop's power settings)"
-  fi
-  # A laptop: closing the lid suspends it, even plugged in, unless logind is told otherwise
-  if ls /proc/acpi/button/lid/*/state >/dev/null 2>&1 || [ -d /sys/class/power_supply/BAT0 ] || [ -d /sys/class/power_supply/BAT1 ]; then
-    LID="$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager HandleLidSwitchExternalPower 2>/dev/null | awk '{print $2}' | tr -d '"')"
-    if [ "$LID" = "ignore" ] || [ "$LID" = "lock" ]; then
-      ok "closing the lid while plugged in does not suspend it"
-    else
-      warn "closing the lid suspends it, even plugged in. To keep it running with the lid closed:"
-      info "  sudo mkdir -p /etc/systemd/logind.conf.d"
-      info "  printf '[Login]\\nHandleLidSwitchExternalPower=ignore\\n' | sudo tee /etc/systemd/logind.conf.d/10-lid-on-power.conf"
-      info "  sudo systemctl kill -s HUP systemd-logind"
-    fi
-  fi
-  info "starting again after a power failure is a firmware setting (often \"AC power recovery\" in the BIOS)"
-  ROOTDEV="$(findmnt -nvo SOURCE / 2>/dev/null || true)"
-  if [ -n "$ROOTDEV" ] && lsblk -nso FSTYPE "$ROOTDEV" 2>/dev/null | grep -q crypto_LUKS; then
-    ok "the disk is encrypted (LUKS)"
-  else
-    warn "the disk is not encrypted. Your memory and chats are stored here; Linux can encrypt the disk only when it is installed."
-  fi
-else
-PM="$(pmset -g 2>/dev/null || true)"
-SLEEP="$(printf '%s\n' "$PM" | awk '$1 == "sleep" {print $2; exit}')"
-AUTO="$(printf '%s\n' "$PM" | awk '$1 == "autorestart" {print $2; exit}')"
-if [ "$SLEEP" = "0" ]; then ok "this Mac does not go to sleep"
-else warn "this Mac sleeps when idle: System Settings → Energy → turn on \"Prevent automatic sleeping when the display is off\""; fi
-if [ "$AUTO" = "1" ]; then ok "it starts again after a power failure"
-else warn "System Settings → Energy → turn on \"Start up automatically after a power failure\""; fi
-if fdesetup status 2>/dev/null | grep -q "On"; then
-  ok "FileVault is on. After a restart, log in once: the home base starts then."
-else
-  warn "FileVault is off. Your memory and chats are stored on this Mac: turn it on (System Settings → Privacy & Security)."
-fi
-fi
-
-# ---------------------------------------------------------------------------
-step "Done"
-# ---------------------------------------------------------------------------
-SHOWN="${ADDR:-https://${NAME:-<this computer>.<your tailnet>.ts.net}}"
-echo "  Your home base:  $SHOWN"
-if [ -z "$ADDR" ]; then echo "                   (it answers there once tailscale serve is on: step 4)"; fi
-if [ "$PUBLIC_NOW" = "yes" ]; then
-  echo "                   (on the internet too: your phone does not need Tailscale for it)"
-fi
-echo "  Chat page:       Settings → Home base → paste the address → Connect"
-echo "  OpenCode on your other computers: /memory home $SHOWN, then /memory on, restart OpenCode"
-echo "  OpenCode on this computer: just /memory on (it reads the same files)"
-echo "  Schedules:       add them in the chat page, or: $ASSIST schedule add \"daily 08:00\" \"…\""
-echo "  Notifications:   chat page → Settings → Home base → \"Notify this device when a schedule finishes\""
-echo "                   (iPhone: first Share → Add to Home Screen, and use the chat from that icon)"
-if [ -f "$MTPLX/browser/node_modules/@playwright/mcp/cli.js" ]; then
-  echo "  Browser:         chat page → Settings → Home base → Browser: the agent can use Chrome here"
-  echo "                   (for bookings; it asks you before anything that books, pays or cancels)"
-fi
-echo "  Stop it:         $0 --uninstall"
+$shown = $ADDR
+if (-not $shown) {
+    $n = $NAME
+    if (-not $n) { $n = "<this PC>.<your tailnet>.ts.net" }
+    $shown = "https://$n"
+}
+Say "  Your home base:  $shown"
+if (-not $ADDR) { Say "                   (it answers there once tailscale serve is on: step 4)" }
+if ($PUBLIC_NOW) { Say "                   (on the internet too: your phone does not need Tailscale for it)" }
+Say "  Chat page:       Settings > Home base > paste the address > Connect"
+Say "  OpenCode on your other computers: /memory home $shown, then /memory on, restart OpenCode"
+Say "  OpenCode on this PC: just /memory on (it reads the same files)"
+Say "  Schedules:       add them in the chat page, or: & `"$script:Py`" `"$ASSIST`" schedule add `"daily 08:00`" `"...`""
+Say "  Notifications:   chat page > Settings > Home base > `"Notify this device when a schedule finishes`""
+Say "                   (iPhone: first Share > Add to Home Screen, and use the chat from that icon)"
+Say "  Log:             $(Join-Path $LOGS 'homebase.log')"
+Say "  Stop it:         powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Uninstall"

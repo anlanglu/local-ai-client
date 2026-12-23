@@ -1,5 +1,5 @@
 {
-  "name": "mtplx-memory",
+  "name": "local-ai-image-generation",
   "private": true,
   "type": "module",
   "main": "./index.js",

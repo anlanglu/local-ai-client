@@ -1,4 +1,4 @@
-// MTPLX media tools, run on the host: MiniMax H3-Video clips, TRELLIS 3D models, and file
+// Local AI media tools, run on the host: MiniMax H3-Video clips, TRELLIS 3D models, and file
 // transfer for the host's ComfyUI kit and Studio.
 //
 // Registers `generate_video` and `generate_3d` (Microsoft TRELLIS.2-4B, photo -> textured
@@ -19,7 +19,7 @@
 //
 // Each service queues its jobs, so any number of clients can fire at once; each one sees its
 // queue position here through context.progress; files land where the user asks (defaults
-// ~/.mtplx/h3-video-mlx/out and ~/.mtplx/trellis-silicon/out on this machine).
+// ~/.local_ai/h3-video-mlx/out and ~/.local_ai/trellis-silicon/out on this machine).
 // No local model, no Apple Silicon needed — this works the same on Windows.
 //
 // H3-Video jobs are long: one 5-second clip takes roughly 1.5-2.5 hours on
@@ -27,25 +27,32 @@
 // exceed the host's 6-hour per-job timeout. Do not fire video jobs
 // casually; confirm with the user before submitting one.
 //
-// The MTPLX installer replaces __MTPLX_BASE__ (host URL, e.g.
-// https://<host>.<tailnet>.ts.net) and __MTPLX_KEY__ (your mtr_ key) when
+// The Local AI installer replaces __LOCAL_AI_BASE__ (host URL, e.g.
+// https://<host>.<tailnet>.ts.net) and __LOCAL_AI_KEY__ (your mtr_ key) when
 // it writes this file. With placeholders left in place the tools still
 // register, but return a clear "not installed" message.
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { Plugin } from "@opencode/plugin";
 
-const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
-const KEY = "__MTPLX_KEY__";   // your mtr_... API key
+const BASE = "__LOCAL_AI_BASE__"; // e.g. https://host.tailnet.ts.net
+const KEY = "__LOCAL_AI_KEY__";   // your mtr_... API key
 const VID_API = `${BASE}/video`;
 const T3D_API = `${BASE}/3d`;
 
-const VID_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-video-mlx", "out");
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const VID_OUT_DIR = path.join(DATA_DIR, "h3-video-mlx", "out");
 
-const T3D_OUT_DIR = path.join(os.homedir(), ".mtplx", "trellis-silicon", "out");
+const T3D_OUT_DIR = path.join(DATA_DIR, "trellis-silicon", "out");
 
 const T3D_POLL_MS = 10000;
 const T3D_TIMEOUT_MS = 2 * 60 * 60 * 1000; // queue + generation combined
@@ -118,7 +125,7 @@ const fetchResult = async (url, signal) => {
 };
 
 const lostTouch = (api, jobId, e) =>
-  `Lost touch with the MTPLX host while waiting for job ${jobId} ` +
+  `Lost touch with the Local AI host while waiting for job ${jobId} ` +
   `(${String(e?.message || e).slice(0, 200)}). The job keeps going there: check it ` +
   `later with GET ${api}/v1/jobs/${jobId}.`;
 
@@ -152,12 +159,12 @@ const resolveOutput = (wantPath, defaultDir, prefix, ext) => {
 // ComfyUI kit results live on the host, sealed to your key. These two tools
 // move files between this machine and the host's /comfy routes.
 const COMFY_API = `${BASE}/comfy`;
-const COMFY_OUT_DIR = path.join(os.homedir(), ".mtplx", "comfy-out");
+const COMFY_OUT_DIR = path.join(DATA_DIR, "comfy-out");
 const COMFY_HANDLE = /^(job|upload):([A-Za-z0-9-]{4,40})\/([^/\\]{1,200})$/;
 // Studio (the host's MLX media tools at /studio/mcp: speech, sound, music, text in images, video).
 // Its files work like the ComfyUI kit's: handles in, sealed results out (host STUDIO.md).
 const STUDIO_API = `${BASE}/studio`;
-const STUDIO_OUT_DIR = path.join(os.homedir(), ".mtplx", "studio-out");
+const STUDIO_OUT_DIR = path.join(DATA_DIR, "studio-out");
 const STUDIO_HANDLE = /^job:(?:st_)?([a-f0-9]{16})\/([A-Za-z0-9._-]{1,120})$/;
 const safeName = (name) =>
   path.basename(String(name)).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "file";
@@ -168,14 +175,14 @@ const comfyFetch = async (url, init = {}) =>
   });
 
 export default Plugin.define({
-  id: "mtplx.image-generation",
+  id: "local-ai.image-generation",
   async setup(ctx) {
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "generate_video",
         description:
           "Generate a short video clip (5 seconds, video + audio) with " +
-          "MiniMax H3-Video, generated on the MTPLX host over the tailnet. " +
+          "MiniMax H3-Video, generated on the Local AI host over the tailnet. " +
           "Expensive: a full render takes roughly 1.5-2.5 h (plus queue " +
           "time). The render itself is hands-free: once submitted it runs on " +
           "the host, survives session restarts via the job id, and the user " +
@@ -242,7 +249,7 @@ export default Plugin.define({
                 "home directory; ~ is expanded. If it names a directory (or " +
                 "has no .mp4 extension), the file gets a generated name inside " +
                 "it; if it ends in .mp4 it is used as the file name. " +
-                "Default: ~/.mtplx/h3-video-mlx/out/.",
+                "Default: ~/.local_ai/h3-video-mlx/out/.",
             },
           },
           required: ["prompt"],
@@ -254,8 +261,8 @@ export default Plugin.define({
             return {
               content:
                 "Video generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "__LOCAL_AI_BASE__/__LOCAL_AI_KEY__ placeholders. Run the Local AI client " +
+                "installer, or edit ~/.config/opencode/plugins/local-ai-image-generation/index.js " +
                 "and replace them with your host URL and mtr_ key.",
             };
           }
@@ -303,7 +310,7 @@ export default Plugin.define({
           } catch (e) {
             return {
               content:
-                `Could not submit the video job to the MTPLX host (${VID_API}): ` +
+                `Could not submit the video job to the Local AI host (${VID_API}): ` +
                 `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
                 "video service is running (`tailscale serve status` on the host).",
             };
@@ -394,7 +401,7 @@ export default Plugin.define({
         name: "generate_3d",
         description:
           "Turn a photo or picture of an object into a textured 3D model " +
-          "(GLB) with Microsoft TRELLIS.2-4B, generated on the MTPLX host " +
+          "(GLB) with Microsoft TRELLIS.2-4B, generated on the Local AI host " +
           "over the tailnet. Takes roughly 3-10 minutes (more at higher " +
           "resolution or if the queue is busy) and returns the path of the " +
           "saved .glb. Works best on a single object on a plain background. " +
@@ -442,7 +449,7 @@ export default Plugin.define({
                 "Optional path to store the GLB. Absolute, or relative to the " +
                 "home directory; ~ is expanded. A directory (or a path without " +
                 ".glb) gets a generated file name inside it. " +
-                "Default: ~/.mtplx/trellis-silicon/out/.",
+                "Default: ~/.local_ai/trellis-silicon/out/.",
             },
           },
           required: ["image"],
@@ -454,8 +461,8 @@ export default Plugin.define({
             return {
               content:
                 "3D generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "__LOCAL_AI_BASE__/__LOCAL_AI_KEY__ placeholders. Run the Local AI client " +
+                "installer, or edit ~/.config/opencode/plugins/local-ai-image-generation/index.js " +
                 "and replace them with your host URL and mtr_ key.",
             };
           }
@@ -496,7 +503,7 @@ export default Plugin.define({
           } catch (e) {
             return {
               content:
-                `Could not submit the 3D job to the MTPLX host (${T3D_API}): ` +
+                `Could not submit the 3D job to the Local AI host (${T3D_API}): ` +
                 `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
                 "3D service is running and set up.",
             };
@@ -581,7 +588,7 @@ export default Plugin.define({
               type: "string",
               description:
                 "Folder to save into (absolute, or relative to the home directory; ~ is " +
-                "expanded). Default ~/.mtplx/comfy-out/.",
+                "expanded). Default ~/.local_ai/comfy-out/.",
             },
           },
           additionalProperties: false,
@@ -589,7 +596,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
           const dir = want
@@ -667,7 +674,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           try {
             const file = path.resolve(
@@ -721,7 +728,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           try {
             const file = path.resolve(
@@ -770,7 +777,7 @@ export default Plugin.define({
               type: "string",
               description:
                 "Folder to save into (absolute, or relative to the home directory; ~ is " +
-                "expanded). Default ~/.mtplx/studio-out/.",
+                "expanded). Default ~/.local_ai/studio-out/.",
             },
           },
           additionalProperties: false,
@@ -778,7 +785,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
           const dir = want

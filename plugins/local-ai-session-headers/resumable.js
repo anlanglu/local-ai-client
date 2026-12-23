@@ -1,10 +1,10 @@
-// MTPLX resumable chat (opt-in), part of the mtplx-session-headers plugin.
+// Local AI resumable chat (opt-in), part of the local-ai-session-headers plugin.
 //
 // Off by default. `/resumable on` makes the host run each chat reply as a
 // "resumable job": if your connection drops (laptop asleep, network blip) the
 // reply keeps being written on the host and OpenCode reattaches to it when it
 // retries, instead of starting the reply over. Nothing about OpenCode's config
-// changes: the switch is a small state file, ~/.mtplx/client-state.json.
+// changes: the switch is a small state file, ~/.local_ai/client-state.json.
 //
 //   /resumable on | off | status   turn it on or off (off = exactly as before)
 //   /background                    "I am stepping away": the reply being
@@ -17,7 +17,7 @@
 // as an explicit cancel. A drop with neither signal gets the host's 2-minute
 // reconnect window, then the job is cancelled and its memory freed.
 //
-// While on, each primary model request carries `x-mtplx-resume: auto`; the host
+// While on, each primary model request carries `x-local-ai-resume: auto`; the host
 // derives the retry key from the session id header and the request body, so a
 // retry of the same request reattaches and the next step of the turn does not.
 // A host that does not know the header ignores it.
@@ -26,17 +26,24 @@
 // message of an error thrown by a command is shown in the conversation, so the
 // commands confirm that way (it looks like an error banner; nothing is wrong).
 //
-// The MTPLX installer replaces __MTPLX_BASE__ and __MTPLX_KEY__ when it writes
+// The Local AI installer replaces __LOCAL_AI_BASE__ and __LOCAL_AI_KEY__ when it writes
 // this file. Left in place, the commands say so and the header is not sent.
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
-const KEY = "__MTPLX_KEY__";   // your mtr_... API key
-const STATE_FILE = path.join(os.homedir(), ".mtplx", "client-state.json");
+const BASE = "__LOCAL_AI_BASE__"; // e.g. https://host.tailnet.ts.net
+const KEY = "__LOCAL_AI_KEY__";   // your mtr_... API key
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const STATE_FILE = path.join(DATA_DIR, "client-state.json");
 
-const configured = () => !BASE.includes("__MTPLX_") && !KEY.includes("__MTPLX_");
+const configured = () => !BASE.includes("__LOCAL_AI_") && !KEY.includes("__LOCAL_AI_");
 
 function readState() {
   try {
@@ -48,7 +55,7 @@ function readState() {
 
 function writeResumable(on) {
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12).
+  // temp + rename: another reader (the memory plugin, local-ai-assist) never sees it half written (H12).
   // They write this file too: it is written only if it did not change since it was read, else read
   // again, as the memory plugin's updateFile does (plausible list: a save between could be lost).
   for (let i = 0; i < 8; i++) {
@@ -93,14 +100,14 @@ async function control(action, session) {
 }
 
 const say = (text) => {
-  throw new Error("[mtplx] " + text);
+  throw new Error("[local-ai] " + text);
 };
 
 export async function setupResumable(ctx, providerIDs) {
   // 1. Ask the host for a resumable job on every primary chat request.
   const header = (event) => {
     if (event.kind === "primary" && configured() && isOn()) {
-      event.headers["x-mtplx-resume"] = "auto";
+      event.headers["x-local-ai-resume"] = "auto";
     }
   };
   for (const providerID of providerIDs) {
@@ -135,7 +142,7 @@ export async function setupResumable(ctx, providerIDs) {
       execute: async ({ prompt }) => {
         const arg = String(prompt?.text ?? "").trim().toLowerCase();
         if (!configured()) {
-          say("resumable chat is not set up: run the MTPLX client installer again (it fills in this host's address and your key).");
+          say("resumable chat is not set up: run the Local AI client installer again (it fills in this host's address and your key).");
         }
         if (arg === "on") {
           writeResumable(true);
@@ -158,7 +165,7 @@ export async function setupResumable(ctx, providerIDs) {
       name: "background",
       description: "let the reply being written finish on the host while you are away",
       execute: async ({ sessionID }) => {
-        if (!configured()) say("not set up: run the MTPLX client installer again.");
+        if (!configured()) say("not set up: run the Local AI client installer again.");
         if (!isOn()) say("turn resumable chat on first with /resumable on.");
         let jobs;
         try {

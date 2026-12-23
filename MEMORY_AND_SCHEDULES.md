@@ -11,16 +11,16 @@ Everything here is off until you turn it on. If you never touch it, nothing chan
 | Level | You need | Memory | Schedules | Chats |
 |---|---|---|---|---|
 | **None** (default) | nothing | none | none | each device keeps its own |
-| **Laptop only** | the client installer (memory); `mtplx-homebase-install.sh --laptop` for schedules (Mac only) | files on your computer; the chat page keeps its own in the browser | run while your Mac is awake | each device keeps its own |
-| **Home base** | one always-on Mac, Linux computer or Windows PC of yours, on your own Tailscale, set up with `mtplx-homebase-install.sh` (Mac, Linux) or `mtplx-homebase-install.ps1` (Windows) | on that computer | run at any hour | the same on every device |
+| **Laptop only** | the client installer (memory); `local-ai-homebase-install.sh --laptop` for schedules (Mac only) | files on your computer; the chat page keeps its own in the browser | run while your Mac is awake | each device keeps its own |
+| **Home base** | one always-on Mac, Linux computer or Windows PC of yours, on your own Tailscale, set up with `local-ai-homebase-install.sh` (Mac, Linux) or `local-ai-homebase-install.ps1` (Windows) | on that computer | run at any hour | the same on every device |
 
 Two separate installers:
 
-- **The client installer** (`mtplx-client-install.sh` / `.ps1`) goes on every computer you
+- **The client installer** (`local-ai-client-install.sh` / `.ps1`) goes on every computer you
   use the host from. All it adds for memory is the OpenCode memory plugin, which does
   nothing until you type `/memory on`. It installs no server and no background jobs.
-- **The home base installer** (`mtplx-homebase-install.sh` for a Mac or Linux,
-  `mtplx-homebase-install.ps1` for Windows) goes on the one computer you want as your home base,
+- **The home base installer** (`local-ai-homebase-install.sh` for a Mac or Linux,
+  `local-ai-homebase-install.ps1` for Windows) goes on the one computer you want as your home base,
   and nowhere else.
 
 Moving up keeps everything: when a browser connects to a home base, the chat page adds that
@@ -48,8 +48,8 @@ Your memory is plain text you can edit:
 
 | File | What it is |
 |---|---|
-| `~/.mtplx/memory/profile.md` | who you are, how you like answers (1,600 characters at most) |
-| `~/.mtplx/memory/notes/<name>.md` | one note per project: `# Title`, a blank line, then short facts |
+| `~/.local_ai/memory/profile.md` | who you are, how you like answers (1,600 characters at most) |
+| `~/.local_ai/memory/notes/<name>.md` | one note per project: `# Title`, a blank line, then short facts |
 
 (On a home base shared with someone else, these files are sealed: edit memory in the chat page
 instead. See "Sharing your home base".)
@@ -78,19 +78,19 @@ shares it.
 ## Schedules
 
 With a home base, add schedules in the chat page: ask in a chat with **Tools** on ("every weekday
-at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `mtplx-assist` on the home
-base itself (on Windows, in PowerShell: `python ~\.mtplx\bin\mtplx-assist schedule list`).
-Without one, on a Mac, run `mtplx-homebase-install.sh --laptop` first: it installs
-`mtplx-assist` but starts no home base. On Windows and Linux, schedules need a home base. If a Mac
-with laptop schedules later uses a home base (`mtplx-assist home use <address>`), its schedules
+at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `local-ai-assist` on the home
+base itself (on Windows, in PowerShell: `python ~\.local_ai\bin\local-ai-assist schedule list`).
+Without one, on a Mac, run `local-ai-homebase-install.sh --laptop` first: it installs
+`local-ai-assist` but starts no home base. On Windows and Linux, schedules need a home base. If a Mac
+with laptop schedules later uses a home base (`local-ai-assist home use <address>`), its schedules
 move to the home base and stop running on the Mac.
 
 ```sh
-~/.mtplx/bin/mtplx-assist schedule add "weekdays 08:00" "Summarise this week's news about home batteries"
-~/.mtplx/bin/mtplx-assist schedule list
-~/.mtplx/bin/mtplx-assist schedule run <id>       # run it now
-~/.mtplx/bin/mtplx-assist schedule results
-~/.mtplx/bin/mtplx-assist schedule remove <id>
+~/.local_ai/bin/local-ai-assist schedule add "weekdays 08:00" "Summarise this week's news about home batteries"
+~/.local_ai/bin/local-ai-assist schedule list
+~/.local_ai/bin/local-ai-assist schedule run <id>       # run it now
+~/.local_ai/bin/local-ai-assist schedule results
+~/.local_ai/bin/local-ai-assist schedule remove <id>
 ```
 
 | When | Means |
@@ -118,15 +118,15 @@ You need one computer that stays on, logged in to Tailscale on your own tailnet.
 devices must be on that tailnet too, unless you make the home base public (below). OpenCode
 doesn't have to be installed on it.
 
-1. Download `mtplx-homebase-install.sh` (from the same release as the client installer)
+1. Download `local-ai-homebase-install.sh` (from the same release as the client installer)
    and run it on that Mac (Linux and Windows: see their sections below):
    ```sh
-   chmod +x mtplx-homebase-install.sh
-   ./mtplx-homebase-install.sh
+   chmod +x local-ai-homebase-install.sh
+   ./local-ai-homebase-install.sh
    ```
    It:
    - asks for your key once, unless the client installer already ran on this Mac;
-   - installs `~/.mtplx/bin/mtplx-assist` and starts the home base, which listens on
+   - installs `~/.local_ai/bin/local-ai-assist` and starts the home base, which listens on
      127.0.0.1 only;
    - offers to run `tailscale serve`, which makes the home base reachable from your own
      tailnet only. It never changes a serve setup that is already there;
@@ -144,11 +144,11 @@ doesn't have to be installed on it.
      restart OpenCode;
    - OpenCode on the home base Mac itself: just `/memory on`. It reads the same files.
 
-Re-run the installer any time to update `mtplx-assist`; your data stays.
+Re-run the installer any time to update `local-ai-assist`; your data stays.
 
 ### A Linux computer as your home base
 
-The Mac installer, `mtplx-homebase-install.sh`, also runs on Linux with systemd (tested on
+The Mac installer, `local-ai-homebase-install.sh`, also runs on Linux with systemd (tested on
 Ubuntu 26.04 LTS). Run it in a terminal the same way; it takes the same options except
 `--laptop`. What is different on Linux:
 
@@ -156,8 +156,8 @@ Ubuntu 26.04 LTS). Run it in a terminal the same way; it takes the same options 
   sharing it uses the system's own `cryptography` package when there is one (Ubuntu ships
   `python3-cryptography`); otherwise it tries pip, and if that is missing too it says which
   package to install.
-- **Starting it.** A systemd user service, `mtplx-homebase`, keeps it running
-  (`systemctl --user status mtplx-homebase`). Its log is `~/.mtplx/logs/homebase.log`.
+- **Starting it.** A systemd user service, `local-ai-homebase`, keeps it running
+  (`systemctl --user status local-ai-homebase`). Its log is `~/.local_ai/logs/homebase.log`.
 - **After a restart** it starts before anyone logs in, if systemd's "linger" is on for your
   account. The installer turns it on, which may ask for your password
   (`sudo loginctl enable-linger $USER`); without it, the home base starts once you log in.
@@ -171,7 +171,7 @@ Ubuntu 26.04 LTS). Run it in a terminal the same way; it takes the same options 
   `HandleLidSwitchExternalPower=ignore`, then `sudo systemctl kill -s HUP systemd-logind`
   (logind rereads it; no restart, no logout). On battery it still suspends. Starting again
   after a power cut is a BIOS/UEFI setting.
-- **Privacy.** `~/.mtplx` is limited to your account. Linux can encrypt the disk (LUKS) only
+- **Privacy.** `~/.local_ai` is limited to your account. Linux can encrypt the disk (LUKS) only
   when it is installed; the installer says whether yours is.
 - **No downloads needed.** A fresh Ubuntu has no `curl`; the installer doesn't need it.
 - **Schedules only in the home base.** There is no `--laptop` level on Linux.
@@ -180,11 +180,11 @@ Ubuntu 26.04 LTS). Run it in a terminal the same way; it takes the same options 
 
 ### A Windows PC as your home base
 
-The same home base runs on Windows 10 or 11. Download `mtplx-homebase-install.ps1` from the
+The same home base runs on Windows 10 or 11. Download `local-ai-homebase-install.ps1` from the
 same release, open PowerShell (no need for "Run as administrator") and run:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\mtplx-homebase-install.ps1
+powershell -ExecutionPolicy Bypass -File .\local-ai-homebase-install.ps1
 ```
 
 It asks the same questions as the Mac version, and takes `-Public`, `-Private`, `-NoServe`,
@@ -192,7 +192,7 @@ It asks the same questions as the Mac version, and takes `-Public`, `-Private`, 
 
 - **Python.** Windows has no Python of its own, so the installer installs Python 3.12 for
   your account (with winget, or from python.org) if it finds no Python 3.9 or later.
-- **Starting it.** A Task Scheduler task in your account, "MTPLX home base", starts it when
+- **Starting it.** A Task Scheduler task in your account, "Local AI home base", starts it when
   you log in and keeps it running, with no window. If a work or school policy forbids
   new tasks, it uses your Startup folder instead.
 - **After a restart** it starts once you log in, as on a Mac. Windows Update restarts PCs on
@@ -202,14 +202,14 @@ It asks the same questions as the Mac version, and takes `-Public`, `-Private`, 
   set Settings → System → Power → Screen and sleep → "When plugged in, put my device to
   sleep after" to Never, or run `powercfg /change standby-timeout-ac 0`. To start again
   after a power cut, look for "Restore on AC power loss" in the PC's BIOS/UEFI settings.
-- **Privacy.** `%USERPROFILE%\.mtplx` is limited to your account. Turn on Device encryption
+- **Privacy.** `%USERPROFILE%\.local_ai` is limited to your account. Turn on Device encryption
   or BitLocker, the Windows version of FileVault; the installer says whether it is on.
-- **Its log** is `%USERPROFILE%\.mtplx\logs\homebase.log`.
+- **Its log** is `%USERPROFILE%\.local_ai\logs\homebase.log`.
 - **Schedules only in the home base.** There is no `--laptop` level on Windows.
 
 ### Without Tailscale on your phone (public home base)
 
-`./mtplx-homebase-install.sh --public` (Windows: `-Public`) also puts the home base on the internet (Tailscale
+`./local-ai-homebase-install.sh --public` (Windows: `-Public`) also puts the home base on the internet (Tailscale
 Funnel), at the same address, so your phone and other devices reach it without Tailscale.
 `--private` makes it tailnet-only again. What protects it then:
 
@@ -275,7 +275,7 @@ it a **quiet check** instead, and a run that finds nothing stays out of the chat
 - Turn it on with **Only Post When It Finds Something**, in the add form or under any schedule in
   Settings. In a chat with Tools on, ask for "check … every 15 minutes and only tell me if …": the
   model suggests it as a quiet check ("only posted when it finds something"). From a terminal:
-  `mtplx-assist schedule add "every 15m" "…" --tools --quiet`.
+  `local-ai-assist schedule add "every 15m" "…" --tools --quiet`.
 - Files carry on even though a quiet run isn't in the chat. Whatever starts work in that chat (your
   next message with Tools, another schedule there such as a daily summary, an Everything request
   filed there, and the check itself) starts from the chat's newest agent reply, with the newest
@@ -337,7 +337,7 @@ service (Apple, Google or Mozilla). The home base encrypts it for your device, s
 can't read it.
 
 The home base installer adds what this needs: Python's `cryptography` package, from PyPI,
-in `~/.mtplx/pylib`. A home base set up before 2026-12-10 needs the installer run again. If
+in `~/.local_ai/pylib`. A home base set up before 2026-12-10 needs the installer run again. If
 the download fails, notifications stay off; everything else works.
 
 Live chats never pass through the home base: they go straight to the shared host and
@@ -352,12 +352,12 @@ chats were removed from this browser."). With a home base, opening such a chat b
 pictures back, and changing it on that device never takes them off the home base. Without
 one, those pictures are gone from that browser.
 
-To remove it: `./mtplx-homebase-install.sh --uninstall` (Windows: `-Uninstall`). This:
+To remove it: `./local-ai-homebase-install.sh --uninstall` (Windows: `-Uninstall`). This:
 - stops the home base and its schedule jobs (on Windows, its Task Scheduler task);
-- removes `mtplx-assist`, `~/.mtplx/pylib` and the copy of your key;
+- removes `local-ai-assist`, `~/.local_ai/pylib` and the copy of your key;
 - turns off the `tailscale serve` setting it added (and Funnel, if it was on).
 
-Your memory, chats and schedules stay in `~/.mtplx`.
+Your memory, chats and schedules stay in `~/.local_ai`.
 
 ## A browser for the agent (bookings)
 
@@ -467,15 +467,15 @@ First, chat page → Settings → **Home Base** → **Everything** → turn on *
 
 1. In Claude: Settings → Connectors → **Add custom connector**. Paste the address the chat page shows
    (`https://<your home base>.ts.net/everything/mcp`) and add it.
-2. Press **Connect**. Your home base opens its own sign-in page, which names the app; type your mtplx
+2. Press **Connect**. Your home base opens its own sign-in page, which names the app; type your Local AI
    key (the one you use in the chat page) and press Connect. Claude gets a token that opens
    Everything and nothing else; it never sees your key.
 3. Your home base has to be public (Funnel) for this, because claude.ai calls it from the internet.
 
-This one connector does everything the mtplx host connector (`…/tasks/mcp`) did, and more: you can
+This one connector does everything the Local AI host connector (`…/tasks/mcp`) did, and more: you can
 remove that one. The host connector stays for people without a home base.
 
-**OpenCode** already holds your mtplx key (it is how it reaches the host), and Everything takes that
+**OpenCode** already holds your Local AI key (it is how it reaches the host), and Everything takes that
 key too, so there is no new key to make. In `~/.config/opencode/opencode.jsonc`, add this next to
 the `comfyui` entry the installer put under `mcp` → `servers`, then restart OpenCode:
 
@@ -489,7 +489,7 @@ the `comfyui` entry the installer put under `mcp` → `servers`, then restart Op
 ```
 
 On the home base computer itself, `http://127.0.0.1:8765/everything/mcp` works too. Replacing your
-mtplx key updates it there by itself; on your other computers, put the new key in this entry too.
+Local AI key updates it there by itself; on your other computers, put the new key in this entry too.
 
 **Claude Code, Codex and others:**
 
@@ -525,14 +525,14 @@ Good to know:
   and carry on from it. If you'd rather keep something out of a topic chat, ask the agent to send it
   with `chat: "Everything"`.
 - The key (`mte_…`) opens only this, and the home base keeps only a fingerprint of it. **Make a New
-  Key** stops the old one. Your own mtplx key opens Everything too: it already opens everything
+  Key** stops the old one. Your own Local AI key opens Everything too: it already opens everything
   on your home base, so that adds nothing new. Apps that signed in are listed under the switch, each with **Sign Out**;
   their tokens last a day and renew themselves for up to 90 days of disuse. Turning the switch off
-  refuses every agent and app at once. Replacing your mtplx key clears the key and every sign-in.
+  refuses every agent and app at once. Replacing your Local AI key clears the key and every sign-in.
 - Agents reach your home base the way your phone does: on your tailnet, or from anywhere if your
   home base is public (Funnel). claude.ai needs it public. If the home base computer is off or
   asleep, Everything can't answer.
-- Requests run under your mtplx key in the shared host's queue, two at a time; a third waits.
+- Requests run under your Local AI key in the shared host's queue, two at a time; a third waits.
 
 ## OpenCode from the chat page
 
@@ -567,8 +567,8 @@ Good to know:
 - Nothing new goes on the internet. The page talks only to your home base, with your key, and
   your home base talks to OpenCode on the same computer (OpenCode's background service, through
   the address and password it keeps in `~/.local/state/opencode/service.json`).
-- With it on, anyone with your mtplx key can drive OpenCode, which can run commands on your home
-  base computer. It is off until you turn it on, and replacing your mtplx key turns it off.
+- With it on, anyone with your Local AI key can drive OpenCode, which can run commands on your home
+  base computer. It is off until you turn it on, and replacing your Local AI key turns it off.
 - Sessions stay in OpenCode: the chat page saves nothing. The list shows your newest 60 sessions
   (not archived ones, or the sub-sessions OpenCode's agents start); delete some and older ones
   move up. A session opens on its newest 80 messages; **Show Earlier Messages** loads the ones
@@ -589,7 +589,7 @@ connected to your home base. What happens:
 - The browser makes a new key and shows it once; save it.
 - Your home base learns the new key first (it accepts both while the swap happens), then
   switches to it once the host has, and **updates OpenCode on that computer too**: the key in
-  the OpenCode config and in the MTPLX plugins. It switches only when the host confirms the new
+  the OpenCode config and in the Local AI plugins. It switches only when the host confirms the new
   key replaced the key saved on that computer. If the page goes away halfway, or the home base
   is asleep or offline, it finishes by itself once it can reach the host; a swap the host never
   made is dropped after an hour.
@@ -613,14 +613,14 @@ connected to your home base. What happens:
 ## Sharing your home base with someone
 
 One home base can hold two or more people's things, kept apart: for example you and someone you
-live with, each with your own mtplx key. Each of you sees only your own memory, chats, schedules,
+live with, each with your own Local AI key. Each of you sees only your own memory, chats, schedules,
 Everything and notification devices. OpenCode control and the browser stay with whoever set the
 home base up (its owner), because both run as the owner's account on that computer, with the
 owner's sign-ins.
 
 1. The owner: chat page → Settings → **Home Base** → **People** → type the person's name → **Make an
    Invite**. Send them the code it shows. It works once, within 24 hours. On the home base itself,
-   `mtplx-assist home invite Robin` does the same.
+   `local-ai-assist home invite Robin` does the same.
 2. The other person, on their own device: open the chat page, sign in with **their own** key, go to
    Settings → **Home Base**, enter the home base's address and press **Connect**. The page says the
    home base doesn't know their key yet and asks for the invite code. They enter it and press **Join**.
@@ -633,7 +633,7 @@ connects one.
 
 **Sealed with each person's key.** Once a second person joins, everyone's files on the home base,
 the owner's included, are encrypted with a data key of their own. That data key is stored wrapped
-by a key made from that person's mtplx key, and each file is bound to its place, so it can't be
+by a key made from that person's Local AI key, and each file is bound to its place, so it can't be
 opened as someone else's. Note names are sealed too. The owner's existing files are sealed at that
 moment, and OpenCode's memory plugin on the home base computer switches to asking the home base, so
 it keeps working.
@@ -644,7 +644,7 @@ What this does and doesn't protect:
   things. Every request works for one person only.
 - On disk, nothing is readable without going through the home base: another program, a search of
   the drive or a copied folder finds only sealed data.
-- The home base keeps each person's mtplx key, because it runs their schedules and Everything
+- The home base keeps each person's Local AI key, because it runs their schedules and Everything
   requests on the host as them while they're away. So whoever controls the home base computer's
   account (its owner) could, with effort, dig out a key and open that person's files. Share a home
   base only with someone who trusts its owner with that.
@@ -653,7 +653,7 @@ What this does and doesn't protect:
 re-wraps that person's data key for the new key, and clears the old key's Everything key, sign-ins
 and notification devices.
 
-**Removing someone:** the owner presses **Remove** next to their name (or runs `mtplx-assist home
+**Removing someone:** the owner presses **Remove** next to their name (or runs `local-ai-assist home
 remove <id>`; `home people` lists the ids). Their place and every file of theirs are deleted for good.
 
 Notes:
@@ -664,7 +664,7 @@ Notes:
 - Memory files on a shared home base are sealed, so edit them in the chat page (Settings → Memory),
   not by hand.
 - If you set up the home base again with a different key without replacing it from the chat page,
-  put the previous key in `~/.mtplx/homebase.key` first: the sealed files only open with a key
+  put the previous key in `~/.local_ai/homebase.key` first: the sealed files only open with a key
   saved there. The setup refuses to go on otherwise, and says so.
 
 ## Who can see what
@@ -692,27 +692,27 @@ see "A Windows PC as your home base" above.
 
 ## For maintainers
 
-- `plugins/mtplx-memory/index.js` is the OpenCode plugin. The client installers (`.sh`
+- `plugins/local-ai-memory/index.js` is the OpenCode plugin. The client installers (`.sh`
   and `.ps1`) carry a copy of it.
-- `mtplx-assist.py` is the schedules runner and the home base server (Python 3.9 or later,
-  standard library, except for notifications: `cryptography` from `~/.mtplx/pylib`, or
-  `MTPLX_PYLIB`). Only the home base installers (`mtplx-homebase-install.sh` and `.ps1`)
+- `local-ai-assist.py` is the schedules runner and the home base server (Python 3.9 or later,
+  standard library, except for notifications: `cryptography` from `~/.local_ai/pylib`, or
+  `LOCAL_AI_PYLIB`). Only the home base installers (`local-ai-homebase-install.sh` and `.ps1`)
   carry a copy of it, so people who just use the host never get it. The `.ps1` keeps its
   UTF-8 BOM (Windows PowerShell 5.1 reads a file without one in the old code page).
 - After editing either one, run `python3 embed.py`.
-- `python3 mtplx-assist.py selftest` runs 347 offline checks: a fake host, a fake push
-  service, a temporary `~/.mtplx`, the real home base server on a spare port, a stand-in
+- `python3 local-ai-assist.py selftest` runs 347 offline checks: a fake host, a fake push
+  service, a temporary `~/.local_ai`, the real home base server on a spare port, a stand-in
   for Playwright MCP behind the real browser guard, and the Windows-only rules that are plain
-  functions. Without the `cryptography` package (set `MTPLX_PYLIB` to a folder that has it),
+  functions. Without the `cryptography` package (set `LOCAL_AI_PYLIB` to a folder that has it),
   it skips the notification and sharing checks and runs 281.
-- Sharing (search "people (a shared home base)" in `mtplx-assist.py`): every request and
+- Sharing (search "people (a shared home base)" in `local-ai-assist.py`): every request and
   background job works for one person (`me()`, set with `as_person`; a thread started with
   `spawn` keeps it). A thread that names no person while the home base serves stops with an
   error instead of using the owner's files. A person's files go through `pread_*`/`pwrite`, which
   seal them once the home base is shared.
-- The browser (search "the browser (home base)" in `mtplx-assist.py`): Playwright MCP
+- The browser (search "the browser (home base)" in `local-ai-assist.py`): Playwright MCP
   (`PLAYWRIGHT_MCP`, pinned) runs as a child over stdio with `--no-webmcp` (pages cannot add
-  tools), a profile in `~/.mtplx/browser/profile` and its outlines in `browser/out`. The home
+  tools), a profile in `~/.local_ai/browser/profile` and its outlines in `browser/out`. The home
   base serves `/browser/mcp` (streamable HTTP, JSON replies) opened with the browser key (its
   SHA-256 is in `homebase.json` `browser.key`). `Browser.call` is the guard: only
   `BROWSER_TOOLS` (no evaluate, run code, uploads, network or console tools, no file names);
@@ -724,9 +724,9 @@ see "A Windows PC as your home base" above.
   first, one click per OK, within 10 minutes. Replies lose Playwright's code echo and links to
   files the agent cannot open. A clean stop (SIGTERM from launchd) closes Chrome; a stale child
   from an earlier run is stopped by `browser/child.pid`.
-- Everything (search "Everything (home base)" in `mtplx-assist.py`): `Asks` runs each request in a
+- Everything (search "Everything (home base)" in `local-ai-assist.py`): `Asks` runs each request in a
   thread, two at a time and one at a time per chat, and keeps the last 200 for 48 hours in
-  `~/.mtplx/everything/asks.json`. `desk_route` is the filing step (a chat job with `ROUTE_RULES`
+  `~/.local_ai/everything/asks.json`. `desk_route` is the filing step (a chat job with `ROUTE_RULES`
   and a `chat_card` per chat); `answer_in` runs it the way the chat page would (`agent_task_text`
   and `plain_messages` follow `chat.js`'s `agentTask` and `buildMessages`: change them together);
   `mem_apply` applies memory tags as `memApply` does. The chat is `chats/everything.json`; the home
@@ -739,7 +739,7 @@ see "A Windows PC as your home base" above.
   alongside the owner's, until `rekey_confirm` sees the host accept it and confirm it replaced
   the owner's key as saved here (`GET /v1/key?prev=<sha256 of the old key>`; `owner_key()` finds
   the saved key whose home code is the owner's, and `rekey_start` refuses without one). Then
-  every copy of the old key in the OpenCode config and `plugins/mtplx-*/*.js` is replaced (text
+  every copy of the old key in the OpenCode config and `plugins/local-ai-*/*.js` is replaced (text
   replacement: comments and modes kept), `homebase.key` is written if it existed (or nothing
   else held the key), and the old code goes into `prev_owners` (last 3): it is answered "replaced"
   (401, `replaced: true`) and not counted as a wrong try. The scheduler retries every minute;
@@ -758,14 +758,14 @@ see "A Windows PC as your home base" above.
   cannot always be pictured, so `take` opens `about:blank` first and `view` answers `nopic`
   rather than failing. Nothing typed is logged.
 - The host lets a key's connection reach a tailnet address only if it is that key's own home
-  base: `home_base_proof` in `mtplx-host/mtplx_connect.py` asks `/api/info` with the key's home
+  base: `home_base_proof` in `local-ai-host/local_ai_connect.py` asks `/api/info` with the key's home
   base code, and only names that passed are allowed (tailnet addresses only, never loopback or
   the LAN).
 - Tested on 2026-12-10 with the real qwen4 through the guard: an OpenTable search (Friday, 7 PM,
   2 people, San Francisco: three real restaurants with their times, 1m 4s, 16 tool calls), and the
   OK on a stand-in booking page (stopped, approved, clicked once). Not tried on purpose: a real
   booking. Not yet tried: signing in to a site, the other sites, Windows.
-- Windows code in `mtplx-assist.py` (search `WINDOWS`): file locks with `msvcrt.locking`
+- Windows code in `local-ai-assist.py` (search `WINDOWS`): file locks with `msvcrt.locking`
   instead of `flock`; data files read with `FILE_SHARE_DELETE` (`read_text`) and saved with
   a POSIX-semantics rename (`win_rename_over`), so a save never waits for readers, with
   `os.replace` retried as the fallback (without this, busy readers starved saves); the Task
@@ -792,14 +792,14 @@ see "A Windows PC as your home base" above.
   says `"merged": true` and the page fetches the merged copy. A copy that had them and
   removed them keeps them removed.
 - Notifications are Web Push: RFC 8291 encryption (checked against the RFC's own example)
-  and VAPID (RFC 8292). The signing key is `~/.mtplx/vapid.json` (600) and devices are in
-  `~/.mtplx/push.json`; the home base sends only to Apple's, Google's, Mozilla's and
+  and VAPID (RFC 8292). The signing key is `~/.local_ai/vapid.json` (600) and devices are in
+  `~/.local_ai/push.json`; the home base sends only to Apple's, Google's, Mozilla's and
   Microsoft's push services. A device its browser dropped (404/410) is forgotten. The chat
   page side is `timeshare-website/chat.js` (search "notifications") and `chat-sw.js`.
 - Test the home base installer without touching launchd or Tailscale:
-  `HOME=<scratch> MTPLX_NO_LAUNCHD=1 ./mtplx-homebase-install.sh --no-serve`.
+  `HOME=<scratch> LOCAL_AI_NO_LAUNCHD=1 ./local-ai-homebase-install.sh --no-serve`.
 - Devices open the home base with `SHA-256("mtplx-home:" + key)` (`home_token` in
-  `mtplx-assist.py`, `homeToken` in the plugin, `S.homeToken` in `chat.js`), never the plain
+  `local-ai-assist.py`, `homeToken` in the plugin, `S.homeToken` in `chat.js`), never the plain
   SHA-256 of the key: the host stores that in `router-keys.json`. A home base set up before
   2026-12-09's update switches itself over when it starts; an out-of-date page or plugin
   gets "update needed" and is not counted as a wrong try.
@@ -808,7 +808,7 @@ see "A Windows PC as your home base" above.
   load the profile.
 - Note format, size limits, the matching rule (words of 3+ letters and CJK character
   pairs; a title word counts three times) and the save rule (a fact already saved as a
-  `- fact` line is skipped) are the same in the plugin, `mtplx-assist.py` and the chat page
+  `- fact` line is skipped) are the same in the plugin, `local-ai-assist.py` and the chat page
   (`timeshare-website/chat.js`). Change all three together.
 - The chat page has no tool calls in plain chat, so its model saves by ending a reply with
   `<remember>fact</remember>` (or `note="…"`) or `<forget>words</forget>`. The page hides
@@ -839,7 +839,7 @@ see "A Windows PC as your home base" above.
 - **A full note is tidied, then the save goes in** (owner, 2026-12-18: "auto clean up and compaction,
   instead of just hard failure"). The home base (`mem_tidy`, for `/api/memory/save` and Everything)
   asks a model on the host (the chat's model, else the default; a streamed chat with
-  `x-mtplx-resume`, so it isn't background work) to rewrite the note's lines shorter: keep what is
+  `x-local-ai-resume`, so it isn't background work) to rewrite the note's lines shorter: keep what is
   still true, keep only the newest of repeated lists, drop what the new fact makes out of date, add
   nothing, at most 60% of the limit. Only `- ` lines are kept; empty, too long (asked once more for
   half), a secret, or not shorter fails. The model call runs outside the memory lock; if the note
@@ -864,7 +864,7 @@ see "A Windows PC as your home base" above.
     says every line left out is kept. The full-note tidy above uses the same prompt.
   - **History:** every line a tidy takes out goes, word for word, into that note's history, under
     `## Moved out on <time>`, oldest first, newest 30,000 characters kept (`history_*`; home base
-    `~/.mtplx/memory/history/<slug>.md`, sealed under a hashed `h_…` name on a shared home base;
+    `~/.local_ai/memory/history/<slug>.md`, sealed under a hashed `h_…` name on a shared home base;
     browser-only memory in the same localStorage object, `history`). The profile's history is
     `_profile`. A forget removes matching history lines too; deleting a note deletes its history;
     Undo of a tidied save removes that tidy's section (`DELETE /api/memory/history/<slug>?at=`).

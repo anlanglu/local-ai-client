@@ -1,4 +1,4 @@
-// MTPLX memory (opt-in): things you ask the agent to remember, kept on YOUR machine.
+// Local AI memory (opt-in): things you ask the agent to remember, kept on YOUR machine.
 //
 // Off by default. `/memory on` (then restart OpenCode) gives the agent four tools:
 //
@@ -11,10 +11,10 @@
 //   memory_forget   remove a fact or a whole note
 //   memory_history  the lines a tidy took out of a note, word for word (memory_search covers them too)
 //
-// Where memory lives: plain files you can edit by hand, ~/.mtplx/memory/profile.md and
-// ~/.mtplx/memory/notes/<name>.md on this computer, or on your home base after
-// `/memory home https://<machine>.<tailnet>.ts.net` (saved in ~/.mtplx/client-state.json).
-// A home base is set up separately, with mtplx-homebase-install.sh on an always-on Mac;
+// Where memory lives: plain files you can edit by hand, ~/.local_ai/memory/profile.md and
+// ~/.local_ai/memory/notes/<name>.md on this computer, or on your home base after
+// `/memory home https://<machine>.<tailnet>.ts.net` (saved in ~/.local_ai/client-state.json).
+// A home base is set up separately, with local-ai-homebase-install.sh on an always-on Mac;
 // this plugin only talks to it. The shared host never stores memory: a note reaches it
 // only inside a chat, like anything you type, and it is gone when the request ends.
 //
@@ -24,21 +24,28 @@
 //
 // The home base is asked with a code made from your key (SHA-256 of "mtplx-home:" + key),
 // never the key itself, so your key still goes only to the shared host. It is not the plain
-// hash of the key, because the host stores that, and a home base may be on the internet. The MTPLX installer fills in KEY below
+// hash of the key, because the host stores that, and a home base may be on the internet. The Local AI installer fills in KEY below
 // (it is only needed for a home base; memory on this computer works without it).
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { Plugin } from "@opencode/plugin";
 
-const KEY = "__MTPLX_KEY__"; // your mtr_... key (only its hash leaves this computer)
-const STATE_FILE = path.join(os.homedir(), ".mtplx", "client-state.json");
-const MEM_DIR = path.join(os.homedir(), ".mtplx", "memory");
+const KEY = "__LOCAL_AI_KEY__"; // your mtr_... key (only its hash leaves this computer)
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const STATE_FILE = path.join(DATA_DIR, "client-state.json");
+const MEM_DIR = path.join(DATA_DIR, "memory");
 const NOTES_DIR = path.join(MEM_DIR, "notes");
 const PROFILE_FILE = path.join(MEM_DIR, "profile.md");
-// A note's history: the lines the home base tidied out of it, word for word and dated (mtplx-assist.py history_*).
+// A note's history: the lines the home base tidied out of it, word for word and dated (local-ai-assist.py history_*).
 // Read with memory_history; memory_search also shows its lines that match. Memory on this computer has no model to
 // tidy with (the agent tidies a full note itself), so it only reads a history someone left in HISTORY_DIR.
 const HISTORY_DIR = path.join(MEM_DIR, "history");
@@ -70,13 +77,13 @@ const homeBase = () => {
   return /^https?:\/\/[^\s/]+$/i.test(u) ? u : "";
 };
 const homeToken = () => createHash("sha256").update("mtplx-home:" + KEY).digest("hex");
-const keySet = () => !KEY.includes("__MTPLX_");
+const keySet = () => !KEY.includes("__LOCAL_AI_");
 
 // ------------------------------------------------------------------ note format
 // A note file: "# Title" on the first line, a blank line, then short facts ("- ...").
-// The same format is used by the home base (mtplx-assist.py) and the chat page.
+// The same format is used by the home base (local-ai-assist.py) and the chat page.
 
-// "con", "nul", ... name devices on Windows, not files: the same rule as mtplx-assist.py (audit H13)
+// "con", "nul", ... name devices on Windows, not files: the same rule as local-ai-assist.py (audit H13)
 const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
 function slugify(title) {
   let s = String(title || "")
@@ -297,7 +304,7 @@ const local = {
 // ------------------------------------------------------------------ home base store
 
 async function hb(method, route, body) {
-  if (!keySet()) throw new Error("the MTPLX installer has not filled in your key: run it again");
+  if (!keySet()) throw new Error("the Local AI installer has not filled in your key: run it again");
   const res = await fetch(homeBase() + route, {
     method,
     headers: { Authorization: `Bearer ${homeToken()}`, "Content-Type": "application/json" },
@@ -307,7 +314,7 @@ async function hb(method, route, body) {
   if (res.status === 429) throw new Error("the home base locked out this computer for 15 minutes after wrong keys");
   if (res.status === 401 || res.status === 403) {
     const why = await res.json().catch(() => ({}));
-    throw new Error(why?.update ? "the MTPLX plugin is out of date: run the client installer with --update"
+    throw new Error(why?.update ? "the Local AI plugin is out of date: run the client installer with --update"
                                 : "the home base did not accept this key");
   }
   if (!res.ok) throw new Error(`the home base answered HTTP ${res.status}`);
@@ -321,7 +328,7 @@ const remote = {
   history: (slug) => hb("GET", `/api/memory/history/${encodeURIComponent(slug)}`).then((v) => v.text || "", () => ""),
 };
 const store = () => (homeBase() ? remote : local);
-const where = () => (homeBase() ? `your home base (${homeBase()})` : "~/.mtplx/memory on this computer");
+const where = () => (homeBase() ? `your home base (${homeBase()})` : "~/.local_ai/memory on this computer");
 
 async function guarded(fn) {
   try {
@@ -338,7 +345,7 @@ async function guarded(fn) {
 
 const say = (text) => {
   // OpenCode 2.4 shows a command's thrown message in the conversation (error-styled)
-  throw new Error("[mtplx] " + text);
+  throw new Error("[local-ai] " + text);
 };
 
 // /memory home <address> | off: use a home base from this computer (any OS), or stop.
@@ -347,16 +354,16 @@ async function homeCommand(arg) {
   if (!url) {
     say(
       homeBase()
-        ? `this computer uses your home base at ${homeBase()}. /memory home off goes back to ~/.mtplx/memory on this computer.`
-        : "memory is in ~/.mtplx/memory on this computer. To use your home base instead: /memory home https://<computer>.<tailnet>.ts.net"
+        ? `this computer uses your home base at ${homeBase()}. /memory home off goes back to ~/.local_ai/memory on this computer.`
+        : "memory is in ~/.local_ai/memory on this computer. To use your home base instead: /memory home https://<computer>.<tailnet>.ts.net"
     );
   }
   if (/^(off|none)$/i.test(url)) {
     writeState({ homeBase: "" });
-    say("this computer no longer uses a home base: memory is in ~/.mtplx/memory again (what is on the home base stays there). Restart OpenCode to apply it.");
+    say("this computer no longer uses a home base: memory is in ~/.local_ai/memory again (what is on the home base stays there). Restart OpenCode to apply it.");
   }
   if (!/^https:\/\/[^\s/]+$/i.test(url)) say("give the address like https://<computer>.<tailnet>.ts.net");
-  if (!keySet()) say("the MTPLX installer has not filled in your key: run it again");
+  if (!keySet()) say("the Local AI installer has not filled in your key: run it again");
   let res, info;
   try {
     res = await fetch(url + "/api/info", {
@@ -370,15 +377,15 @@ async function homeCommand(arg) {
   if (res.status === 429) say("that home base locked out this computer for 15 minutes after wrong keys");
   if (res.status === 401 || res.status === 403) {
     say(info?.update ? "that home base needs this plugin's latest version: run the client installer with --update"
-                     : "that home base did not accept your key: it belongs to someone else, or it needs updating (run mtplx-homebase-install.sh on it again)");
+                     : "that home base did not accept your key: it belongs to someone else, or it needs updating (run local-ai-homebase-install.sh on it again)");
   }
-  if (!res.ok || info?.app !== "mtplx-home") say(`${url} is not an MTPLX home base (it answered HTTP ${res.status})`);
+  if (!res.ok || info?.app !== "mtplx-home") say(`${url} is not a Local AI home base (it answered HTTP ${res.status})`);
   writeState({ homeBase: url });
   say(`this computer now uses your home base at ${url}. Restart OpenCode to apply it.${memoryOn() ? "" : " Memory itself is still off: /memory on."}`);
 }
 
 export default Plugin.define({
-  id: "mtplx.memory",
+  id: "local-ai.memory",
   async setup(ctx) {
     await ctx.command.transform((editor) => {
       editor.add({

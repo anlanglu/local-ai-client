@@ -1,623 +1,793 @@
-#!/usr/bin/env bash
-#
-# mtplx-client-install.sh
-#
-# Version: 2026-12-14-2358
-#
-# One-shot installer for the MTPLX *client* side of the shared-models setup.
-# Run this on each remote person's Mac or Linux computer (Windows: the .ps1). It does
-# everything a remote user needs to use the MTPLX models through their own local OpenCode,
-# over Tailscale:
-#
-#   1. Installs Tailscale            (brew install --cask tailscale; on Linux Tailscale's own
-#                                     install script, which asks for your password)
-#   2. Installs OpenCode             (official installer, binary in ~/.opencode/bin)
-#   3. Installs two plugins: mtplx-session-headers (routing fixes) and
-#      mtplx-image-generation (`generate_video` and `generate_3d` tools that call the
-#      host's media job services, plus file transfer for ComfyUI and Studio; pictures
-#      are made with the ComfyUI tools since the image service was retired on
-#      2026-12-19 — nothing model-related is installed on this machine)
-#   4. Writes ~/.config/opencode/opencode.jsonc so the MTPLX providers your key can use
-#      point at the host's Tailscale URL with your personal API key, and adds
-#      the host's ComfyUI MCP server (mcp.servers.comfyui — S.'s agent-kit
-#      tools, served by the host over streamable HTTP) and its Studio MCP server
-#      (mcp.servers.studio — speech, sound, music, text in images, video, in MLX)
-#   5. Logs Tailscale in (prints a URL you click exactly once)
-#   6. Verifies the connection to the host
-#
-# It also installs the mtplx-memory plugin, off until you run /memory on in OpenCode:
-# it remembers what you ask it to, in ~/.mtplx/memory on this computer. A home base (memory,
-# chats and schedules shared by all your devices) is a separate setup on one always-on
-# Mac or Linux computer: mtplx-homebase-install.sh. See MEMORY_AND_SCHEDULES.md in the
-# client repo.
-#
-# For subsequent updates (plugin fixes, config tweaks) users can re-run with
-# --update and no arguments — the script reads base + key from their existing
-# opencode.jsonc:
-#
-#   ./mtplx-client-install.sh --update
-#
-# Only prompts and streamed completion tokens cross the wire — the session,
-# files and tool output stay on this machine. That is what keeps it usable on a
-# slow uplink.
-#
-# ---------------------------------------------------------------------------
-# Usage
-# ---------------------------------------------------------------------------
-#   ./mtplx-client-install.sh --base https://<host-tailnet-name>.ts.net --key mtr_XXXX
-#                             [--hostname alice-mac]
-#
-#   --base URL      the host's Tailscale origin, no trailing path.
-#                   (The host runs `tailscale serve --bg http://127.0.0.1:8100`;
-#                    `tailscale serve status` prints the exact https name.)
-#   --key KEY       your personal MTPLX API key, generated on the host with
-#                   `./mtplx-router.sh key add <name>`. Shown once there.
-#   --hostname H    optional friendly Tailscale name for this machine
-#                   (defaults to the computer's name).
-#
-# Optional:
-#   --fresh         write a clean MTPLX-only config instead of merging into any
-#                   existing opencode.jsonc. (An existing file is always backed
-#                   up to opencode.jsonc.bak-<timestamp> first, so nothing is
-#                   lost either way.)
-#   --skip-tailscale   / --skip-opencode   re-run a single part without redownloading
-#   --skip-image       do not install the media plugin (video, 3D, ComfyUI/Studio files)
-#   --no-verify         skip the network verification at the end
-#   --update          re-read base + key from your existing config and re-apply
-#                     plugins + config merge (no key needed), and bring
-#                     OpenCode up to 2.x if it is older.  If the config
-#                     file doesn't exist yet, falls through to normal setup.
-#   -h | --help
-#
-# Every step is idempotent — re-running the script is safe and just repairs
-# whatever is missing.
-#
-# ---------------------------------------------------------------------------
-set -euo pipefail
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    One-shot installer for the Local AI *client* side of the shared-models setup.
+.DESCRIPTION
+    Run this on each remote person's Windows machine. It does everything a
+    remote user needs to use the six Local AI models through their own local
+    OpenCode, over Tailscale:
+
+      1. Installs Tailscale            (winget install --id Tailscale.Tailscale)
+      2. Installs OpenCode             (standalone Windows zip to ~/.opencode/bin)
+      3. Installs both plugins: local-ai-session-headers (routing fixes) and
+         local-ai-image-generation (`generate_video` and `generate_3d` tools that
+         call the host's media job services, plus file transfer for ComfyUI and
+         Studio; pictures are made with the ComfyUI tools since the image
+         service was retired on 2026-12-19 — nothing model-related is
+         installed here)
+      4. Writes ~/.config/opencode/opencode.jsonc so the Local AI providers your
+         key can use point at the host's Tailscale URL with your personal API
+         key, and adds the host's ComfyUI MCP server (mcp.servers.comfyui —
+         S.'s agent-kit tools, served by the host over streamable HTTP) and its
+         Studio MCP server (mcp.servers.studio — speech, sound, music, text in
+         images, video, in MLX)
+      5. Logs Tailscale in (prints a URL you click exactly once)
+
+    It also installs the local-ai-memory plugin, off until you run /memory on in
+    OpenCode: it remembers what you ask it to, in ~/.local_ai/memory on this PC.
+    /memory home <address> uses your home base instead (set up separately, on a
+    Mac or a Windows PC: local-ai-homebase-install.ps1).
+
+    Only prompts and streamed completion tokens cross the wire — the session,
+    files and tool output stay on this machine. That is what keeps it usable on a
+    slow uplink.
+.PARAMETER Base
+    The host's Tailscale origin, no trailing path.
+    (e.g. https://<host-tailnet-name>.ts.net)
+.PARAMETER Key
+    Your personal Local AI API key, generated on the host with
+    `./local-ai-router.sh key add <name>`. Shown once there.
+.PARAMETER Hostname
+    Optional friendly Tailscale name for this machine (defaults to computer name).
+.PARAMETER Fresh
+    Write a clean Local AI-only config instead of merging into any existing
+    opencode.jsonc. (An existing file is always backed up first.)
+.PARAMETER SkipTailscale
+    Skip the Tailscale install step (useful for re-running after manual login).
+.PARAMETER SkipOpencode
+    Skip the OpenCode install step.
+.PARAMETER SkipImage
+    Do not install the media-generation plugin at all (by default it is
+    installed and calls the host's image and video job services over
+    Tailscale).
+.PARAMETER NoVerify
+    Skip the network verification at the end.
+.PARAMETER Update
+    Re-apply plugins and config using the credentials already stored in
+    ~/.config/opencode/opencode.jsonc — no need to pass -Base or -Key again.
+    If the config file doesn't exist yet, falls through to normal setup.
+.PARAMETER Help
+    Show help text and exit.
+.EXAMPLE
+    .\local-ai-client-install.ps1 -Base https://<host-tailnet-name>.ts.net -Key mtr_XXXX
+.EXAMPLE
+    .\local-ai-client-install.ps1 -Base https://<host-tailnet-name>.ts.net -Key mtr_XXXX -Hostname alice-pc -Fresh
+.EXAMPLE
+    .\local-ai-client-install.ps1 -Update
+#>
+[CmdletBinding()]
+param(
+    [Parameter(HelpMessage="Host's Tailscale URL, e.g. https://<host-tailnet-name>.ts.net (not needed with -Update)")]
+    [string]$Base,
+
+    [Parameter(HelpMessage="Your personal Local AI API key (not needed with -Update)")]
+    [string]$Key,
+
+    [Parameter(HelpMessage="Friendly Tailscale hostname (default: computer name)")]
+    [string]$Hostname = "",
+
+    [Parameter(HelpMessage="Write a clean Local AI-only config instead of merging")]
+    [switch]$Fresh,
+
+    [Parameter(HelpMessage="Skip Tailscale install step")]
+    [switch]$SkipTailscale,
+
+    [Parameter(HelpMessage="Skip OpenCode install step")]
+    [switch]$SkipOpencode,
+
+    [Parameter(HelpMessage="Do not install the media-generation plugin at all")]
+    [switch]$SkipImage,
+
+    [Parameter(HelpMessage="Skip network verification at the end")]
+    [switch]$NoVerify,
+
+    [Parameter(HelpMessage="Re-read base + key from existing config and re-apply plugins + config merge")]
+    [switch]$Update
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
 
 # ---------------------------------------------------------------------------
-# Pretty output
+# Pretty output helpers
 # ---------------------------------------------------------------------------
-if [ -t 1 ]; then
-  B=$'\033[1m'; D=$'\033[0;2m'; G=$'\033[0;32m'; R=$'\033[0;31m'; O=$'\033[0;33m'
-  C=$'\033[0m'
-else
-  B=""; D=""; G=""; R=""; O=""; C=""
-fi
-say()  { printf '%s\n' "${B}${*}${C}"; }
-ok()   { printf '%s\n' "${G}  ✓${C} ${*}"; }
-info() { printf '%s\n' "${D}  · ${*}${C}"; }
-warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
-err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
-step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
+function Say($text)  { Write-Output $text }
+function Ok($text)   { Write-Output "  [OK] $text" }
+function Info($text) { Write-Output "  [.] $text" }
+function Warn($text) { Write-Output "  [!] $text" }
+function Err($text)  { Write-Output "  [x] $text" -ErrorAction Continue }
+function Step($text) { Write-Output "`n== $text ==" }
+
+function Get-HelpText {
+    Get-Help $PSCommandPath -Examples | Out-String | Write-Output
+    Write-Output ""
+    Write-Output "Usage: .\local-ai-client-install.ps1 -Base <url> -Key <key> [-Hostname <name>] [-Fresh]"
+    Write-Output ""
+    Write-Output "  -Base        Required. Host's Tailscale URL (no trailing slash)."
+    Write-Output "  -Key         Required. Your personal Local AI API key."
+    Write-Output "  -Hostname    Optional. Tailscale name for this machine."
+    Write-Output "  -Fresh       Write a clean config instead of merging."
+    Write-Output "  -SkipTailscale  Skip Tailscale install."
+    Write-Output "  -SkipOpencode   Skip OpenCode install."
+    Write-Output "  -SkipImage      Do not install the media-generation plugin at all."
+    Write-Output "  -NoVerify      Skip network verification."
+    Write-Output "  -Update        Re-read base + key from existing config; re-apply plugins + config merge; bring OpenCode up to 2.x."
+    Write-Output ""
+    Write-Output "After the first setup, just re-download the installer and run:"
+    Write-Output "  .\local-ai-client-install.ps1 -Update"
+}
 
 # ---------------------------------------------------------------------------
-# Version
+# Helpers
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-22-1500"
+function Test-Command($name) {
+    return $null -ne (Get-Command $name -ErrorAction SilentlyContinue)
+}
+
+function Test-PathWritable($path) {
+    try {
+        $testFile = Join-Path $path "$([System.IO.Path]::GetRandomFileName())"
+        [System.IO.File]::Create($testFile).Dispose()
+        Remove-Item $testFile -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch { return $false }
+}
 
 # ---------------------------------------------------------------------------
-# Arguments
+# Arguments (legacy --Base / --Key support)
 # ---------------------------------------------------------------------------
-BASE="" KEY="" HOSTNAME="" FRESH=0 SKIP_TS=0 SKIP_OC=0 SKIP_IMG=0 NO_VERIFY=0 UPDATE=0
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --base|--key|--hostname)
-      # a flag without its value said nothing and stopped (shift 2 failed): review Q25
-      [ $# -ge 2 ] && [ -n "$2" ] || { err "$1 needs a value"; usage; exit 2; }
-      if [ "$1" = "--base" ]; then BASE="$2"; elif [ "$1" = "--key" ]; then KEY="$2"; else HOSTNAME="$2"; fi
-      shift 2 ;;
-    --fresh)         FRESH=1; shift ;;
-    --skip-tailscale) SKIP_TS=1; shift ;;
-    --skip-opencode)  SKIP_OC=1; shift ;;
-    --skip-image)     SKIP_IMG=1; shift ;;
-    --no-verify)     NO_VERIFY=1; shift ;;
-    --update)        UPDATE=1; shift ;;
-    -h|--help)       usage; exit 0 ;;
-    *) err "unknown argument: $1"; usage; exit 2 ;;
-  esac
-done
+if ($PSCmdlet.ParameterSetName -eq "") {
+    $args = $args -replace '^--', '-'
+    $Base = ""; $Key = ""
+    for ($i = 0; $i -lt $args.Count; $i++) {
+        switch ($args[$i]) {
+            "-Base"         { $Base = $args[++$i]; break }
+            "-Key"          { $Key = $args[++$i]; break }
+            "-Hostname"     { $Hostname = $args[++$i]; break }
+            "-Fresh"        { $Fresh = $true; break }
+            "-SkipTailscale"{ $SkipTailscale = $true; break }
+            "-SkipOpencode" { $SkipOpencode = $true; break }
+            "-SkipImage"    { $SkipImage = $true; break }
+            "-NoVerify"     { $NoVerify = $true; break }
+            "-Update"       { $Update = $true; break }
+            "-h"            { Get-HelpText; exit 0 }
+            "-Help"         { Get-HelpText; exit 0 }
+            default         { Err "unknown argument: $($args[$i])"; Get-HelpText; exit 2 }
+        }
+    }
+}
 
 # Tailscale hostname defaults to the computer's name.
-if [ -z "$HOSTNAME" ]; then
-  HOSTNAME="$(scutil --get ComputerName 2>/dev/null || hostname -s 2>/dev/null || echo mtplx-client)"
-fi
-# Normalise: tailscale wants a DNS-ish label.
-# Letters, digits and dashes only: a name like "Kim's Mac" kept its apostrophe, which tailscale
-# refuses (plausible list); as the Windows installer does.
-HOSTNAME="$(printf '%s' "$HOSTNAME" | tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -e 's/[^a-z0-9-]/-/g' -e 's/--*/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-63)"
-[ -n "$HOSTNAME" ] || HOSTNAME="mtplx-client"
+if (-not $Hostname) {
+    try {
+        $Hostname = (Get-CimInstance Win32_ComputerSystem).Name
+    } catch {
+        $Hostname = $env:COMPUTERNAME
+    }
+}
+$Hostname = $Hostname -replace '[^a-z0-9-]', '-' -replace '-+$', '' -replace '^-', ''
+if ($Hostname.Length -gt 63) { $Hostname = $Hostname.Substring(0, 63) }
+if ($Hostname.Length -lt 1) { $Hostname = "local-ai-client" }
 
 # ---------------------------------------------------------------------------
-# --update mode: read base + key from existing config if not provided
+# Paths
 # ---------------------------------------------------------------------------
-if [ "$UPDATE" = "1" ] && { [ -z "$BASE" ] || [ -z "$KEY" ]; }; then
-  CONFIG_DIR="$HOME/.config/opencode"
-  CONFIG="$CONFIG_DIR/opencode.jsonc"
-  if [ -f "$CONFIG" ]; then
-    info "reading base + key from existing config ($CONFIG)…"
-    # Extract the first provider's baseURL and apiKey from the merged config.
-    # The Python helper below parses JSONC (comments + trailing commas).
-    eval "$(python3 - "$CONFIG" <<'MTPLX_READ_CFG'
-import json, sys, os, re
-
-cfg_path = sys.argv[1]
-with open(cfg_path) as f:
-    text = f.read()
-
-# Strip // and /* */ comments (string-aware) and trailing commas (string-aware).
-def _no_comments(text):
-    out, i, n = [], 0, len(text)
-    in_str = esc = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            i += 1
-            continue
-        if c == '"':
-            in_str = True
-            out.append(c)
-            i += 1
-            continue
-        if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if c == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def _no_trailing_commas(text):
-    out, i, n = [], 0, len(text)
-    in_str = esc = False
-    while i < n:
-        c = text[i]
-        if in_str:
-            out.append(c)
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            i += 1
-            continue
-        if c == '"':
-            in_str = True
-            out.append(c)
-            i += 1
-            continue
-        if c == ",":
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1
-                continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def strip_jsonc(text):
-    """JSONC to JSON: comments first, then trailing commas, both string-aware, and a UTF-8 BOM
-    dropped. Doing commas in the same pass kept a comma that a comment followed, so a valid
-    config failed to parse and was rewritten from nothing (audit 2026-12-11, I2)."""
-    return _no_trailing_commas(_no_comments(text.lstrip("\ufeff")))
-
-try:
-    cfg = json.loads(strip_jsonc(text))
-except Exception:
-    sys.exit(1)
-
-providers = cfg.get("providers", {})
-# the models that exist, then removed ones: an old config may hold only those
-for pid in ["mtplx-inkling", "mtplx-qwen4", "mtplx-qwen4ou", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u", "mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u"]:
-    if pid in providers:
-        settings = providers[pid].get("settings", {})
-        base_url = settings.get("baseURL", "")
-        api_key = settings.get("apiKey", "")
-        if base_url and api_key:
-            # baseURL is like https://host.ts.net/mtplx-qwen48/v1 — strip provider suffix
-            # to get the base origin
-            base_origin = re.sub(r'/mtplx(-\w+)?(/v1)?$', '', base_url)
-            # shell-quoted for the eval below, so a value with quotes or a command substitution
-            # in it stays text: review Q25. Keep quotes and parens out of this heredoc, which
-            # bash 3.2 parses inside the command substitution.
-            import shlex
-            print("FOUND_BASE=" + shlex.quote(base_origin))
-            print("FOUND_KEY=" + shlex.quote(api_key))
-            break
-MTPLX_READ_CFG
-)"
-    # only what was not given: --update --key NEW keeps NEW (it used to read the old key back
-    # over it: audit 2026-12-11, I5)
-    BASE="${BASE:-${FOUND_BASE:-}}"
-    KEY="${KEY:-${FOUND_KEY:-}}"
-    if [ -n "$BASE" ] && [ -n "$KEY" ]; then
-      ok "found base=$BASE key=${KEY:0:8}… in existing config"
-    else
-      warn "existing config found but could not read base + key — falling through to normal setup"
-    fi
-  else
-    warn "no existing config found ($CONFIG) — falling through to normal setup"
-  fi
-fi
-
-# The key need not be on the command line (where `ps` shows it to other accounts and the shell
-# keeps it in its history: audit 2026-12-11, I6): MTPLX_KEY, or asked for here, unechoed.
-if [ -z "$KEY" ] && [ -n "${MTPLX_KEY:-}" ]; then KEY="$MTPLX_KEY"; fi
-if [ -z "$KEY" ] && [ -n "$BASE" ] && { : < /dev/tty; } 2>/dev/null; then
-  printf "Your MTPLX key (mtr_..., not shown as you type or paste): " > /dev/tty
-  IFS= read -r -s KEY < /dev/tty || KEY=""
-  printf "\n" > /dev/tty
-fi
-if [ -z "$BASE" ] || [ -z "$KEY" ]; then
-  err "both --base and a key are required (--key, MTPLX_KEY, or typed when asked)."
-  echo
-  usage
-  exit 2
-fi
-case "$KEY" in
-  mtr_*) : ;;
-  *) err "that is not an MTPLX key (it starts with mtr_)."; exit 2 ;;
-esac
-BASE="${BASE%/}"   # strip a trailing slash
-case "$BASE" in
-  http*) : ;;
-  *) BASE="https://$BASE" ;;
-esac
-
-say "MTPLX client installer (v${INSTALLER_VERSION})"
-if [ "$UPDATE" = "1" ]; then
-  say ""
-  say "${O}─── update mode ───${C}"
-  say "Re-applying plugins and config merge using credentials already stored"
-  say "in your opencode.jsonc.  Nothing is deleted; your other providers are"
-  say "preserved."
-  say ""
-fi
-info "host origin : $BASE"
-info "tailscale   : $HOSTNAME"
-info "api key     : ${KEY:0:8}… (omitted)"
+$HOME_DIR = $env:USERPROFILE
+$OC_DIR = Join-Path $HOME_DIR ".config"
+$OC_CONFIG_DIR = Join-Path $OC_DIR "opencode"
+$OC_CONFIG_FILE = Join-Path $OC_CONFIG_DIR "opencode.jsonc"
+$OC_BIN_DIR = Join-Path $HOME_DIR ".opencode"
+$OC_BIN = Join-Path $OC_BIN_DIR "opencode.exe"
+$PLUGIN_DIR = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") "local-ai-session-headers"
+$PLUGIN_INDEX = Join-Path $PLUGIN_DIR "index.js"
+$PLUGIN_SERVER = Join-Path $PLUGIN_DIR "server.js"
+$PLUGIN_RESUMABLE = Join-Path $PLUGIN_DIR "resumable.js"
+$PLUGIN_PKG = Join-Path $PLUGIN_DIR "package.json"
+$IMAGE_PLUGIN_DIR = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") "local-ai-image-generation"
+$IMAGE_PLUGIN_INDEX = Join-Path $IMAGE_PLUGIN_DIR "index.js"
+$IMAGE_PLUGIN_PKG = Join-Path $IMAGE_PLUGIN_DIR "package.json"
+$MEMORY_PLUGIN_DIR = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") "local-ai-memory"
+$MEMORY_PLUGIN_INDEX = Join-Path $MEMORY_PLUGIN_DIR "index.js"
+$MEMORY_PLUGIN_PKG = Join-Path $MEMORY_PLUGIN_DIR "package.json"
 
 # ---------------------------------------------------------------------------
-# 0. Preflight
+# -Update mode: read base + key from existing config if not provided
 # ---------------------------------------------------------------------------
-step "Preflight"
-OS="$(uname -s)"
-case "$OS" in
-  Darwin) OSNAME=macOS ;;
-  Linux)  OSNAME="$( . /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo Linux)" ;;
-  *) err "this installer is for macOS or Linux. On Windows, use mtplx-client-install.ps1."; exit 1 ;;
-esac
-# A fresh Ubuntu desktop has no curl: install it with the system's package manager (asks for
-# the password once). Other systems: the message below says what is missing.
-if [ "$OS" = "Linux" ] && ! command -v curl >/dev/null 2>&1; then
-  for pm in "apt-get install -y" "dnf install -y" "zypper --non-interactive install" "pacman -S --noconfirm"; do
-    if command -v "${pm%% *}" >/dev/null 2>&1; then
-      warn "curl is not installed; installing it: sudo ${pm} curl (you may be asked for your password)"
-      sudo ${pm} curl >/dev/null || true
-      break
-    fi
-  done
-fi
-for tool in curl python3; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    err "required tool '$tool' is not installed."
+if ($Update -and ((-not $Base) -or (-not $Key))) {
+    if (Test-Path $OC_CONFIG_FILE) {
+        Info "reading base + key from existing config ($OC_CONFIG_FILE)..."
+        $jsonc = Get-Content -Raw -Path $OC_CONFIG_FILE
+        # the models that exist, then removed ones: an old config may hold only those
+        $names0 = @('local-ai-inkling', 'local-ai-qwen4', 'local-ai-qwen4ou', 'local-ai-qwen4ou8', 'local-ai-qwen48', 'local-ai-gemma4u', 'local-ai-gemma4', 'local-ai-glimmer', 'local-ai-glimmerou', 'local-ai-mistral5u', 'local-ai', 'local-ai-27b', 'local-ai-35b', 'local-ai-flashnext', 'local-ai-sushi', 'local-ai-qwen4u', 'local-ai-qwen35u')
+        # and the same names from before the rename (2026-12-22), when they began with mtplx
+        foreach ($pid0 in ($names0 + ($names0 | ForEach-Object { 'mtplx' + $_.Substring(8) }))) {
+            # Find this provider, then take the first baseURL/apiKey after it:
+            # "settings" comes before the (deeply nested) "models", and the
+            # baseURL must end in /<provider>/v1 so we never read a neighbour's.
+            $at = $jsonc.IndexOf('"' + $pid0 + '"')
+            if ($at -ge 0) {
+                $chunk = $jsonc.Substring($at)
+                $b = ''; $k = ''
+                if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
+                if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
+                if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
+                    # baseURL looks like https://host.ts.net/local-ai-qwen48/v1 -
+                    # strip the provider suffix to recover the base origin.
+                    # only what was not given: -Update -Key NEW keeps NEW (audit 2026-12-11, I5)
+                    if (-not $Base) { $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), '' }
+                    if (-not $Key) { $Key = $k }
+                    Ok "found base=$Base key=$($Key.Substring(0, [Math]::Min(8, $Key.Length)))... in existing config"
+                    break
+                }
+            }
+        }
+        if ((-not $Base) -or (-not $Key)) {
+            Warn "existing config found but could not read base + key - falling through to normal setup"
+        }
+    } else {
+        Warn "no existing config found ($OC_CONFIG_FILE) - falling through to normal setup"
+    }
+}
+
+# The key need not be on the command line, where PowerShell keeps it in its history file
+# (audit 2026-12-11, I6): LOCAL_AI_KEY, or asked for here, not shown as it is typed or pasted.
+if ($Base -and (-not $Key) -and $env:LOCAL_AI_KEY) { $Key = $env:LOCAL_AI_KEY }
+if ($Base -and (-not $Key) -and $env:MTPLX_KEY) { $Key = $env:MTPLX_KEY }     # its name before the rename
+if ($Base -and (-not $Key) -and [Environment]::UserInteractive) {
+    $sec = Read-Host -AsSecureString "Your Local AI key (mtr_..., not shown as you type or paste)"
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { $Key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+if ((-not $Base) -or (-not $Key)) {
+    Err "both -Base and a key are required (-Key, LOCAL_AI_KEY, or typed when asked; or -Update after a previous setup)."
+    Get-HelpText
+    exit 2
+}
+if (-not $Key.StartsWith("mtr_")) {
+    Err "that is not a Local AI key (it starts with mtr_)."
+    exit 2
+}
+
+# Normalise the host URL (a saved config can carry a trailing slash).
+$Base = $Base.Trim().TrimEnd('/')
+if ($Base -notmatch '^https?://') { $Base = "https://$Base" }
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+# An earlier version of this script replaced the PATH of the window it ran in
+# (dropping System32, Tailscale, ...). Re-add the saved machine and user PATH so
+# a re-run in that same window works; duplicates are harmless.
+$env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+
+Step "Preflight"
+
+# Windows check
+$os = (Get-CimInstance Win32_OperatingSystem).Caption
+if ($os -notmatch "Windows") {
+    Err "This installer is for Windows only. Current OS: $os"
     exit 1
-  fi
-done
-ok "$OSNAME + curl + python3 present"
-
-# Homebrew (needed for the Tailscale cask).
-need_brew() {
-  if [ "$SKIP_TS" = "1" ] || [ "$OS" != "Darwin" ]; then return 0; fi
-  if command -v brew >/dev/null 2>&1; then return 0; fi
-  warn "Homebrew not found — installing it (this downloads the installer)."
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  # Add brew to PATH for Apple Silicon / Intel in this session.
-  if [ -x /opt/homebrew/bin/brew ]; then eval "$(/opt/homebrew/bin/brew shellenv)"; fi
-  if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi
 }
-need_brew
-if [ "$SKIP_TS" = "1" ]; then info "skipping Homebrew/Tailscale install (--skip-tailscale)"
-elif [ "$OS" = "Darwin" ]; then ok "Homebrew present"; fi
+Ok "Windows detected"
 
-# Make sure the OpenCode binary directory is on PATH for this session.
-export PATH="$HOME/.opencode/bin:$PATH"
+# The data folder was ~\.mtplx until the rename (2026-12-22). Move it to ~\.local_ai and leave
+# ~\.mtplx as a junction to it, so anything that still uses the old path finds the same files.
+# A move Windows refuses (a file in use) leaves it where it is: local-ai-assist and the plugins
+# then use it there, and the next run tries again.
+function Move-DataFolder {
+    $old = Join-Path $env:USERPROFILE ".mtplx"
+    $new = Join-Path $env:USERPROFILE ".local_ai"
+    $item = Get-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    if (Test-Path -LiteralPath $new) {
+        Warn "both ~\.mtplx and ~\.local_ai exist: ~\.local_ai is used. Move what you need from ~\.mtplx by hand."
+        return
+    }
+    try {
+        Move-Item -LiteralPath $old -Destination $new -ErrorAction Stop
+    } catch {
+        Warn "could not move ~\.mtplx to ~\.local_ai ($($_.Exception.Message)); it is used where it is"
+        return
+    }
+    try {
+        New-Item -ItemType Junction -Path $old -Target $new -ErrorAction Stop | Out-Null
+        Ok "moved ~\.mtplx to ~\.local_ai (~\.mtplx still leads there)"
+    } catch {
+        Ok "moved ~\.mtplx to ~\.local_ai"
+        Warn "could not leave a link at ~\.mtplx ($($_.Exception.Message))"
+    }
+}
+Move-DataFolder
 
-# ---------------------------------------------------------------------------
-# Helper: ensure ~/.opencode/bin is on PATH via shell profile
-# Writes to every common profile file so it works regardless of shell
-# type (login vs interactive) or shell (zsh vs bash).
-# ---------------------------------------------------------------------------
-ensure_opencode_path() {
-  local entry='export PATH="$HOME/.opencode/bin:$PATH"'
-  local rcfiles=("$HOME/.zprofile" "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile")
-  # the login shell's own file is created if missing (zsh is the macOS default); others only if
-  # they exist: a new ~/.bash_profile would stop bash reading ~/.profile (audit 2026-12-11, I12)
-  local mine="$HOME/.zprofile"
-  case "${SHELL:-}" in */bash) mine="$HOME/.bash_profile"; [ -f "$HOME/.profile" ] && [ ! -f "$mine" ] && mine="$HOME/.profile" ;; esac
-  for rcfile in "${rcfiles[@]}"; do
-    [ -z "$rcfile" ] && continue
-    if [ ! -f "$rcfile" ] && [ "$rcfile" != "$mine" ]; then
-      continue
-    fi
-    if [ -f "$rcfile" ] && grep -qF '$HOME/.opencode/bin' "$rcfile" 2>/dev/null; then
-      continue  # already present in this file
-    fi
-    echo "" >> "$rcfile"
-    echo "# MTPLX: OpenCode binary path" >> "$rcfile"
-    echo "$entry" >> "$rcfile"
-    ok "Added OpenCode to PATH in $rcfile"
-  done
+# Web requests use PowerShell's own Invoke-WebRequest, so nothing extra (curl.exe,
+# which not every machine has on PATH) is needed. Throws on any non-2xx answer.
+function Get-Url($url, $headers) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $p = @{ Uri = $url; UseBasicParsing = $true; TimeoutSec = 20 }
+    if ($headers) { $p.Headers = $headers }
+    return [string](Invoke-WebRequest @p).Content
 }
 
-# ---------------------------------------------------------------------------
-# 1. Tailscale
-# ---------------------------------------------------------------------------
-if [ "$SKIP_TS" = "1" ]; then
-  step "Tailscale (skipped)"
-  info "--skip-tailscale set."
-else
-  step "1/5  Install Tailscale"
-  if [ "$OS" = "Linux" ]; then
-    if command -v tailscale >/dev/null 2>&1; then
-      ok "Tailscale already installed."
-    else
-      info "curl -fsSL https://tailscale.com/install.sh | sh  (Tailscale's own installer; it asks for your password)"
-      curl -fsSL https://tailscale.com/install.sh | sh || { err "Tailscale's installer failed. Install it from https://tailscale.com/download/linux, or re-run with --skip-tailscale."; exit 1; }
-      ok "Tailscale installed."
-    fi
-    # its daemon is a system service (the install script starts it; this covers one that is off)
-    if ! systemctl is-active --quiet tailscaled 2>/dev/null; then
-      info "starting the Tailscale service: sudo systemctl enable --now tailscaled"
-      sudo systemctl enable --now tailscaled >/dev/null 2>&1 || true
-    fi
-  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ] || brew list --cask tailscale >/dev/null 2>&1; then
-    # an App Store or standalone Tailscale counts: brew would refuse to install over it (audit I7)
-    ok "Tailscale already installed."
-  else
-    info "brew install --cask tailscale  (you may be asked for your password)"
-    brew install --cask tailscale
-    ok "Tailscale installed."
-  fi
+# Python 3 merges the OpenCode config. On Windows "python3" is often only
+# Microsoft's Store shortcut: it is on PATH but prints "Python was not found"
+# when run, so finding the command is not enough. Run each candidate and check
+# that it really is Python 3; if none works, install Python for this user.
+$script:PyExe = $null
+$script:PyArgs = @()
 
-  # The cask installs the menu-bar app; launching it starts the local daemon
-  # that the `tailscale` CLI talks to.
-  if [ "$OS" = "Darwin" ]; then
-    info "launching the Tailscale app so its daemon starts…"
-    open -a Tailscale >/dev/null 2>&1 || true
-  fi
-
-  ts_status() { tailscale status 2>&1 || true; }
-  daemon_ready() {
-    local out
-    out="$(ts_status)"
-    # "ready" = the CLI reached a daemon (it says Logged out / in / a node),
-    # as opposed to "could not connect to tailscaled".
-    if printf '%s' "$out" | grep -qiE 'could not connect|no such file|connection refused|tailscaled is not running'; then
-      return 1
-    fi
-    return 0
-  }
-  if daemon_ready; then
-    ok "Tailscale daemon is running."
-  else
-    warn "Waiting for the Tailscale daemon to come up (up to ~90s)…"
-    for _ in $(seq 1 30); do
-      daemon_ready && { ok "Tailscale daemon is running."; break; }
-      sleep 3
-    done
-    if ! daemon_ready && [ "$OS" = "Linux" ]; then
-      err "the Tailscale service is not running. Start it (sudo systemctl enable --now tailscaled) and re-run."
-      exit 3
-    elif ! daemon_ready; then
-      warn "Still not connected. Open the Tailscale menu-bar app, make sure it"
-      warn "appears in the top-right of the menu bar, then press Enter to continue."
-      read -r -s _ || true
-      daemon_ready || { err "Tailscale daemon is not reachable. Fix the app and re-run."; exit 1; }
-      ok "Tailscale daemon is running."
-    fi
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# 2. OpenCode
-# ---------------------------------------------------------------------------
-# Only OpenCode 2.x reads the config this installer writes. 1.x installs (and
-# `opencode upgrade` without --major, which stays on 1.x) show no MTPLX models.
-oc_major() {
-  opencode --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1
+function Find-Python {
+    $cands = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in @("python3", "python", "py -3")) {
+        $parts = @($spec -split ' ')
+        $c = Get-Command $parts[0] -ErrorAction SilentlyContinue
+        if ($c -and $c.Source) { $cands.Add(@{ Exe = $c.Source; PyArgs = @($parts | Select-Object -Skip 1) }) }
+    }
+    # Where the winget / python.org installers put it (a fresh install is not on this session's PATH yet).
+    foreach ($root in @("$env:LOCALAPPDATA\Programs\Python", $env:ProgramFiles)) {
+        if ($root -and (Test-Path $root)) {
+            foreach ($f in @(Get-ChildItem $root -Directory -Filter "Python3*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $exe = Join-Path $f.FullName "python.exe"
+                if (Test-Path $exe) { $cands.Add(@{ Exe = $exe; PyArgs = @() }) }
+            }
+        }
+    }
+    foreach ($c in $cands) {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $pa = @($c.PyArgs)
+            $out = (& $c.Exe @pa --version 2>&1 | ForEach-Object { "$_" }) -join " "
+            if ($LASTEXITCODE -eq 0 -and $out -match '^\s*Python 3\.') {
+                $script:PyExe = $c.Exe
+                $script:PyArgs = @($c.PyArgs)
+                return $true
+            }
+        } catch {
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+    }
+    return $false
 }
 
-ensure_current_opencode() {
-  local major
-  major="$(oc_major)"
-  if [ -z "$major" ] || [ "$major" -ge 2 ] 2>/dev/null; then return 0; fi
-  warn "OpenCode $(opencode --version 2>/dev/null | head -1) is too old (2.x needed); upgrading."
-  info "opencode upgrade --major"
-  opencode upgrade --major || warn "'opencode upgrade --major' failed."
-  hash -r 2>/dev/null || true
-  major="$(oc_major)"
-  if [ -n "$major" ] && [ "$major" -lt 2 ]; then
-    info "still $(opencode --version 2>/dev/null | head -1); running the official installer: curl -fsSL https://opencode.ai/v2/install | bash"
-    curl -fsSL https://opencode.ai/v2/install | bash || warn "official installer failed."
-    # Make the new copy win over an older one earlier on PATH, for this session.
-    [ -x "$HOME/.opencode/bin/opencode" ] && export PATH="$HOME/.opencode/bin:$PATH"
-    hash -r 2>/dev/null || true
-    major="$(oc_major)"
-  fi
-  if [ -n "$major" ] && [ "$major" -ge 2 ]; then
-    ok "OpenCode is now $(opencode --version 2>/dev/null | head -1)"
-  else
-    warn "OpenCode is still $(opencode --version 2>/dev/null | head -1). Install 2.x from https://opencode.ai/v2/docs and re-run this script."
-  fi
+function Install-Python {
+    Info "Python 3 was not found (or only the Microsoft Store shortcut exists). Installing Python for this user..."
+    if (Test-Command "winget") {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"   # winget may write to stderr; that must not abort the install
+        try {
+            Info "winget install Python.Python.3.12"
+            & winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements 2>&1 | ForEach-Object { "    $_" } | Out-Host
+        } catch {
+            Warn "winget could not install Python: $_"
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+        $env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
+        if (Find-Python) { return }
+    }
+    try {
+        $archName = "amd64"
+        try { if ((Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12) { $archName = "arm64" } } catch {}
+        $url = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-$archName.exe"
+        $tmp = Join-Path $env:TEMP "python-3.12.10-$archName.exe"
+        Info "Downloading $url"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+        Info "Running the Python installer (silent, current user only)..."
+        Start-Process -FilePath $tmp -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_launcher=0", "Include_test=0", "Include_doc=0") -Wait | Out-Null
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    } catch {
+        Warn "Could not install Python automatically: $_"
+    }
+    $env:PATH = $env:PATH + ";" + [Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [Environment]::GetEnvironmentVariable("PATH", "User")
 }
 
-if [ "$SKIP_OC" = "1" ]; then
-  step "OpenCode (skipped)"
-  info "--skip-opencode set."
-else
-  step "2/5  Install OpenCode"
-  if command -v opencode >/dev/null 2>&1; then
-    ok "OpenCode already installed: $(opencode --version 2>/dev/null | head -1 || true)"
-    ensure_opencode_path
-    ensure_current_opencode
-  else
-    info "curl -fsSL https://opencode.ai/v2/install | bash"
-    if curl -fsSL https://opencode.ai/v2/install | bash; then
-      ok "OpenCode installed to ~/.opencode/bin."
-    else
-      warn "official installer failed; falling back to npm (needs Node.js)."
-      command -v npm >/dev/null 2>&1 || { err "npm not found; install Node.js or re-run."; exit 1; }
-      npm install -g @opencode/cli
-      ok "OpenCode installed via npm."
-    fi
-    hash -r 2>/dev/null || true
-    if ! command -v opencode >/dev/null 2>&1; then
-      # The installer writes PATH into the shell rc, but not this session.
-      if [ -x "$HOME/.opencode/bin/opencode" ]; then
-        export PATH="$HOME/.opencode/bin:$PATH"
-        ok "OpenCode found at ~/.opencode/bin (open a new terminal later for PATH)."
-      else
-        err "OpenCode installed but not found on PATH."
+if (-not (Find-Python)) {
+    Install-Python
+    if (-not (Find-Python)) {
+        Err "Python 3 is required to write the OpenCode config, and it could not be installed automatically."
+        Err "Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'),"
+        Err "or run: winget install Python.Python.3.12   -- then open a NEW PowerShell window and run this script again."
+        Err "(If 'python3' opens the Microsoft Store, turn it off in Settings > Apps > Advanced app settings > App execution aliases.)"
         exit 1
-      fi
-    fi
-    ensure_opencode_path
-  fi
-fi
+    }
+}
+Ok "Python 3 available ($script:PyExe)"
 
-# ---------------------------------------------------------------------------
-# 3. MTPLX plugins: session headers (routing fixes) + image generation
-# ---------------------------------------------------------------------------
-step "3/5  Install MTPLX plugins"
-PLUGIN_DIR="$HOME/.config/opencode/plugins/mtplx-session-headers"
-IMAGE_PLUGIN_DIR="$HOME/.config/opencode/plugins/mtplx-image-generation"
-mkdir -p "$PLUGIN_DIR"
-# the plugins get the key: written private from the start, not only chmod-ed at the end
-# (audit 2026-12-11, I4; a run that stopped early left them readable by other accounts)
-MTPLX_OLD_UMASK="$(umask)"
-umask 077
+# Check admin for winget / system-level installs
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# Fill in __MTPLX_BASE__ and __MTPLX_KEY__: the key goes in through the environment, never on a
-# command line (sed's arguments are visible to other accounts in `ps`: audit I6).
-fill_placeholders() {
-  MTPLX_FILL_BASE="$BASE" MTPLX_FILL_KEY="$KEY" python3 - "$1" <<'MTPLX_FILL'
-import os, sys
-p = sys.argv[1]
-with open(p, encoding="utf-8") as f:
-    t = f.read()
-t = t.replace("__MTPLX_BASE__", os.environ["MTPLX_FILL_BASE"]).replace("__MTPLX_KEY__", os.environ["MTPLX_FILL_KEY"])
-with open(p, "w", encoding="utf-8") as f:
-    f.write(t)
-MTPLX_FILL
+if ($isAdmin) {
+    Ok "Running as Administrator"
+} else {
+    Warn "Not running as Administrator — some steps may require elevation"
 }
 
-cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
-const mtplxProviderID = (input) =>
+# ---------------------------------------------------------------------------
+# Find the real tailscale.exe. Calling it directly avoids PATH and .cmd-shim
+# problems (an old shim written with a BOM fails in cmd.exe with "The filename,
+# directory name, or volume label syntax is incorrect").
+function Resolve-Tailscale {
+    foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($d) {
+            $c = Join-Path (Join-Path $d "Tailscale") "tailscale.exe"
+            if (Test-Path $c) { return $c }
+        }
+    }
+    $cmd = Get-Command tailscale -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -like "*.exe" } | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# Remove the helper shim from earlier runs; it is not needed and may be broken.
+$oldShim = Join-Path (Join-Path (Join-Path $HOME_DIR ".opencode") "bin") "tailscale.cmd"
+if (Test-Path $oldShim) { Remove-Item $oldShim -Force -ErrorAction SilentlyContinue }
+
+# Step 1/5: Install Tailscale
+# ---------------------------------------------------------------------------
+if ($SkipTailscale) {
+    Step "1/5  Install Tailscale (skipped)"
+    Info "-SkipTailscale set."
+} else {
+    Step "1/5  Install Tailscale"
+
+    if (Resolve-Tailscale) {
+        Ok "Tailscale CLI already installed"
+    } else {
+        Info "Installing Tailscale via winget..."
+        $wingetResult = winget install --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or $wingetResult -match "Successfully installed") {
+            Ok "Tailscale installed"
+        } else {
+            # Try alternate ID
+            Info "Trying alternate winget ID..."
+            $wingetResult = winget install --id Tailscale.Winget --accept-source-agreements --accept-package-agreements 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $wingetResult -match "Successfully installed") {
+                Ok "Tailscale installed (alternate ID)"
+            } else {
+                Err "winget install failed. Install Tailscale manually from https://tailscale.com/download/windows"
+                Err $wingetResult
+                exit 1
+            }
+        }
+
+        # winget may not refresh PATH; we call tailscale.exe by its full path anyway.
+        if (-not (Resolve-Tailscale)) {
+            Err "Tailscale installed but CLI not found. Try restarting your terminal."
+            exit 1
+        }
+        Ok "Tailscale CLI available"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 2/5: Install OpenCode
+# ---------------------------------------------------------------------------
+# OpenCode publishes its CLI builds through its own update service, which lists
+# the newest version with a download URL and SHA-256 per file (this is what the
+# official docs' Windows download links use). GitHub's "latest" flag on the
+# repo is pinned to an old 1.x release (1.19.6), so do not use that.
+function Get-OpenCodeArch {
+    if ([Environment]::Is64BitOperatingSystem) {
+        $procArch = (Get-CimInstance Win32_Processor).Architecture | Select-Object -First 1
+        if ($procArch -eq 12) { return "arm64" }   # 12 = ARM64, 9 = x64
+    }
+    return "x64"
+}
+
+function Get-OpenCodeRelease {
+    param([string]$Arch)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $m = Invoke-RestMethod -Uri "https://opencode.ai/update/api/latest/cli/opencode" -Headers @{ "User-Agent" = "local-ai-installer" }
+        $f = $m.metadata.files."opencode-windows-$Arch.zip"
+        if ($m.version -and $f -and $f.url) {
+            return [pscustomobject]@{ Version = [string]$m.version; Url = [string]$f.url; Sha256 = [string]$f.sha256 }
+        }
+    } catch { }
+    return $null
+}
+
+function Get-SemVer {
+    param([string]$Text)
+    if ($Text -match '(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+    return $null
+}
+
+# Download the release zip, verify its checksum and put opencode.exe at $Dest
+# (default: the copy this installer manages). Sets $script:OcZipOk (not a return
+# value: Info/Ok write to the output stream and would mix into one).
+function Install-OpenCodeZip {
+    param($Release, [string]$Dest = $OC_BIN)
+    $script:OcZipOk = $false
+    if (-not $Release) {
+        Err "Could not look up the newest OpenCode from opencode.ai. Install it from https://opencode.ai/v2/docs and re-run this script."
+        return
+    }
+    $ProgressPreference = "SilentlyContinue"   # PS 5.1's progress bar slows Invoke-WebRequest to a crawl
+    Info "Downloading OpenCode $($Release.Version) for Windows..."
+    Info "URL: $($Release.Url)"
+    $tempZip = Join-Path $env:TEMP "opencode-windows.zip"
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Release.Url -OutFile $tempZip -UseBasicParsing
+        Ok "Downloaded ($([math]::Round((Get-Item $tempZip).Length / 1MB, 1)) MB)"
+
+        if ($Release.Sha256) {
+            $hash = (Get-FileHash $tempZip -Algorithm SHA256).Hash
+            if ($hash -ne $Release.Sha256) {
+                Err "Checksum mismatch (got $hash, expected $($Release.Sha256)); not installing."
+                Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
+                return
+            }
+            Ok "Checksum verified"
+        }
+
+        $destDir = Split-Path $Dest -Parent
+        if (-not (Test-Path $destDir)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        }
+
+        $extractDir = Join-Path $env:TEMP "opencode-extract"
+        if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Expand-Archive -Path $tempZip -DestinationPath $extractDir -Force
+
+        # @() keeps a single match an array: under StrictMode a lone FileInfo has no .Count
+        $exeFiles = @(Get-ChildItem $extractDir -Filter "opencode.exe" -Recurse)
+        if ($exeFiles.Count -eq 0) {
+            Err "No opencode.exe found in downloaded zip"
+            return
+        }
+        Copy-Item $exeFiles[0].FullName $Dest -Force
+        Ok "Installed to $Dest"
+
+        Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
+        Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+        # Add to user PATH if not already there (only for the copy we manage)
+        if ($Dest -eq $OC_BIN) {
+            $userPath = [System.Environment]::GetEnvironmentVariable("PATH", "User")
+            if ($userPath -notmatch [regex]::Escape($OC_BIN_DIR)) {
+                [System.Environment]::SetEnvironmentVariable("PATH", "$userPath;$OC_BIN_DIR", "User")
+                $env:PATH = "$env:PATH;$OC_BIN_DIR"   # append: never replace the session PATH
+                Ok "Added to PATH"
+            }
+        }
+        $script:OcZipOk = $true
+    } catch {
+        Err "Failed to download/install OpenCode: $_"
+        Err "If OpenCode is open in another window, close it and re-run this script."
+    }
+}
+
+# npm also installs an extensionless Unix shell launcher. PowerShell may discover
+# it as an Application, but cannot execute it. Only return Windows launchers.
+function Resolve-OpenCodeCommands {
+    Get-Command opencode -CommandType Application, ExternalScript -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and [IO.Path]::GetExtension($_.Source) -in @('.exe', '.cmd', '.bat', '.ps1') }
+}
+
+# Bring every OpenCode on this machine up to the newest release. A plain .exe is
+# replaced in place from the official zip (`opencode upgrade` cannot update it:
+# "installation method not found"); anything else (npm shim, ...) gets
+# `opencode upgrade --major <version>`. Only current OpenCode versions are
+# supported (older ones read a different config format).
+function Update-OpenCode {
+    param($Release)
+    $Tag = if ($Release) { $Release.Version } else { "" }
+    $want = Get-SemVer $Tag
+    $exes = @()
+    foreach ($c in @(Resolve-OpenCodeCommands)) {
+        if ($c.Source) { $exes += [string]$c.Source }
+    }
+    if ((Test-Path $OC_BIN) -and ($exes -notcontains $OC_BIN)) { $exes += $OC_BIN }
+    $exes = @($exes | Select-Object -Unique)
+    if ($exes.Count -eq 0) { return }
+    if (-not $want) { Warn "Could not look up the newest OpenCode from opencode.ai; trying a plain 'opencode upgrade'." }
+
+    foreach ($exe in $exes) {
+        $have = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+        if ($want -and $have -and $have -ge $want) { Ok "OpenCode at $exe is $have (current)"; continue }
+
+        if ($Release -and $exe -like "*.exe") {
+            Info "Replacing OpenCode at $exe (version $have) with $Tag..."
+            Install-OpenCodeZip -Release $Release -Dest $exe
+            if ($script:OcZipOk) {
+                $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+                if ($after) { Ok "OpenCode at $exe is now $after" }
+            } else {
+                Warn "Could not replace $exe. Download OpenCode from https://opencode.ai/v2/docs and re-run this script."
+            }
+            continue
+        }
+
+        Info "Upgrading OpenCode at $exe (version $have)..."
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"   # upgrade writes progress to stderr
+        try {
+            $wantMajor = if ($want) { $want.Major } else { 2 }
+            $uargs = @("upgrade")
+            if ($have -and $have.Major -lt $wantMajor) { $uargs += "--major" }   # without it 1.x never reaches 2.x
+            if ($Tag) { $uargs += $Tag }
+            Info "  running: opencode $($uargs -join ' ')"
+            $upOut = (& $exe @uargs 2>&1 | ForEach-Object { Write-Host "    $_"; "$_" }) -join "`n"
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+        $after = Get-SemVer ((& $exe --version 2>&1 | Out-String))
+        $moved = $after -and (($want -and $after -ge $want) -or (-not $want -and $have -and $after -gt $have))
+        if ($moved) { Ok "OpenCode at $exe is now $after"; continue }
+        Warn "'opencode upgrade' left $exe at $after. It said: $upOut"
+    }
+
+    # Which one does a new terminal run? Say so if it is still old.
+    $first = Resolve-OpenCodeCommands | Select-Object -First 1
+    if ($first) {
+        $fv = Get-SemVer ((& $first.Source --version 2>&1 | Out-String))
+        Info "'opencode' in a new terminal runs $($first.Source) (version $fv)"
+        if ($want -and $fv -and $fv -lt $want) {
+            Warn "That copy is still older than $want. Install OpenCode from https://opencode.ai/v2/docs"
+            Warn "or delete it so the newer copy in $OC_BIN_DIR is used."
+        }
+    }
+}
+
+if ($SkipOpencode) {
+    Step "2/5  Install OpenCode (skipped)"
+    Info "-SkipOpencode set."
+} else {
+    Step "2/5  Install OpenCode"
+
+    $ocOnPath = Resolve-OpenCodeCommands | Select-Object -First 1
+    $ocRel = Get-OpenCodeRelease (Get-OpenCodeArch)
+    if ($ocRel) { Info "Newest OpenCode release: $($ocRel.Version)" }
+    if ((Test-Path $OC_BIN) -or $ocOnPath) {
+        Ok "OpenCode already installed: $(if (Test-Path $OC_BIN) { $OC_BIN } else { $ocOnPath.Source })"
+        Update-OpenCode -Release $ocRel
+    } else {
+        Install-OpenCodeZip -Release $ocRel
+        if (-not $script:OcZipOk) { exit 1 }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 3/5: Install Local AI plugins
+#
+#   • local-ai-session-headers  (routing fixes)
+#   • local-ai-image-generation (generate_video + generate_3d via the host's
+#     job services, and ComfyUI / Studio file transfer)
+#
+# Both talk to the host over Tailscale, so a cheap Windows box works fine:
+# nothing model-related is installed on this machine.
+# ---------------------------------------------------------------------------
+Step "3/5  Install Local AI plugins"
+
+# Always rewritten (as the macOS installer does) so --update refreshes the plugin.
+if ($true) {
+    Info "Installing local-ai-session-headers..."
+
+    if (-not (Test-Path $PLUGIN_DIR)) {
+        New-Item -ItemType Directory -Path $PLUGIN_DIR -Force | Out-Null
+    }
+
+    # package.json — byte-identical to macOS version
+    @"
+{
+  "name": "local-ai-session-headers",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./server": "./server.js"
+  }
+}
+"@ | Set-Content $PLUGIN_PKG -Encoding UTF8
+
+    # index.js — OpenCode plugin entry point (byte-identical to macOS)
+    @"
+const localAiProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"]);
+const localAiProviderIDs = new Set(["local-ai-qwen4ou8", "local-ai-qwen48", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"]);
 
-const mtplxInjectedOutputCap = 32000;
-const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
-const mtplxInjectedQwenTemperature = 0.55;
-const mtplxInjectedQwenTopP = 1;
+const localAiInjectedOutputCap = 32000;
+const localAiRequestedOutputHeader = "x-local-ai-max-response-tokens";
+const localAiInjectedQwenTemperature = 0.55;
+const localAiInjectedQwenTopP = 1;
 
-export const MTPLXSessionHeaders = async () => ({
+export const LocalAiSessionHeaders = async () => ({
   "chat.headers": async (input, output) => {
     output.headers ||= {};
-    const providerID = mtplxProviderID(input);
-    if (providerID && !mtplxProviderIDs.has(providerID)) return;
-    output.headers["x-mtplx-client"] = "opencode";
+    const providerID = localAiProviderID(input);
+    if (providerID && !localAiProviderIDs.has(providerID)) return;
+    output.headers["x-local-ai-client"] = "opencode";
     if (input?.sessionID) {
-      output.headers["x-mtplx-session-id"] = String(input.sessionID);
+      output.headers["x-local-ai-session-id"] = String(input.sessionID);
     }
     if (input?.message?.id) {
-      output.headers["x-mtplx-client-turn-id"] = String(input.message.id);
+      output.headers["x-local-ai-client-turn-id"] = String(input.message.id);
     }
   },
   "chat.params": async (input, output) => {
-    const providerID = mtplxProviderID(input);
-    if (providerID && !mtplxProviderIDs.has(providerID)) return;
+    const providerID = localAiProviderID(input);
+    if (providerID && !localAiProviderIDs.has(providerID)) return;
     // OpenCode sends maxOutputTokens = min(limit.output, 32000) with every
     // request and hands this hook the model with its limit and headers.
-    // MTPLX writes limit.output as OpenCode's reply reserve, half the window
+    // Local AI writes limit.output as OpenCode's reply reserve, half the window
     // and at most 32,000 (#480), so by default that value is OpenCode's own
     // and is stripped: the server's own limits apply. An answer cap the user
-    // asked MTPLX for (--max-response-tokens) is the model's
-    // x-mtplx-max-response-tokens header and is sent whole, past OpenCode's
-    // 32,000 ceiling; a limit.output that is not MTPLX's reserve is sent the
+    // asked Local AI for (--max-response-tokens) is the model's
+    // x-local-ai-max-response-tokens header and is sent whole, past OpenCode's
+    // 32,000 ceiling; a limit.output that is not Local AI's reserve is sent the
     // same way. Any other value is a cap set in OpenCode itself and passes
     // through untouched.
     const positive = (value) => (Number.isInteger(value) && value > 0 ? value : null);
     const limit = input?.model?.limit;
     const configuredOutput = positive(limit?.output);
     const opencodeDefault = configuredOutput === null
-      ? mtplxInjectedOutputCap
-      : Math.min(configuredOutput, mtplxInjectedOutputCap);
+      ? localAiInjectedOutputCap
+      : Math.min(configuredOutput, localAiInjectedOutputCap);
     if (output.maxOutputTokens === opencodeDefault) {
       const context = positive(limit?.context);
-      const mtplxReserve = context === null
+      const localAiReserve = context === null
         ? null
-        : Math.min(mtplxInjectedOutputCap, Math.max(1, Math.floor(context / 2)));
-      const requested = positive(Number(input?.model?.headers?.[mtplxRequestedOutputHeader]));
+        : Math.min(localAiInjectedOutputCap, Math.max(1, Math.floor(context / 2)));
+      const requested = positive(Number(input?.model?.headers?.[localAiRequestedOutputHeader]));
       output.maxOutputTokens = requested
-        ?? (configuredOutput !== null && configuredOutput !== mtplxReserve
+        ?? (configuredOutput !== null && configuredOutput !== localAiReserve
           ? configuredOutput
           : undefined);
     }
     // OpenCode <= 1.18.20 (Desktop 1.18.18 included) injects a qwen-keyed
     // sampler (temperature 0.55, topP 1) for any model id containing
     // "qwen"; 1.18.21 removed the rule. Strip exactly that injected pair so
-    // the MTPLX server's family-native sampler applies; any other value is
+    // the Local AI server's family-native sampler applies; any other value is
     // a deliberate client choice and passes through untouched.
     const modelID = String(input?.model?.id ?? input?.model?.modelID ?? "").toLowerCase();
     if (modelID.includes("qwen")) {
-      if (output.temperature === mtplxInjectedQwenTemperature) {
+      if (output.temperature === localAiInjectedQwenTemperature) {
         output.temperature = undefined;
       }
-      if (output.topP === mtplxInjectedQwenTopP) {
+      if (output.topP === localAiInjectedQwenTopP) {
         output.topP = undefined;
       }
     }
   }
 });
-export default MTPLXSessionHeaders;
-MTPLX_PLUGIN_INDEX
+export default LocalAiSessionHeaders;
+"@ | Set-Content $PLUGIN_INDEX -Encoding UTF8
 
-cat > "$PLUGIN_DIR/server.js" <<'MTPLX_PLUGIN_SERVER'
+    # server.js — server-side hooks (byte-identical to macOS)
+    @"
 // Older V1 imports index.js; modern V1 and V2 resolve this entrypoint.
 // No prompt, tool-schema or generation-option rewriting belongs here.
-import { MTPLXSessionHeaders } from "./index.js";
+import { LocalAiSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"];
+const providerIDs = ["local-ai-qwen4ou8", "local-ai-qwen48", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"];
 export default {
-  id: "mtplx.session-headers",
-  server: MTPLXSessionHeaders,
+  id: "local-ai.session-headers",
+  server: LocalAiSessionHeaders,
   async setup(ctx) {
     const handler = (event) => {
-      event.headers["x-mtplx-client"] = "opencode";
-      event.headers["x-mtplx-session-id"] = String(event.sessionID);
-      if (event.kind) event.headers["x-mtplx-request-kind"] = String(event.kind);
+      event.headers["x-local-ai-client"] = "opencode";
+      event.headers["x-local-ai-session-id"] = String(event.sessionID);
+      if (event.kind) event.headers["x-local-ai-request-kind"] = String(event.kind);
     };
     for (const providerID of providerIDs) {
       await ctx.session.hook("model.request", handler, { providerID });
@@ -629,18 +799,18 @@ export default {
     } catch {}
   }
 };
-MTPLX_PLUGIN_SERVER
+"@ | Set-Content $PLUGIN_SERVER -Encoding UTF8
 
-# Opt-in resumable chat (/resumable, /background, Esc-to-cancel). BASE/KEY are
-# filled in below, exactly like the media plugin.
-cat > "$PLUGIN_DIR/resumable.js" <<'MTPLX_PLUGIN_RESUMABLE'
-// MTPLX resumable chat (opt-in), part of the mtplx-session-headers plugin.
+    # resumable.js: opt-in resumable chat (/resumable, /background, Esc-to-cancel).
+    # Non-expanding here-string, then the host URL and this user's key go in.
+    $resumable = @'
+// Local AI resumable chat (opt-in), part of the local-ai-session-headers plugin.
 //
 // Off by default. `/resumable on` makes the host run each chat reply as a
 // "resumable job": if your connection drops (laptop asleep, network blip) the
 // reply keeps being written on the host and OpenCode reattaches to it when it
 // retries, instead of starting the reply over. Nothing about OpenCode's config
-// changes: the switch is a small state file, ~/.mtplx/client-state.json.
+// changes: the switch is a small state file, ~/.local_ai/client-state.json.
 //
 //   /resumable on | off | status   turn it on or off (off = exactly as before)
 //   /background                    "I am stepping away": the reply being
@@ -653,7 +823,7 @@ cat > "$PLUGIN_DIR/resumable.js" <<'MTPLX_PLUGIN_RESUMABLE'
 // as an explicit cancel. A drop with neither signal gets the host's 2-minute
 // reconnect window, then the job is cancelled and its memory freed.
 //
-// While on, each primary model request carries `x-mtplx-resume: auto`; the host
+// While on, each primary model request carries `x-local-ai-resume: auto`; the host
 // derives the retry key from the session id header and the request body, so a
 // retry of the same request reattaches and the next step of the turn does not.
 // A host that does not know the header ignores it.
@@ -662,17 +832,24 @@ cat > "$PLUGIN_DIR/resumable.js" <<'MTPLX_PLUGIN_RESUMABLE'
 // message of an error thrown by a command is shown in the conversation, so the
 // commands confirm that way (it looks like an error banner; nothing is wrong).
 //
-// The MTPLX installer replaces __MTPLX_BASE__ and __MTPLX_KEY__ when it writes
+// The Local AI installer replaces __LOCAL_AI_BASE__ and __LOCAL_AI_KEY__ when it writes
 // this file. Left in place, the commands say so and the header is not sent.
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
-const KEY = "__MTPLX_KEY__";   // your mtr_... API key
-const STATE_FILE = path.join(os.homedir(), ".mtplx", "client-state.json");
+const BASE = "__LOCAL_AI_BASE__"; // e.g. https://host.tailnet.ts.net
+const KEY = "__LOCAL_AI_KEY__";   // your mtr_... API key
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const STATE_FILE = path.join(DATA_DIR, "client-state.json");
 
-const configured = () => !BASE.includes("__MTPLX_") && !KEY.includes("__MTPLX_");
+const configured = () => !BASE.includes("__LOCAL_AI_") && !KEY.includes("__LOCAL_AI_");
 
 function readState() {
   try {
@@ -684,7 +861,7 @@ function readState() {
 
 function writeResumable(on) {
   mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  // temp + rename: another reader (the memory plugin, mtplx-assist) never sees it half written (H12).
+  // temp + rename: another reader (the memory plugin, local-ai-assist) never sees it half written (H12).
   // They write this file too: it is written only if it did not change since it was read, else read
   // again, as the memory plugin's updateFile does (plausible list: a save between could be lost).
   for (let i = 0; i < 8; i++) {
@@ -729,14 +906,14 @@ async function control(action, session) {
 }
 
 const say = (text) => {
-  throw new Error("[mtplx] " + text);
+  throw new Error("[local-ai] " + text);
 };
 
 export async function setupResumable(ctx, providerIDs) {
   // 1. Ask the host for a resumable job on every primary chat request.
   const header = (event) => {
     if (event.kind === "primary" && configured() && isOn()) {
-      event.headers["x-mtplx-resume"] = "auto";
+      event.headers["x-local-ai-resume"] = "auto";
     }
   };
   for (const providerID of providerIDs) {
@@ -771,7 +948,7 @@ export async function setupResumable(ctx, providerIDs) {
       execute: async ({ prompt }) => {
         const arg = String(prompt?.text ?? "").trim().toLowerCase();
         if (!configured()) {
-          say("resumable chat is not set up: run the MTPLX client installer again (it fills in this host's address and your key).");
+          say("resumable chat is not set up: run the Local AI client installer again (it fills in this host's address and your key).");
         }
         if (arg === "on") {
           writeResumable(true);
@@ -794,7 +971,7 @@ export async function setupResumable(ctx, providerIDs) {
       name: "background",
       description: "let the reply being written finish on the host while you are away",
       execute: async ({ sessionID }) => {
-        if (!configured()) say("not set up: run the MTPLX client installer again.");
+        if (!configured()) say("not set up: run the Local AI client installer again.");
         if (!isOn()) say("turn resumable chat on first with /resumable on.");
         let jobs;
         try {
@@ -813,36 +990,28 @@ export async function setupResumable(ctx, providerIDs) {
     });
   });
 }
-MTPLX_PLUGIN_RESUMABLE
-fill_placeholders "$PLUGIN_DIR/resumable.js"
-if grep -qE '__MTPLX_(BASE|KEY)__' "$PLUGIN_DIR/resumable.js"; then
-  warn "could not fill in the resumable-chat plugin placeholders; /resumable will say it is not set up."
-fi
+'@
+    $resumable = $resumable.Replace("__LOCAL_AI_BASE__", $Base).Replace("__LOCAL_AI_KEY__", $Key)
+    if ($resumable -match '__LOCAL_AI_(BASE|KEY)__') {
+        Warn "could not fill in the resumable-chat plugin placeholders; /resumable will say it is not set up."
+    }
+    Set-Content -Path $PLUGIN_RESUMABLE -Value $resumable -Encoding UTF8
 
-cat > "$PLUGIN_DIR/package.json" <<'MTPLX_PLUGIN_PKG'
-{
-  "name": "mtplx-session-headers",
-  "private": true,
-  "type": "module",
-  "main": "./index.js",
-  "exports": {
-    ".": "./index.js",
-    "./server": "./server.js"
-  }
+    Ok "Plugin installed to $PLUGIN_DIR"
 }
-MTPLX_PLUGIN_PKG
 
-ok "plugin written to $PLUGIN_DIR"
+if ($SkipImage) {
+    Info "-SkipImage set: media-generation plugin not installed."
+} else {
+    if (-not (Test-Path $IMAGE_PLUGIN_DIR)) {
+        New-Item -ItemType Directory -Path $IMAGE_PLUGIN_DIR -Force | Out-Null
+    }
 
-if [ "$SKIP_IMG" = "0" ]; then
-  # The media tools talk to the host's job services over the tailnet, so
-  # they work on any machine - no local model, no Apple Silicon needed.
-  # Video jobs run for hours on the host; the plugin polls until the clip
-  # is done.
-  mkdir -p "$IMAGE_PLUGIN_DIR"
-
-  cat > "$IMAGE_PLUGIN_DIR/index.js" <<'MTPLX_IMG_INDEX'
-// MTPLX media tools, run on the host: MiniMax H3-Video clips, TRELLIS 3D models, and file
+    # index.js — an HTTP client for the host's image + video job services.
+    # Written from a non-expanding here-string, then __LOCAL_AI_BASE__ and
+    # __LOCAL_AI_KEY__ are replaced with this host's URL and this user's key.
+    $imgIndex = @'
+// Local AI media tools, run on the host: MiniMax H3-Video clips, TRELLIS 3D models, and file
 // transfer for the host's ComfyUI kit and Studio.
 //
 // Registers `generate_video` and `generate_3d` (Microsoft TRELLIS.2-4B, photo -> textured
@@ -863,7 +1032,7 @@ if [ "$SKIP_IMG" = "0" ]; then
 //
 // Each service queues its jobs, so any number of clients can fire at once; each one sees its
 // queue position here through context.progress; files land where the user asks (defaults
-// ~/.mtplx/h3-video-mlx/out and ~/.mtplx/trellis-silicon/out on this machine).
+// ~/.local_ai/h3-video-mlx/out and ~/.local_ai/trellis-silicon/out on this machine).
 // No local model, no Apple Silicon needed — this works the same on Windows.
 //
 // H3-Video jobs are long: one 5-second clip takes roughly 1.5-2.5 hours on
@@ -871,25 +1040,32 @@ if [ "$SKIP_IMG" = "0" ]; then
 // exceed the host's 6-hour per-job timeout. Do not fire video jobs
 // casually; confirm with the user before submitting one.
 //
-// The MTPLX installer replaces __MTPLX_BASE__ (host URL, e.g.
-// https://<host>.<tailnet>.ts.net) and __MTPLX_KEY__ (your mtr_ key) when
+// The Local AI installer replaces __LOCAL_AI_BASE__ (host URL, e.g.
+// https://<host>.<tailnet>.ts.net) and __LOCAL_AI_KEY__ (your mtr_ key) when
 // it writes this file. With placeholders left in place the tools still
 // register, but return a clear "not installed" message.
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { Plugin } from "@opencode/plugin";
 
-const BASE = "__MTPLX_BASE__"; // e.g. https://host.tailnet.ts.net
-const KEY = "__MTPLX_KEY__";   // your mtr_... API key
+const BASE = "__LOCAL_AI_BASE__"; // e.g. https://host.tailnet.ts.net
+const KEY = "__LOCAL_AI_KEY__";   // your mtr_... API key
 const VID_API = `${BASE}/video`;
 const T3D_API = `${BASE}/3d`;
 
-const VID_OUT_DIR = path.join(os.homedir(), ".mtplx", "h3-video-mlx", "out");
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const VID_OUT_DIR = path.join(DATA_DIR, "h3-video-mlx", "out");
 
-const T3D_OUT_DIR = path.join(os.homedir(), ".mtplx", "trellis-silicon", "out");
+const T3D_OUT_DIR = path.join(DATA_DIR, "trellis-silicon", "out");
 
 const T3D_POLL_MS = 10000;
 const T3D_TIMEOUT_MS = 2 * 60 * 60 * 1000; // queue + generation combined
@@ -962,7 +1138,7 @@ const fetchResult = async (url, signal) => {
 };
 
 const lostTouch = (api, jobId, e) =>
-  `Lost touch with the MTPLX host while waiting for job ${jobId} ` +
+  `Lost touch with the Local AI host while waiting for job ${jobId} ` +
   `(${String(e?.message || e).slice(0, 200)}). The job keeps going there: check it ` +
   `later with GET ${api}/v1/jobs/${jobId}.`;
 
@@ -996,12 +1172,12 @@ const resolveOutput = (wantPath, defaultDir, prefix, ext) => {
 // ComfyUI kit results live on the host, sealed to your key. These two tools
 // move files between this machine and the host's /comfy routes.
 const COMFY_API = `${BASE}/comfy`;
-const COMFY_OUT_DIR = path.join(os.homedir(), ".mtplx", "comfy-out");
+const COMFY_OUT_DIR = path.join(DATA_DIR, "comfy-out");
 const COMFY_HANDLE = /^(job|upload):([A-Za-z0-9-]{4,40})\/([^/\\]{1,200})$/;
 // Studio (the host's MLX media tools at /studio/mcp: speech, sound, music, text in images, video).
 // Its files work like the ComfyUI kit's: handles in, sealed results out (host STUDIO.md).
 const STUDIO_API = `${BASE}/studio`;
-const STUDIO_OUT_DIR = path.join(os.homedir(), ".mtplx", "studio-out");
+const STUDIO_OUT_DIR = path.join(DATA_DIR, "studio-out");
 const STUDIO_HANDLE = /^job:(?:st_)?([a-f0-9]{16})\/([A-Za-z0-9._-]{1,120})$/;
 const safeName = (name) =>
   path.basename(String(name)).replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "file";
@@ -1012,14 +1188,14 @@ const comfyFetch = async (url, init = {}) =>
   });
 
 export default Plugin.define({
-  id: "mtplx.image-generation",
+  id: "local-ai.image-generation",
   async setup(ctx) {
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "generate_video",
         description:
           "Generate a short video clip (5 seconds, video + audio) with " +
-          "MiniMax H3-Video, generated on the MTPLX host over the tailnet. " +
+          "MiniMax H3-Video, generated on the Local AI host over the tailnet. " +
           "Expensive: a full render takes roughly 1.5-2.5 h (plus queue " +
           "time). The render itself is hands-free: once submitted it runs on " +
           "the host, survives session restarts via the job id, and the user " +
@@ -1086,7 +1262,7 @@ export default Plugin.define({
                 "home directory; ~ is expanded. If it names a directory (or " +
                 "has no .mp4 extension), the file gets a generated name inside " +
                 "it; if it ends in .mp4 it is used as the file name. " +
-                "Default: ~/.mtplx/h3-video-mlx/out/.",
+                "Default: ~/.local_ai/h3-video-mlx/out/.",
             },
           },
           required: ["prompt"],
@@ -1098,8 +1274,8 @@ export default Plugin.define({
             return {
               content:
                 "Video generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "__LOCAL_AI_BASE__/__LOCAL_AI_KEY__ placeholders. Run the Local AI client " +
+                "installer, or edit ~/.config/opencode/plugins/local-ai-image-generation/index.js " +
                 "and replace them with your host URL and mtr_ key.",
             };
           }
@@ -1147,7 +1323,7 @@ export default Plugin.define({
           } catch (e) {
             return {
               content:
-                `Could not submit the video job to the MTPLX host (${VID_API}): ` +
+                `Could not submit the video job to the Local AI host (${VID_API}): ` +
                 `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
                 "video service is running (`tailscale serve status` on the host).",
             };
@@ -1238,7 +1414,7 @@ export default Plugin.define({
         name: "generate_3d",
         description:
           "Turn a photo or picture of an object into a textured 3D model " +
-          "(GLB) with Microsoft TRELLIS.2-4B, generated on the MTPLX host " +
+          "(GLB) with Microsoft TRELLIS.2-4B, generated on the Local AI host " +
           "over the tailnet. Takes roughly 3-10 minutes (more at higher " +
           "resolution or if the queue is busy) and returns the path of the " +
           "saved .glb. Works best on a single object on a plain background. " +
@@ -1286,7 +1462,7 @@ export default Plugin.define({
                 "Optional path to store the GLB. Absolute, or relative to the " +
                 "home directory; ~ is expanded. A directory (or a path without " +
                 ".glb) gets a generated file name inside it. " +
-                "Default: ~/.mtplx/trellis-silicon/out/.",
+                "Default: ~/.local_ai/trellis-silicon/out/.",
             },
           },
           required: ["image"],
@@ -1298,8 +1474,8 @@ export default Plugin.define({
             return {
               content:
                 "3D generation is not configured: this plugin still holds the " +
-                "__MTPLX_BASE__/__MTPLX_KEY__ placeholders. Run the MTPLX client " +
-                "installer, or edit ~/.config/opencode/plugins/mtplx-image-generation/index.js " +
+                "__LOCAL_AI_BASE__/__LOCAL_AI_KEY__ placeholders. Run the Local AI client " +
+                "installer, or edit ~/.config/opencode/plugins/local-ai-image-generation/index.js " +
                 "and replace them with your host URL and mtr_ key.",
             };
           }
@@ -1340,7 +1516,7 @@ export default Plugin.define({
           } catch (e) {
             return {
               content:
-                `Could not submit the 3D job to the MTPLX host (${T3D_API}): ` +
+                `Could not submit the 3D job to the Local AI host (${T3D_API}): ` +
                 `${String(e).slice(0, 300)}. Check Tailscale is up and the host's ` +
                 "3D service is running and set up.",
             };
@@ -1425,7 +1601,7 @@ export default Plugin.define({
               type: "string",
               description:
                 "Folder to save into (absolute, or relative to the home directory; ~ is " +
-                "expanded). Default ~/.mtplx/comfy-out/.",
+                "expanded). Default ~/.local_ai/comfy-out/.",
             },
           },
           additionalProperties: false,
@@ -1433,7 +1609,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
           const dir = want
@@ -1511,7 +1687,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           try {
             const file = path.resolve(
@@ -1565,7 +1741,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           try {
             const file = path.resolve(
@@ -1614,7 +1790,7 @@ export default Plugin.define({
               type: "string",
               description:
                 "Folder to save into (absolute, or relative to the home directory; ~ is " +
-                "expanded). Default ~/.mtplx/studio-out/.",
+                "expanded). Default ~/.local_ai/studio-out/.",
             },
           },
           additionalProperties: false,
@@ -1622,7 +1798,7 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, context) => {
           if (!installed) {
-            return { content: "The MTPLX client is not installed: re-run the installer." };
+            return { content: "The Local AI client is not installed: re-run the installer." };
           }
           const want = typeof input.output_dir === "string" ? input.output_dir.trim() : "";
           const dir = want
@@ -1680,11 +1856,11 @@ export default Plugin.define({
     });
   },
 });
-MTPLX_IMG_INDEX
+'@
 
-  cat > "$IMAGE_PLUGIN_DIR/package.json" <<'MTPLX_IMG_PKG'
+    $imgPkg = @'
 {
-  "name": "mtplx-image-generation",
+  "name": "local-ai-image-generation",
   "private": true,
   "type": "module",
   "main": "./index.js",
@@ -1692,26 +1868,26 @@ MTPLX_IMG_INDEX
     ".": "./index.js"
   }
 }
-MTPLX_IMG_PKG
+'@
 
-  # Point the plugin at this host, with this user's key.
-  fill_placeholders "$IMAGE_PLUGIN_DIR/index.js"
-  if grep -q '__MTPLX_' "$IMAGE_PLUGIN_DIR/index.js"; then
-    err "placeholder substitution failed in the image plugin."
-    exit 1
-  fi
-  ok "plugin written to $IMAGE_PLUGIN_DIR (host: $BASE/video + $BASE/3d)"
-else
-  info "--skip-image: media plugin not installed."
-fi
+    $imgIndex = $imgIndex.Replace("__LOCAL_AI_BASE__", $Base).Replace("__LOCAL_AI_KEY__", $Key)
+    if ($imgIndex -match '__LOCAL_AI_') {
+        Err "placeholder substitution failed in the media plugin."
+        exit 1
+    }
+    Set-Content -Path $IMAGE_PLUGIN_INDEX -Value $imgIndex -Encoding UTF8
+    Set-Content -Path $IMAGE_PLUGIN_PKG -Value $imgPkg -Encoding UTF8
+    Ok "plugin written to $IMAGE_PLUGIN_DIR (host: $Base/video + $Base/3d)"
+}
 
-# >>> memory plugin (a copy of plugins/mtplx-memory/: run embed.py after editing it)
+# >>> memory plugin (a copy of plugins/local-ai-memory/: run embed.py after editing it)
 # Memory is opt-in: the plugin registers no tools until the person runs /memory on in
-# OpenCode. The home base is a separate setup (mtplx-homebase-install.sh).
-MEMORY_PLUGIN_DIR="$HOME/.config/opencode/plugins/mtplx-memory"
-mkdir -p "$MEMORY_PLUGIN_DIR"
-cat > "$MEMORY_PLUGIN_DIR/index.js" <<'MTPLX_MEM_INDEX'
-// MTPLX memory (opt-in): things you ask the agent to remember, kept on YOUR machine.
+# OpenCode. /memory home <address> uses a home base (set up separately, on a Mac or a PC).
+if (-not (Test-Path $MEMORY_PLUGIN_DIR)) {
+    New-Item -ItemType Directory -Path $MEMORY_PLUGIN_DIR -Force | Out-Null
+}
+$memIndex = @'
+// Local AI memory (opt-in): things you ask the agent to remember, kept on YOUR machine.
 //
 // Off by default. `/memory on` (then restart OpenCode) gives the agent four tools:
 //
@@ -1724,10 +1900,10 @@ cat > "$MEMORY_PLUGIN_DIR/index.js" <<'MTPLX_MEM_INDEX'
 //   memory_forget   remove a fact or a whole note
 //   memory_history  the lines a tidy took out of a note, word for word (memory_search covers them too)
 //
-// Where memory lives: plain files you can edit by hand, ~/.mtplx/memory/profile.md and
-// ~/.mtplx/memory/notes/<name>.md on this computer, or on your home base after
-// `/memory home https://<machine>.<tailnet>.ts.net` (saved in ~/.mtplx/client-state.json).
-// A home base is set up separately, with mtplx-homebase-install.sh on an always-on Mac;
+// Where memory lives: plain files you can edit by hand, ~/.local_ai/memory/profile.md and
+// ~/.local_ai/memory/notes/<name>.md on this computer, or on your home base after
+// `/memory home https://<machine>.<tailnet>.ts.net` (saved in ~/.local_ai/client-state.json).
+// A home base is set up separately, with local-ai-homebase-install.sh on an always-on Mac;
 // this plugin only talks to it. The shared host never stores memory: a note reaches it
 // only inside a chat, like anything you type, and it is gone when the request ends.
 //
@@ -1737,21 +1913,28 @@ cat > "$MEMORY_PLUGIN_DIR/index.js" <<'MTPLX_MEM_INDEX'
 //
 // The home base is asked with a code made from your key (SHA-256 of "mtplx-home:" + key),
 // never the key itself, so your key still goes only to the shared host. It is not the plain
-// hash of the key, because the host stores that, and a home base may be on the internet. The MTPLX installer fills in KEY below
+// hash of the key, because the host stores that, and a home base may be on the internet. The Local AI installer fills in KEY below
 // (it is only needed for a home base; memory on this computer works without it).
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { Plugin } from "@opencode/plugin";
 
-const KEY = "__MTPLX_KEY__"; // your mtr_... key (only its hash leaves this computer)
-const STATE_FILE = path.join(os.homedir(), ".mtplx", "client-state.json");
-const MEM_DIR = path.join(os.homedir(), ".mtplx", "memory");
+const KEY = "__LOCAL_AI_KEY__"; // your mtr_... key (only its hash leaves this computer)
+// The data folder: ~/.local_ai since the rename (2026-12-22), ~/.mtplx before. The installer
+// moves it and leaves ~/.mtplx as a link; one it could not move is used where it is.
+const DATA_DIR = (() => {
+  const now = path.join(os.homedir(), ".local_ai"), old = path.join(os.homedir(), ".mtplx");
+  try { if (!existsSync(now) && lstatSync(old).isDirectory()) return old; } catch {}
+  return now;
+})();
+const STATE_FILE = path.join(DATA_DIR, "client-state.json");
+const MEM_DIR = path.join(DATA_DIR, "memory");
 const NOTES_DIR = path.join(MEM_DIR, "notes");
 const PROFILE_FILE = path.join(MEM_DIR, "profile.md");
-// A note's history: the lines the home base tidied out of it, word for word and dated (mtplx-assist.py history_*).
+// A note's history: the lines the home base tidied out of it, word for word and dated (local-ai-assist.py history_*).
 // Read with memory_history; memory_search also shows its lines that match. Memory on this computer has no model to
 // tidy with (the agent tidies a full note itself), so it only reads a history someone left in HISTORY_DIR.
 const HISTORY_DIR = path.join(MEM_DIR, "history");
@@ -1783,13 +1966,13 @@ const homeBase = () => {
   return /^https?:\/\/[^\s/]+$/i.test(u) ? u : "";
 };
 const homeToken = () => createHash("sha256").update("mtplx-home:" + KEY).digest("hex");
-const keySet = () => !KEY.includes("__MTPLX_");
+const keySet = () => !KEY.includes("__LOCAL_AI_");
 
 // ------------------------------------------------------------------ note format
 // A note file: "# Title" on the first line, a blank line, then short facts ("- ...").
-// The same format is used by the home base (mtplx-assist.py) and the chat page.
+// The same format is used by the home base (local-ai-assist.py) and the chat page.
 
-// "con", "nul", ... name devices on Windows, not files: the same rule as mtplx-assist.py (audit H13)
+// "con", "nul", ... name devices on Windows, not files: the same rule as local-ai-assist.py (audit H13)
 const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\.|$)/i;
 function slugify(title) {
   let s = String(title || "")
@@ -2010,7 +2193,7 @@ const local = {
 // ------------------------------------------------------------------ home base store
 
 async function hb(method, route, body) {
-  if (!keySet()) throw new Error("the MTPLX installer has not filled in your key: run it again");
+  if (!keySet()) throw new Error("the Local AI installer has not filled in your key: run it again");
   const res = await fetch(homeBase() + route, {
     method,
     headers: { Authorization: `Bearer ${homeToken()}`, "Content-Type": "application/json" },
@@ -2020,7 +2203,7 @@ async function hb(method, route, body) {
   if (res.status === 429) throw new Error("the home base locked out this computer for 15 minutes after wrong keys");
   if (res.status === 401 || res.status === 403) {
     const why = await res.json().catch(() => ({}));
-    throw new Error(why?.update ? "the MTPLX plugin is out of date: run the client installer with --update"
+    throw new Error(why?.update ? "the Local AI plugin is out of date: run the client installer with --update"
                                 : "the home base did not accept this key");
   }
   if (!res.ok) throw new Error(`the home base answered HTTP ${res.status}`);
@@ -2034,7 +2217,7 @@ const remote = {
   history: (slug) => hb("GET", `/api/memory/history/${encodeURIComponent(slug)}`).then((v) => v.text || "", () => ""),
 };
 const store = () => (homeBase() ? remote : local);
-const where = () => (homeBase() ? `your home base (${homeBase()})` : "~/.mtplx/memory on this computer");
+const where = () => (homeBase() ? `your home base (${homeBase()})` : "~/.local_ai/memory on this computer");
 
 async function guarded(fn) {
   try {
@@ -2051,7 +2234,7 @@ async function guarded(fn) {
 
 const say = (text) => {
   // OpenCode 2.4 shows a command's thrown message in the conversation (error-styled)
-  throw new Error("[mtplx] " + text);
+  throw new Error("[local-ai] " + text);
 };
 
 // /memory home <address> | off: use a home base from this computer (any OS), or stop.
@@ -2060,16 +2243,16 @@ async function homeCommand(arg) {
   if (!url) {
     say(
       homeBase()
-        ? `this computer uses your home base at ${homeBase()}. /memory home off goes back to ~/.mtplx/memory on this computer.`
-        : "memory is in ~/.mtplx/memory on this computer. To use your home base instead: /memory home https://<computer>.<tailnet>.ts.net"
+        ? `this computer uses your home base at ${homeBase()}. /memory home off goes back to ~/.local_ai/memory on this computer.`
+        : "memory is in ~/.local_ai/memory on this computer. To use your home base instead: /memory home https://<computer>.<tailnet>.ts.net"
     );
   }
   if (/^(off|none)$/i.test(url)) {
     writeState({ homeBase: "" });
-    say("this computer no longer uses a home base: memory is in ~/.mtplx/memory again (what is on the home base stays there). Restart OpenCode to apply it.");
+    say("this computer no longer uses a home base: memory is in ~/.local_ai/memory again (what is on the home base stays there). Restart OpenCode to apply it.");
   }
   if (!/^https:\/\/[^\s/]+$/i.test(url)) say("give the address like https://<computer>.<tailnet>.ts.net");
-  if (!keySet()) say("the MTPLX installer has not filled in your key: run it again");
+  if (!keySet()) say("the Local AI installer has not filled in your key: run it again");
   let res, info;
   try {
     res = await fetch(url + "/api/info", {
@@ -2083,15 +2266,15 @@ async function homeCommand(arg) {
   if (res.status === 429) say("that home base locked out this computer for 15 minutes after wrong keys");
   if (res.status === 401 || res.status === 403) {
     say(info?.update ? "that home base needs this plugin's latest version: run the client installer with --update"
-                     : "that home base did not accept your key: it belongs to someone else, or it needs updating (run mtplx-homebase-install.sh on it again)");
+                     : "that home base did not accept your key: it belongs to someone else, or it needs updating (run local-ai-homebase-install.sh on it again)");
   }
-  if (!res.ok || info?.app !== "mtplx-home") say(`${url} is not an MTPLX home base (it answered HTTP ${res.status})`);
+  if (!res.ok || info?.app !== "mtplx-home") say(`${url} is not a Local AI home base (it answered HTTP ${res.status})`);
   writeState({ homeBase: url });
   say(`this computer now uses your home base at ${url}. Restart OpenCode to apply it.${memoryOn() ? "" : " Memory itself is still off: /memory on."}`);
 }
 
 export default Plugin.define({
-  id: "mtplx.memory",
+  id: "local-ai.memory",
   async setup(ctx) {
     await ctx.command.transform((editor) => {
       editor.add({
@@ -2342,10 +2525,15 @@ export default Plugin.define({
     });
   },
 });
-MTPLX_MEM_INDEX
-cat > "$MEMORY_PLUGIN_DIR/package.json" <<'MTPLX_MEM_PKG'
+'@
+$memIndex = $memIndex.Replace("__LOCAL_AI_KEY__", $Key)
+if ($memIndex -match '"__LOCAL_AI_KEY__"') {
+    Err "placeholder substitution failed in the memory plugin."
+    exit 1
+}
+$memPkg = @'
 {
-  "name": "mtplx-memory",
+  "name": "local-ai-memory",
   "private": true,
   "type": "module",
   "main": "./index.js",
@@ -2353,65 +2541,62 @@ cat > "$MEMORY_PLUGIN_DIR/package.json" <<'MTPLX_MEM_PKG'
     ".": "./index.js"
   }
 }
-MTPLX_MEM_PKG
-fill_placeholders "$MEMORY_PLUGIN_DIR/index.js"
-if grep -q '"__MTPLX_KEY__"' "$MEMORY_PLUGIN_DIR/index.js"; then
-  err "placeholder substitution failed in the memory plugin."
-  exit 1
-fi
-# the plugin files that hold the key: readable by this account only
-chmod 600 "$MEMORY_PLUGIN_DIR/index.js" "$PLUGIN_DIR/resumable.js" 2>/dev/null || true
-if [ -f "$IMAGE_PLUGIN_DIR/index.js" ]; then chmod 600 "$IMAGE_PLUGIN_DIR/index.js"; fi
-umask "$MTPLX_OLD_UMASK"
-ok "memory plugin written (off until /memory on)"
+'@
+Set-Content -Path $MEMORY_PLUGIN_INDEX -Value $memIndex -Encoding UTF8
+Set-Content -Path $MEMORY_PLUGIN_PKG -Value $memPkg -Encoding UTF8
+Ok "memory plugin written to $MEMORY_PLUGIN_DIR (off until /memory on)"
 # <<< memory plugin
 
 # ---------------------------------------------------------------------------
-# 4. opencode.jsonc
+# Step 4/5: Write OpenCode config
 # ---------------------------------------------------------------------------
-step "4/5  Write OpenCode config"
-CONFIG_DIR="$HOME/.config/opencode"
-CONFIG="$CONFIG_DIR/opencode.jsonc"
-mkdir -p "$CONFIG_DIR"
+Step "4/5  Write OpenCode config"
 
-if [ -f "$CONFIG" ]; then
-  BACKUP="${CONFIG}.bak-$(date +%Y%m%d-%H%M%S)"
-  n=1
-  while [ -e "$BACKUP" ]; do BACKUP="${CONFIG}.bak-$(date +%Y%m%d-%H%M%S)-$n"; n=$((n+1)); done
-  cp -p "$CONFIG" "$BACKUP"
-  # the config holds the key: its backups are private too, and only the newest five are kept
-  # (audit I4: every run added a world-readable copy)
-  chmod 600 "$BACKUP" "$CONFIG" 2>/dev/null || true
-  ls -1t "${CONFIG}".bak-* 2>/dev/null | tail -n +6 | while IFS= read -r old; do rm -f "$old"; done
-  info "backed up existing config → $BACKUP"
-fi
+# Ensure directories exist
+if (-not (Test-Path $OC_CONFIG_DIR)) {
+    New-Item -ItemType Directory -Path $OC_CONFIG_DIR -Force | Out-Null
+}
 
-# Generate/merge the config in Python (handles JSONC comments + trailing commas).
-# Discovers model IDs from the host at install time via /router/models (no auth).
-MTPLX_INSTALL_KEY="$KEY" python3 - "$BASE" "" "$PLUGIN_DIR" "$CONFIG" "$FRESH" "$IMAGE_PLUGIN_DIR" "$SKIP_IMG" "$MEMORY_PLUGIN_DIR" <<'MTPLX_CFG'
-import json, os, sys, urllib.request, urllib.error, subprocess
+# Backup existing config if present
+$backupFile = $null
+if (Test-Path $OC_CONFIG_FILE) {
+    $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backupFile = "$OC_CONFIG_FILE.bak-$timestamp"
+    $n = 1
+    while (Test-Path $backupFile) {
+        $backupFile = "$OC_CONFIG_FILE.bak-$timestamp-$n"
+        $n++
+    }
+    Copy-Item $OC_CONFIG_FILE $backupFile -Force
+    Info "Backed up existing config → $(Split-Path $backupFile -Leaf)"
+}
 
-def http_get(url, headers=None, timeout=15):
-    """GET url, return body bytes. python.org builds of Python on macOS ship no CA
-    bundle, so urllib fails with CERTIFICATE_VERIFY_FAILED on the host's Tailscale
-    certificate. curl uses the system keychain, so fall back to it."""
-    try:
-        req = urllib.request.Request(url, headers=headers or {})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except Exception as exc:
-        if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
-            raise
-        # headers (the key) on stdin, not in the command line other users can see in ps (review Q25)
-        cmd = ["curl", "-fsS", "-m", str(timeout)] + (["-H", "@-"] if headers else []) + [url]
-        hdrs = "".join(f"{k}: {v}\n" for k, v in (headers or {}).items()).encode()
-        return subprocess.run(cmd, check=True, capture_output=True, input=hdrs).stdout
+# Generate/merge the config in Python3 (handles JSONC comments + trailing commas,
+# same logic as the macOS script).  We pass arguments via env vars to avoid
+# quoting issues with PowerShell here-strings.
+Info "Generating opencode.jsonc..."
 
-base, key, plugin_path, cfg_path, fresh_s, image_plugin_path, skip_img = sys.argv[1:8]
-memory_plugin_path = sys.argv[8] if len(sys.argv) > 8 else ""
-key = os.environ.get("MTPLX_INSTALL_KEY") or key       # from the environment, not argv (I6)
-fresh = fresh_s == "1"   # argv strings are truthy in Python; parse explicitly
-base = base.rstrip("/")
+$env:LOCAL_AI_BASE = $Base
+$env:LOCAL_AI_KEY = $Key
+$env:LOCAL_AI_PLUGIN_DIR = $PLUGIN_DIR
+$env:LOCAL_AI_CFG_FILE = $OC_CONFIG_FILE
+$env:LOCAL_AI_FRESH = if ($Fresh) { "1" } else { "0" }
+$env:LOCAL_AI_IMAGE_PLUGIN_DIR = $IMAGE_PLUGIN_DIR
+$env:LOCAL_AI_SKIP_IMG = if ($SkipImage) { "1" } else { "0" }
+$env:LOCAL_AI_MEMORY_PLUGIN_DIR = $MEMORY_PLUGIN_DIR
+
+$pythonScript = @'
+import json, os, sys, urllib.request, urllib.error, re
+
+base = os.environ["LOCAL_AI_BASE"].rstrip("/")
+key = os.environ["LOCAL_AI_KEY"]
+plugin_path = os.environ["LOCAL_AI_PLUGIN_DIR"]
+cfg_path = os.environ["LOCAL_AI_CFG_FILE"]
+fresh = os.environ.get("LOCAL_AI_FRESH", "0") == "1"
+image_plugin_path = os.environ["LOCAL_AI_IMAGE_PLUGIN_DIR"]
+skip_img = os.environ.get("LOCAL_AI_SKIP_IMG", "1")
+memory_plugin_path = os.environ.get("LOCAL_AI_MEMORY_PLUGIN_DIR", "")
+
 
 # ---------------------------------------------------------------------------
 # Discover model IDs from the host (public endpoint, no auth required).
@@ -2419,19 +2604,26 @@ base = base.rstrip("/")
 def fetch_models():
     url = f"{base}/router/models"
     try:
-        return json.loads(http_get(url))
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read())
     except Exception as exc:
         print(f"ERROR: cannot reach {url}: {exc}", file=sys.stderr)
         print("The host is not reachable — model IDs cannot be discovered.", file=sys.stderr)
         print("Make sure the host is online and the Tailscale URL is correct.", file=sys.stderr)
         sys.exit(1)
 
+
 models_resp = fetch_models()
 model_map = {p["prefix"]: p for p in models_resp["providers"]}
+# A host from before the rename (2026-12-22) publishes only "mtplx-..." providers. This installer
+# writes the new names, which that host does not answer to, and would drop the old ones: stop.
+if model_map and not any(str(p).startswith("local-ai-") for p in model_map):
+    print("ERROR: the host still uses the model names from before the rename (mtplx-...).", file=sys.stderr)
+    print("Nothing was changed. Run this installer again once the host is updated.", file=sys.stderr)
+    sys.exit(1)
 
-# ---------------------------------------------------------------------------
-# Strip // and /* */ comments (string-aware) and trailing commas (string-aware).
-# ---------------------------------------------------------------------------
+
 def _no_comments(text):
     out, i, n = [], 0, len(text)
     in_str = esc = False
@@ -2505,6 +2697,7 @@ def strip_jsonc(text):
     config failed to parse and was rewritten from nothing (audit 2026-12-11, I2)."""
     return _no_trailing_commas(_no_comments(text.lstrip("\ufeff")))
 
+
 def load():
     """The existing config, or None if there is none. One that cannot be read stops the
     installer with nothing changed: merging into {} wiped the person's other providers and
@@ -2516,23 +2709,25 @@ def load():
             return json.loads(strip_jsonc(f.read()))
     except Exception as e:
         print("Could not read your OpenCode config %s (%s). Nothing was changed: fix it, or run "
-              "the installer again with %s (your config is kept as a backup)." % (cfg_path, e, "--fresh"),
+              "the installer again with %s (your config is kept as a backup)." % (cfg_path, e, "-Fresh"),
               file=sys.stderr)
         sys.exit(3)
 
+
 # Build provs from discovered model IDs.
 provs = {}
-for prefix, name, mid_key, display_key in [
-    ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("mtplx-qwen48",    "MTPLX (Qwen4 35B-A3B 8-bit)","id",  "Qwen4-35B-A3B-oQ8e-mtp"),
-    ("mtplx-glimmer",   "MTPLX (Muse Glimmer 1.5 30B)",     "id",  "Muse-Glimmer-1.5-30B"),
-    ("mtplx-glimmerou", "MTPLX (Muse Glimmer 1.5 30B OpenUncensored)","id",  "Muse-Glimmer-1.5-30B-Uncensored"),
-    ("mtplx-mistral5u", "MTPLX (Mistral 5 Nano 95B-A7B OpenUncensored)","id",  "NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
+for prefix, name, display_key in [
+    ("local-ai-qwen4ou8",  "Local AI (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
+    ("local-ai-qwen48",    "Local AI (Qwen4 35B-A3B 8-bit)","Qwen4-35B-A3B-oQ8e-mtp"),
+    ("local-ai-glimmer",   "Local AI (Muse Glimmer 1.5 30B)",     "Muse-Glimmer-1.5-30B"),
+    ("local-ai-glimmerou", "Local AI (Muse Glimmer 1.5 30B OpenUncensored)","Muse-Glimmer-1.5-30B-Uncensored"),
+    ("local-ai-mistral5u", "Local AI (Mistral 5 Nano 95B-A7B OpenUncensored)","NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
 ]:
     p = model_map.get(prefix)
     if p is None:
         continue  # host hasn't published this model yet
-    provs[prefix] = (name, p[mid_key], display_key)
+    provs[prefix] = (name, p["id"], display_key)
+
 
 # Only offer the models this key may actually use. The router's /v1/models answers
 # with exactly those (admin sees all; deprecated and restricted models are hidden
@@ -2540,8 +2735,11 @@ for prefix, name, mid_key, display_key in [
 # every published model rather than writing an empty config.
 def allowed_ids():
     try:
-        data = json.loads(http_get(f"{base}/v1/models", {"Authorization": f"Bearer {key}"})).get("data") or []
-        return {m.get("id") for m in data if m.get("id")} or None
+        req = urllib.request.Request(f"{base}/v1/models", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read()).get("data") or []
+        # a host from before the rename (2026-12-22) names each model "mtplx-..."
+        return {re.sub(r"^mtplx-", "local-ai-", m["id"]) for m in data if m.get("id")} or None
     except Exception:
         return None
 
@@ -2550,22 +2748,33 @@ if _allowed is not None:
     _only = {pid: v for pid, v in provs.items() if v[1] in _allowed}
     if _only:
         provs = _only
+if not provs:          # never write a config without models (it would drop the ones there)
+    print("ERROR: the host published none of the models this installer knows. Nothing was changed.", file=sys.stderr)
+    print("Download the latest installer and run it again.", file=sys.stderr)
+    sys.exit(1)
+
+if not provs:
+    print("ERROR: the host's /router/models lists none of the known Local AI providers.", file=sys.stderr)
+    sys.exit(1)
 
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
-    "mtplx-qwen4ou8": 458752,
-    "mtplx-qwen48": 458752,
-    "mtplx-glimmer": 131072,
-    "mtplx-glimmerou": 131072,
-    "mtplx-mistral5u": 458752,
+    "local-ai-qwen4ou8": 458752,
+    "local-ai-qwen48": 458752,
+    "local-ai-glimmer": 131072,
+    "local-ai-glimmerou": 131072,
+    "local-ai-mistral5u": 458752,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
 # --update deletes them from an old config (see the clean-up loop below).
-RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u",
-                         "mtplx-qwen4", "mtplx-qwen4ou",    # the 6-bit Qwen4 packs, retired 2026-12-14
-                         "mtplx-inkling", "mtplx-gemma4u", "mtplx-gemma4"])   # retired 2026-12-22
+RETIRED_PROVIDERS = set(["local-ai", "local-ai-27b", "local-ai-35b", "local-ai-flashnext", "local-ai-sushi", "local-ai-qwen4u", "local-ai-qwen35u",
+                         "local-ai-qwen4", "local-ai-qwen4ou",    # the 6-bit Qwen4 packs, retired 2026-12-14
+                         "local-ai-inkling", "local-ai-gemma4u", "local-ai-gemma4"])   # retired 2026-12-22
+# Until the rename (2026-12-22) every provider began with mtplx: --update replaces those with the
+# new names, so an old config does not list each model twice.
+RETIRED_PROVIDERS |= set("mtplx" + p[len("local-ai"):] for p in RETIRED_PROVIDERS | set(CONTEXT))
 
 # Models that read text only (no vision tower): OpenCode must not send them images.
 TEXT_ONLY = set()
@@ -2580,7 +2789,7 @@ def provider(pid, name, mid, display):
             "timeout": False,
             "chunkTimeout": 900000,
         },
-        "headers": {"x-mtplx-client": "opencode"},
+        "headers": {"x-local-ai-client": "opencode"},
         "models": {
             mid: {
                 "name": display,
@@ -2596,11 +2805,12 @@ def provider(pid, name, mid, display):
         },
     }
 
+
 cfg = {} if fresh else (load() or {})
 providers = cfg.get("providers", {})
 for pid, (name, mid, display) in provs.items():
     providers[pid] = provider(pid, name, mid, display)
-# Drop MTPLX providers this key can no longer use, or whose model was removed (an
+# Drop Local AI providers this key can no longer use, or whose model was removed (an
 # earlier install may have written them); anything that is not one of ours is left alone.
 for pid in [p for p in providers if (p in CONTEXT or p in RETIRED_PROVIDERS) and p not in provs]:
     del providers[pid]
@@ -2611,12 +2821,12 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # qwen48 default"), else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"]   # qwen48 is the default (2026-12-14)
+PREFERRED = ["local-ai-qwen48", "local-ai-qwen4ou8", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"]   # qwen48 is the default (2026-12-14)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
 def _ours(v):
-    return not v or str(v).startswith("mtplx")
+    return not v or str(v).startswith(("local-ai", "mtplx"))     # mtplx: before the rename
 if _default and _ours(cfg.get("model")):
     cfg["model"] = f"{_default}/{provs[_default][1]}"
 _sub = _default
@@ -2634,6 +2844,9 @@ if _sub:
             agents[_name] = _new
     cfg["agents"] = agents
 plugins = cfg.get("plugins", [])
+# the plugin folders from before the rename (2026-12-22): the installer removes them
+OLD_PLUGINS = ("mtplx-session-headers", "mtplx-image-generation", "mtplx-memory")
+plugins = [p for p in plugins if not (isinstance(p, str) and os.path.basename(p.rstrip("/\\")) in OLD_PLUGINS)]
 if plugin_path not in plugins:
     plugins.append(plugin_path)
 # Only list the image plugin when it was actually installed (or kept from
@@ -2687,200 +2900,285 @@ try:
     os.chmod(cfg_path, 0o600)
 except OSError:
     pass
-print(f"wrote {cfg_path}")
-MTPLX_CFG
 
-ok "config written to $CONFIG"
-if [ "$FRESH" = "1" ]; then
-  info "mode: --fresh (MTPLX-only config; other providers, if any, are in the backup)."
-else
-  info "mode: merge (your other providers, if any, were preserved)."
-fi
+print("wrote " + cfg_path)
+for _pid, (_n, _mid, _d) in provs.items():
+    print(f"  model: {_pid}/{_mid}")
+'@
 
-# ---------------------------------------------------------------------------
-# 5. Tailscale login
-# ---------------------------------------------------------------------------
-if [ "$SKIP_TS" = "1" ]; then
-  step "Tailscale login (skipped)"
-  info "--skip-tailscale set; the host is reachable without it."
-else
-step "5/5  Log in to Tailscale"
-if ! command -v tailscale >/dev/null 2>&1; then
-  # The Tailscale cask may place the CLI in several locations.
-  # Try them all, then fall back to a broad find.
-  found_ts=0
+$pythonScriptFile = Join-Path $env:TEMP "local-ai-config-gen.py"
+$pythonScript | Set-Content $pythonScriptFile -Encoding UTF8
 
-  # 1. Homebrew bin (wrapper script or symlink)
-  for candidate in /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; do
-    if [ -x "$candidate" ]; then
-      export PATH="$(dirname "$candidate"):$PATH"
-      found_ts=1
-      break
-    fi
-  done
-
-  # 2. Inside the app bundle (Apple Silicon cask layout)
-  if [ "$found_ts" -eq 0 ]; then
-    for candidate in \
-      /opt/homebrew/Caskroom/tailscale/*/Tailscale.app/Contents/MacOS/tailscale \
-      /usr/local/Caskroom/tailscale/*/Tailscale.app/Contents/MacOS/tailscale; do
-      if [ -x "$candidate" ]; then
-        export PATH="$(dirname "$candidate"):$PATH"
-        found_ts=1
-        break
-      fi
-    done
-  fi
-
-  # 3. The app's own binary (App Store or standalone app): it is the CLI when given arguments.
-  #    It is "Tailscale" with a capital T, so a function rather than PATH (case-sensitive disks).
-  #    (macOS's find has no -executable, which made this step end the script: audit I7.)
-  if [ "$found_ts" -eq 0 ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
-    tailscale() { /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"; }
-    found_ts=1
-  fi
-
-  if [ "$found_ts" -eq 0 ]; then
-    warn "tailscale CLI not found on PATH."
-    info "Open the Tailscale app, then re-run this script — it is idempotent."
-    exit 3      # not finished: never 0 (audit I14)
-  fi
-  ok "Found tailscale CLI (added to PATH)"
-fi
-
-ts_status() { tailscale status 2>&1 || true; }
-# 0 = logged in, 1 = logged out, 2 = daemon unreachable
-ts_state() {
-  local out
-  out="$(ts_status)"
-  if printf '%s' "$out" | grep -qiE 'could not connect|no such file|connection refused'; then
-    echo 2
-  elif printf '%s' "$out" | grep -qi 'logged out'; then
-    echo 1
-  else
-    echo 0
-  fi
+try {
+    $oldEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"   # python's stderr must not abort the script before we read its exit code
+    try {
+        $pa = @($script:PyArgs)
+        $pyResult = (& $script:PyExe @pa $pythonScriptFile 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    } finally {
+        $ErrorActionPreference = $oldEap
+    }
+    if ($LASTEXITCODE -eq 0) {
+        Ok "Config written to $OC_CONFIG_FILE"
+        # the plugin folders from before the rename (2026-12-22): the config no longer lists them
+        # (removed only now: if the config step stops, the old config still uses them)
+        foreach ($old0 in @("mtplx-session-headers", "mtplx-image-generation", "mtplx-memory")) {
+            $oldDir = Join-Path (Join-Path $OC_CONFIG_DIR "plugins") $old0
+            if (Test-Path -LiteralPath $oldDir) {
+                Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction SilentlyContinue
+                Info "removed the old plugin folder plugins\$old0"
+            }
+        }
+        if ($Fresh) {
+            Info "mode: -Fresh (Local AI-only config; other providers, if any, are in the backup)."
+        } else {
+            Info "mode: merge (your other providers, if any, were preserved)."
+        }
+    } else {
+        Err "Python config generation failed: $pyResult"
+        # Never write a stand-in config: it dropped every other provider and was not valid JSON
+        # (audit 2026-12-11, I1). The config is written last, so it is as it was.
+        Err "Your OpenCode config was not changed. Fix the problem above (is the host reachable?) and run the installer again."
+        exit 1
+    }
+} finally {
+    Remove-Item $pythonScriptFile -ErrorAction SilentlyContinue
+    # the key and paths were only for the Python step: not left in this PowerShell window, where
+    # every program started later would inherit them (audit I9)
+    foreach ($n in @("LOCAL_AI_BASE", "LOCAL_AI_KEY", "LOCAL_AI_PLUGIN_DIR", "LOCAL_AI_CFG_FILE", "LOCAL_AI_FRESH",
+                     "LOCAL_AI_IMAGE_PLUGIN_DIR", "LOCAL_AI_SKIP_IMG", "LOCAL_AI_MEMORY_PLUGIN_DIR")) {
+        Remove-Item "Env:$n" -ErrorAction SilentlyContinue
+    }
 }
 
-case "$(ts_state)" in
-  1)  # logged out → run `tailscale up`, print the one-time URL, wait
-    info "Starting 'tailscale up' — this prints a one-time login URL."
-    TS_UP_LOG="$(mktemp -t mtplx-ts-up.XXXXXX)"
-    if [ "$OS" = "Linux" ]; then
-      # Only root may log Tailscale in on Linux. Ask for the password now, in the foreground
-      # (a background sudo cannot ask); --operator lets this account run tailscale afterwards.
-      info "Tailscale needs your password to log this computer in (sudo tailscale up)."
-      sudo -v || { err "sudo was refused; log in yourself: sudo tailscale up --operator=$USER"; exit 3; }
-      sudo -n tailscale up --operator="$USER" --hostname="$HOSTNAME" >"$TS_UP_LOG" 2>&1 &
-    else
-      tailscale up --hostname="$HOSTNAME" >"$TS_UP_LOG" 2>&1 &
-    fi
-    UP_PID=$!
-    URL=""
-    for _ in $(seq 1 30); do
-      URL="$(grep -oE 'https://login\.tailscale\.com/[A-Za-z0-9/_-]+' "$TS_UP_LOG" | head -1 || true)"
-      [ -n "$URL" ] && break
-      kill -0 "$UP_PID" 2>/dev/null || break
-      sleep 1
-    done
-    if [ -n "$URL" ]; then
-      say ""
-      say "  Open this URL in your browser and log in (one time):"
-      say "      $URL"
-      say "  (If it looks expired, re-run this script — it is idempotent.)"
-      say ""
-    else
-      if [ "$OS" = "Linux" ]; then warn "No login URL appeared yet; see: tailscale status"
-      else warn "No login URL appeared yet; check the Tailscale app in the menu bar."; fi
-    fi
-    info "Waiting for you to complete the login (up to ~10 minutes)…"
-    logged=0
-    for _ in $(seq 1 300); do
-      [ "$(ts_state)" = "0" ] && { logged=1; break; }
-      sleep 2
-    done
-    wait "$UP_PID" 2>/dev/null || true
-    rm -f "$TS_UP_LOG"
-    if [ "$logged" = "1" ]; then
-      ok "Tailscale is logged in. This machine is on the tailnet."
-      tailscale status | sed 's/^/    /' || true
-    else
-      warn "Not logged in yet. Complete the login, then re-run this script"
-      warn "(everything else is already installed, so it will just verify)."
-      exit 3      # not finished (audit I14: this used to exit 0)
-    fi
-    ;;
-  2)
-    warn "The Tailscale daemon is not reachable yet."
-    if [ "$OS" = "Linux" ]; then warn "Start it (sudo systemctl enable --now tailscaled), then re-run."
-    else warn "Open the Tailscale app (menu-bar icon), give it a moment, then re-run."; fi
-    exit 3
-    ;;
-  *)
-    ok "Tailscale is already logged in."
-    ;;
-esac
-fi
+# ---------------------------------------------------------------------------
+# Step 5/5: Log in to Tailscale
+# ---------------------------------------------------------------------------
+$script:VerifyFail = $false
+Step "5/5  Log in to Tailscale"
+
+$script:TsExe = Resolve-Tailscale
+if (-not $script:TsExe) {
+    Warn "tailscale CLI not found."
+    Info "Open the Tailscale app, then re-run this script — it is idempotent."
+    exit 3      # not finished: never 0 (audit 2026-12-11, I14)
+}
+
+# Run tailscale.exe and return its combined output. Windows PowerShell 5.1
+# turns anything a native command writes to stderr into a terminating error
+# when $ErrorActionPreference is Stop, so relax it for the call.
+function Invoke-Tailscale {
+    param([string[]]$TsArgs)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        return ((& $script:TsExe @TsArgs 2>&1 | ForEach-Object { "$_" }) -join "`n")
+    } finally {
+        $ErrorActionPreference = $old
+    }
+}
+
+# 0 = logged in, 1 = logged out, 2 = daemon unreachable
+function Get-TailscaleState {
+    $out = Invoke-Tailscale @("status")
+    if ($out -match "could not connect|no such file|connection refused|not running") { return 2 }
+    if ($out -match "logged out") { return 1 }
+    return 0
+}
+
+switch (Get-TailscaleState) {
+    1 {
+        # logged out → run `tailscale up`, print the one-time URL, wait
+        Info "Starting 'tailscale up' — this prints a one-time login URL."
+        $tsUpLog = Join-Path $env:TEMP "local-ai-ts-up.log"
+        $tsUpErr = Join-Path $env:TEMP "local-ai-ts-up.err.log"
+        # the login URL may come on either stream: both are read (audit 2026-12-11, I13)
+        $proc = Start-Process -FilePath $script:TsExe -ArgumentList "up", "--hostname=$Hostname" -NoNewWindow -PassThru -RedirectStandardOutput $tsUpLog -RedirectStandardError $tsUpErr
+        $url = ""
+        for ($i = 0; $i -lt 30; $i++) {
+            $content = ""
+            foreach ($f in @($tsUpLog, $tsUpErr)) {
+                if (Test-Path $f) { $content += [string](Get-Content $f -Raw -ErrorAction SilentlyContinue) }
+            }
+            if ($content) {
+                if ($content -match '(https://login\.tailscale\.com/[A-Za-z0-9/_-]+)') {
+                    $url = $Matches[1]
+                    break
+                }
+            }
+            Start-Sleep -Seconds 1
+            if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) { break }
+        }
+        if ($url) {
+            Write-Output ""
+            Write-Output "  Open this URL in your browser and log in (one time):"
+            Write-Output "      $url"
+            Write-Output "  (If it looks expired, re-run this script — it is idempotent.)"
+            Write-Output ""
+            Start-Process $url 2>$null
+        } else {
+            Warn "No login URL appeared yet; check the Tailscale app in the system tray."
+        }
+        Info "Waiting for you to complete the login (up to ~10 minutes)…"
+        $logged = 0
+        for ($i = 0; $i -lt 300; $i++) {
+            $check = Invoke-Tailscale @("status")
+            if ($check -notmatch "logged out" -and $check -notmatch "NeedsLogin") {
+                $logged = 1
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        Wait-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        Remove-Item $tsUpLog -ErrorAction SilentlyContinue
+        if ($logged) {
+            Ok "Tailscale is logged in. This machine is on the tailnet."
+            (Invoke-Tailscale @("status")) -split "`n" | ForEach-Object { "    $_" }
+        } else {
+            Warn "Not logged in yet. Complete the login, then re-run this script"
+            Warn "(everything else is already installed, so it will just verify)."
+            exit 3
+        }
+    }
+    2 {
+        Warn "The Tailscale daemon is not reachable yet."
+        Warn "Open the Tailscale app (system-tray icon), give it a moment, then re-run."
+        exit 3
+    }
+    default {
+        Ok "Tailscale is already logged in."
+    }
+}
 
 # ---------------------------------------------------------------------------
-# 6. Verify
+# Verify the connection
 # ---------------------------------------------------------------------------
-VERIFY_FAIL=0
-if [ "$NO_VERIFY" = "1" ]; then
-  step "Verify (skipped)"
-  info "--no-verify set."
-else
-  step "Verify the connection"
-  say "  GET $BASE/health"
-  if health="$(curl -fsS -m 15 "$BASE/health" 2>&1)"; then
-    ok "router reachable: $health"
-  else
-    VERIFY_FAIL=1
-    err "could not reach the router at $BASE/health"
-    err "  → is the host's Mac on? did it run 'tailscale serve --bg http://127.0.0.1:8100'?"
-    err "  → is this machine in the same tailnet?"
-  fi
+if ($NoVerify) {
+    Step "Verify (skipped)"
+    Info "-NoVerify set."
+} else {
+    Step "Verify the connection"
 
-  say "  GET $BASE/v1/models   (with your key)"
-  # the header from stdin (printf is a shell builtin): never on curl's command line (I6)
-  if models="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -fsS -m 20 -H @- "$BASE/v1/models" 2>&1)"; then
-    ok "key accepted — model list:"
-    printf '%s' "$models" | python3 -c 'import sys,json
-t=sys.stdin.read()
-try:
-    for m in json.loads(t).get("data",[]): print("    - "+m.get("id","?"))
-except Exception: print("    "+t[:200])' || true     # a non-JSON answer used to end the script (audit I11)
-  else
-    VERIFY_FAIL=1
-    err "the router rejected the key (or the host is down)."
-    err "  → check the key; the host revokes with './mtplx-router.sh key rm <name>'."
-  fi
+    # Check Tailscale connectivity
+    Info "Checking Tailscale connectivity..."
+    try {
+        $health = Get-Url "${Base}/health"
+        if ($health) {
+            Ok "Tailscale connectivity OK (health endpoint reachable)"
+        } else {
+            Warn "Health endpoint returned empty response"
+        }
+    } catch {
+        $script:VerifyFail = $true
+        Err "Cannot reach $Base/health — check Tailscale connection"
+        Err "  ($($_.Exception.Message))"
+    }
 
-  say "  GET $BASE/video/health   (host-side video job service)"
-  if vidhealth="$(curl -fsS -m 15 "$BASE/video/health" 2>&1)"; then
-    ok "video service reachable: $vidhealth"
-  else
-    warn "could not reach the video service at $BASE/video/health."
-    warn "  → the host's mtplx-video service may not be running; generate_video"
-    warn "    will report that until the host restarts it."
-  fi
-fi
+    # Check model endpoint with key (Authorization: Bearer, matching macOS script)
+    Info "Checking model endpoint with API key..."
+    try {
+        $models = Get-Url "${Base}/v1/models" @{ Authorization = "Bearer ${Key}" }
+        if ($models -match "local-ai-qwen4" -or $models -match "data") {
+            Ok "key accepted — model list:"
+            try {
+                (($models -join "`n") | ConvertFrom-Json).data | ForEach-Object { "    - $($_.id)" }
+            } catch {
+                "    $($models -join ' ')"
+            }
+        } else {
+            Warn "Model endpoint returned unexpected response: $models"
+        }
+    } catch {
+        $script:VerifyFail = $true
+        Err "the router rejected the key (or the host is down)."
+        Err "  → check the key; the host revokes with './local-ai-router.sh key rm <name>'."
+    }
 
-# ---------------------------------------------------------------------------
-# Done
-# ---------------------------------------------------------------------------
-say ""
-say "All done. Next:"
-say "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
-say "         opencode"
-say "  2. It starts on Qwen4 35B-A3B 8-bit; switch with /models."
-say "  3. You can also ask it for a picture (the ComfyUI tools, about a minute) or"
-say "     a 5-second clip (generate_video, ~2.5 h on the host — confirm before"
-say "     firing one; the tool waits and saves the MP4 locally)."
-say ""
-info "Your API key and the host URL live in $CONFIG"
-info "Re-run this script any time to re-verify or repair the setup."
-if [ "${VERIFY_FAIL:-0}" = "1" ]; then
-  err "Installed, but the check above failed: fix that, then re-run this script."
-  exit 4      # installed but not working: not 0 (audit 2026-12-11, I14)
-fi
+    Info "Checking the host-side video job service..."
+    try {
+        $vidHealth = Get-Url "${Base}/video/health"
+        if ($vidHealth) {
+            Ok "video service reachable: $vidHealth"
+        } else {
+            Warn "Video service returned empty response at ${Base}/video/health."
+        }
+    } catch {
+        Warn "Could not reach the video service at ${Base}/video/health."
+        Warn "  → the host's local-ai-video service may not be running; generate_video"
+        Warn "    will report that until the host restarts it."
+    }
+
+    # Verify OpenCode binary works, and that it actually reads the Local AI models
+    # from the config (the checks above only prove the host is reachable).
+    $ocExe = $null
+    if (Test-Path $OC_BIN) { $ocExe = $OC_BIN }
+    else {
+        $ocCmd = Resolve-OpenCodeCommands | Select-Object -First 1
+        if ($ocCmd) { $ocExe = $ocCmd.Source }
+    }
+    if ($ocExe) {
+        $ocVer = ""
+        try {
+            $ocVer = (& $ocExe --version 2>&1 | Out-String).Trim()
+            Ok "OpenCode works: $ocVer"
+        } catch {
+            Warn "OpenCode binary exists but may not run: $_"
+        }
+        try {
+            $ocModels = (& $ocExe models 2>&1 | Out-String)
+            $localAiModels = @($ocModels -split "`r?`n" | Where-Object { $_ -match '^local-ai' })
+            if ($localAiModels.Count -gt 0) {
+                Ok "OpenCode sees $($localAiModels.Count) Local AI model(s):"
+                $localAiModels | ForEach-Object { "    - $_" }
+            } else {
+                # An old OpenCode does not read this config format. Only current
+                # versions are supported, so bring it up to date and look again.
+                Warn "OpenCode does not list any Local AI models (OpenCode $ocVer)."
+                $newRel = Get-OpenCodeRelease (Get-OpenCodeArch)
+                $haveV = Get-SemVer $ocVer
+                $wantV = if ($newRel) { Get-SemVer $newRel.Version } else { $null }
+                if (-not $newRel -or ($haveV -and $wantV -and $haveV -lt $wantV)) {
+                    Update-OpenCode -Release $newRel
+                    $ocVer2 = (& $ocExe --version 2>&1 | Out-String).Trim()
+                    $ocModels2 = (& $ocExe models 2>&1 | Out-String)
+                    $localAiModels2 = @($ocModels2 -split "`r?`n" | Where-Object { $_ -match '^local-ai' })
+                    if ($localAiModels2.Count -gt 0) {
+                        Ok "OpenCode $ocVer2 sees $($localAiModels2.Count) Local AI model(s):"
+                        $localAiModels2 | ForEach-Object { "    - $_" }
+                    } else {
+                        Warn "Still no Local AI models (OpenCode $ocVer2). Output of 'opencode models':"
+                        Warn "  $ocModels2"
+                        Warn "  -> Check $OC_CONFIG_FILE for a config error."
+                    }
+                } else {
+                    Warn "  Output of 'opencode models':"
+                    Warn "  $ocModels"
+                    Warn "  -> OpenCode is up to date, so check $OC_CONFIG_FILE for a config error."
+                }
+            }
+        } catch {
+            Warn "Could not run 'opencode models': $_"
+        }
+    }
+
+    Step "Done"
+    Write-Output ""
+    Write-Output "All done. Next:"
+    Write-Output "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
+    Write-Output "         opencode"
+    Write-Output "  2. It starts on Qwen4 35B-A3B 8-bit; switch with /models."
+    Write-Output "  3. Ask it for a picture (the ComfyUI tools, about a minute) or a"
+    Write-Output "     5-second clip (generate_video, ~2.5 h on the host — confirm"
+    Write-Output "     before firing one; the tool waits and saves the MP4 locally)."
+    Write-Output ""
+    Info "Your API key and the host URL live in $OC_CONFIG_FILE"
+    Info "Re-run this script any time to re-verify or repair the setup."
+    Write-Output ""
+    Info "If you see a 503 on the first request after a model was idle, that's normal"
+    Info "(it is loading, about 54 GB for Qwen4 OpenUncensored). Later requests are fast."
+    Write-Output ""
+}
+if ($script:VerifyFail) {
+    Err "Installed, but the check above failed: fix that, then run the installer again."
+    exit 4      # installed but not working: not 0 (audit I14)
+}
