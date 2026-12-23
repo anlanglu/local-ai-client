@@ -3109,7 +3109,9 @@ def chat_delete(cid: str) -> None:
 # first and latest requests, the start of its summary) and the last few requests, and picks the chat
 # it belongs in, or none. It then runs in that chat as the chat page would run it there: the chat's
 # memory and instructions, its history (a transcript for the agent, messages for a plain reply), its
-# last agent reply's files, and Tools if that chat's last reply used them (a caller can say). The
+# last agent reply's files, and Tools when the page's Tools button is on (always for another agent; with
+# neither said, as that chat last answered). With Tools it gets the host's schedules tools too, and what it
+# asks of them waits under the filed reply for the person's Add (sched_info, sched_propose). The
 # request and the answer are added to that chat (their ids in schedIds, so a device's older copy is
 # merged, as for a scheduled run); the Everything chat shows the request, the answer and the chat it
 # went to. A request that fits no chat is answered in Everything itself, which is told what chats
@@ -3376,6 +3378,38 @@ def sched_note(m: dict) -> str:
     return "\n(schedules: " + "; ".join(parts) + ")"
 
 
+def sched_info(cid: str) -> dict:
+    """For an agent task (body.schedules), as the chat page's schedInfo: this home base's zone and schedules, so
+    the host gives the agent its schedules tools. Without it, a request filed here by Everything was told that
+    scheduling needs Tools, while it ran with them (owner, 2026-12-23: "Tools is off here")."""
+    tz = local_tz()
+    off = int(tz.get("utc_offset") or 0)
+    utc = "UTC%s%02d:%02d" % ("-" if off < 0 else "+", abs(off) // 60, abs(off) % 60)
+    return {"tz": tz.get("tz") or utc, "utc": utc, "here": "", "chats": True, "windows": True,
+            "list": [{"name": s.get("name") or "", "when": s.get("when") or "", "tools": bool(s.get("tools")),
+                      "quiet": bool(s.get("quiet")), "here": bool(cid) and s.get("chat") == cid,
+                      "task": s.get("task") or ""} for s in load_schedules()]}
+
+
+def sched_propose(asked, model: str) -> list:
+    """What an agent asked its schedules tools for, as suggestions under its reply: the chat page's schedPropose.
+    Nothing changes until the person presses Add (or Remove) there."""
+    out, n = [], {"add": 0, "remove": 0}
+    for o in asked if isinstance(asked, list) else []:
+        op = o.get("op") if isinstance(o, dict) else None
+        if op not in n or n[op] >= 5:
+            continue
+        n[op] += 1
+        if op == "add":
+            out.append({"op": "add", "pending": True, "when": str(o.get("when") or "")[:60],
+                        "name": str(o.get("name") or "")[:60], "task": str(o.get("task") or "")[:20000],
+                        "tools": o.get("tools") is not False, "quiet": o.get("quiet") is True, "model": model,
+                        "ask": "new" if o.get("chat") == "new" else "this"})
+        else:
+            out.append({"op": "remove", "pending": True, "name": str(o.get("name") or "")[:80]})
+    return out
+
+
 def boundary(conv: dict, msgs: list) -> int:
     s = conv.get("summary")
     if not isinstance(s, dict) or not s.get("text"):
@@ -3418,12 +3452,14 @@ def mem_text(mem: dict) -> str:
     return t
 
 
-def chat_system(conv: dict, summary: bool) -> str:
+def chat_system(conv: dict, summary: bool, sched: bool = False) -> str:
+    """What a chat's model is told first. `sched`: this reply gets the host's schedules tools, so the chat's
+    own words about scheduling ("it needs Tools, tell them to turn on Tools") are left out, as on the page."""
     parts = []
     mem, sc = conv.get("memory"), conv.get("sched")
     if isinstance(mem, dict) and mem.get("text"):
         parts.append(mem_text(mem))
-    if isinstance(sc, dict) and sc.get("text"):
+    if isinstance(sc, dict) and sc.get("text") and not sched:
         parts.append(sc["text"])
     if str(conv.get("system") or "").strip():
         parts.append(conv["system"].strip())
@@ -4041,6 +4077,9 @@ class Asks:
             reply["agent"] = r["agent"]
         if r.get("finish") == "length":
             reply["finish"] = "length"
+        plans = sched_propose(r.get("schedules"), r.get("model") or "")
+        if plans:
+            reply["schedOps"] = plans
         ops = mem_apply(r["content"], r.get("model") or "") if r.get("memory") else []
         filed = None
         if target:
@@ -4058,12 +4097,18 @@ class Asks:
         # chat it was filed in, so Everything's copy is marked read-only ("ro") and has no Undo.
         if ops:
             final["memOps"] = [dict(o, ro=True) for o in ops] if filed else ops
+        # Suggested schedules live on the filed reply only, so an Add is settled once: the page shows them under
+        # Everything's copy from there (desk.chat.msg).
+        if filed:
+            final.pop("schedOps", None)
         a["reply"] = final
         everything_set(a["ask_msg"], final, model="" if target else r["model"])
         files = [{"path": f.get("path"), "size": f.get("size")} for f in (dict_or_empty(r.get("agent")).get("files") or [])
                  if isinstance(f, dict) and f.get("new") is not False]
         self.set(a["id"], status="done", answer=strip_tags(r["content"])[:100000], kind=r["kind"], files=files,
                  task=dict_or_empty(r.get("agent")).get("id") or "", ended=now(), upload=[],
+                 plans=["%s “%s”%s" % (o["op"], one_line(o["name"], 60), " (%s)" % o["when"] if o["op"] == "add" else "")
+                        for o in plans],
                  chat=filed and {"id": filed["id"], "title": filed["title"]} or
                  {"id": EVERYTHING_ID, "title": EVERYTHING_TITLE})
 
@@ -4082,7 +4127,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
            and not (here and dict_or_empty(m.get("desk")).get("chat"))]
     # An AI agent's request (through the connector) always runs with tools (owner, 2026-12-14: "I would like the
     # Claude requests to have tools on. Otherwise the usability is significantly reduced"); the person's own,
-    # from the chat page, as asked, or the way the chat last answered.
+    # from the chat page, as its Tools button says (a page before 2026-12-23: the way the chat last answered).
     tools = (True if a.get("agent") else a["tools"] if a["tools"] is not None
              else (own[-1].get("kind") == "agent" if own else True))
     if a.get("model") and a["model"] not in ids:
@@ -4110,7 +4155,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             if m.get("role") == "assistant" and isinstance(dict_or_empty(m.get("desk")).get("chat"), dict) else m
             for m in msgs])
     else:
-        system = chat_system(conv, summary=not tools)
+        system = chat_system(conv, summary=not tools, sched=bool(tools))
         memory = bool(dict_or_empty(conv.get("memory")).get("save"))
         view = conv
     if tools:
@@ -4119,6 +4164,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         hist, said = history_files([n["slug"] for n in notes] if here else chat_note_slugs(conv)) if memory else ([], "")
         body = {"task": agent_task_text(view, a["text"], a["via"]) + said, "model": model,
                 "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
+                "schedules": sched_info(EVERYTHING_ID if here else str(conv.get("id") or "")),
                 "inherit": quiet_carry(base, key, str(conv.get("id") or ""), str(prev["agent"]["id"]) if prev else "")}
         if system:
             body["system"] = system
@@ -4136,6 +4182,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
             return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory,
+                    "schedules": res.get("schedules"),
                     "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
                     "agent": {"id": tid, "files": res.get("files") or [], "recent": [],
                               "tools": [{"tool": x.get("tool"), "input": x.get("input"), "status": x.get("status")}
@@ -4244,6 +4291,10 @@ def ask_reply(a: Optional[dict]) -> dict:
             where, ", with tools" if a.get("kind") == "agent" else "")
         if a.get("files"):
             t += " Files it made (get_file, id %s): %s." % (a["id"], ", ".join(str(f["path"]) for f in a["files"][:30]))
+        if a.get("plans"):
+            t += (" Schedule changes it suggests, NOT made yet: %s. The person makes them with the Add or Remove "
+                  "button under the answer in “%s” on the chat page; tell them so." % (
+                      "; ".join(a["plans"]), (c or {}).get("title") or EVERYTHING_TITLE))
         return text(t)
     if a["status"] == "error" and a.get("cancel"):
         return text("Stopped by %s. Nothing was added to the person's chats." % a["cancel"])
@@ -7910,6 +7961,7 @@ def selftest() -> int:
                                                   {"path": "../escape.txt", "size": 1}] +
                                         ([{"path": "notes.md", "size": 4, "new": False}] if seen.get("carried_file") else []),
                                         "tools": [{"tool": "websearch", "input": "x", "status": "done"}],
+                                        "schedules": seen.get("agent_sched", []),
                                         "tokens": {"output": 9}, "steps": 2})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/files/out/report.txt":
                 return self.reply(200, None, b"hello")
@@ -8975,6 +9027,46 @@ def selftest() -> int:
         ok(pick_model(b_, k_, "", "") == "other", "prefs: a schedule with no chat and no model uses the default")
         prefs_save(default_model="")
 
+        # a filed request gets the host's schedules tools, like one typed in that chat (owner, 2026-12-23: an
+        # agent's request that ran with tools answered "I can't edit the schedule: Tools is off here")
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        g.update(sched={"v": 2, "home": True, "text": "SCHEDULING-NEEDS-TOOLS"}, updated=g["updated"] + 1)
+        http("PUT", hb + "/api/chats/conv-garden01", H, g)
+        wt = add_schedule(new_schedule("daily 07:00", "Water the beds. " + "y" * 400, tools=True, name="Watering",
+                                       chat="conv-garden01"))
+        seen["agent_sched"] = [{"op": "add", "when": "daily 06:30", "name": "Watering", "task": "Water earlier.",
+                                "tools": True, "quiet": True, "chat": "this"}, {"op": "remove", "name": "Old one"},
+                               {"op": "rm -rf"}, "junk"]
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Water half an hour earlier", "chat": "Garden plan"})
+        v = ask_done(a["id"])
+        seen["agent_sched"] = []
+        task = seen["tasks"][-1]
+        sc = task.get("schedules") or {}
+        ok(v["status"] == "done" and "SCHEDULING-NEEDS-TOOLS" not in task["system"]
+           and [(x["name"], x["when"], x["here"], len(x["task"])) for x in sc.get("list") or [] if x["name"] == "Watering"]
+           == [("Watering", "daily 07:00", True, 416)] and sc["chats"] and sc["windows"]
+           and re.match(r"^UTC[+-]\d\d:\d\d$", sc["utc"]) and sc["tz"],
+           "everything: the agent gets the schedules tools (whole tasks), not the chat's \"needs Tools\" words")
+        g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
+        gops = g["messages"][-1].get("schedOps") or []
+        e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1]
+        ok([(o["op"], o["name"], o["pending"]) for o in gops] == [("add", "Watering", True), ("remove", "Old one", True)]
+           and gops[0]["when"] == "daily 06:30" and gops[0]["quiet"] is True and gops[0]["ask"] == "this"
+           and gops[0]["model"] == g["messages"][-1]["model"] and "chat" not in gops[0]
+           and "schedOps" not in e and e["desk"]["chat"]["msg"] == g["messages"][-1]["id"],
+           "everything: what it asked for waits for Add under the filed reply, and Everything's copy points to it")
+        ok([x["when"] for x in load_schedules() if x["name"] == "Watering"] == ["daily 07:00"],
+           "everything: nothing is scheduled until the person adds it")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Done?", "chat": "Garden plan", "tools": False})
+        ask_done(a["id"])
+        sysm = seen["jobs"][-1][0]["messages"][0]["content"]
+        ok("SCHEDULING-NEEDS-TOOLS" in sysm, "everything: a plain reply is still told scheduling needs Tools")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And now?", "chat": "Garden plan", "tools": True})
+        ask_done(a["id"])
+        ok("(schedules: “Watering” (daily 06:30): suggested, not added yet; remove “Old one”: suggested, not added yet)"
+           in seen["tasks"][-1]["task"], "everything: the next request knows the suggestion is still waiting")
+        remove_schedule(wt["id"])
+
         seen["agent_403"] = True
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Water today?", "chat": "Garden plan"})
         v = ask_done(a["id"])
@@ -9109,6 +9201,11 @@ def selftest() -> int:
         ok(not bad and len(seen["tasks"]) == n_tasks + 1 and len(seen["jobs"]) == n_jobs
            and seen["tasks"][-1]["session"] == "conv-taxes001",
            "everything mcp: an agent's request runs with tools, even in a plain chat and with an old tools false")
+        seen["agent_sched"] = [{"op": "add", "when": "monthly 10 09:00", "name": "Tax check", "task": "Remind me."}]
+        txt, bad = etool("ask", {"message": "Remind me monthly", "chat": "taxes", "wait_seconds": 20})
+        seen["agent_sched"] = []
+        ok(not bad and "NOT made yet: add “Tax check” (monthly 10 09:00)" in txt and "in “Taxes 2026” on the chat page" in txt,
+           "everything mcp: the agent that asked is told a schedule waits for the person's Add")
         seen["agent_403"] = True
         txt, bad = etool("ask", {"message": "Due when?", "chat": "taxes", "wait_seconds": 20})
         seen["agent_403"] = False

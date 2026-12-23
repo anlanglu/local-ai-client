@@ -431,11 +431,15 @@ someone who has read all your chats:
    the start of its summary) and asks a model which chat the request belongs in. A follow-up
    usually goes where the request before it went.
 2. The request runs in that chat as if you had typed it there: with that chat's model, memory,
-   instructions, history and files, and with Tools if that chat's last reply used them.
+   instructions, history and files, and with Tools when the **Tools** button under the message box
+   is on (the same button as in your other chats).
 3. The request and the answer are added to that chat, so it stays complete on all your devices.
    Everything shows the answer too, with **Filed in "…"**: tap it to open that chat.
 4. If no chat fits, Everything answers it itself. It knows the names of your chats and what it
    filed where.
+
+If an answer suggests a schedule (or a change to one), it shows under the answer, both here and in the
+chat it was filed in: press **Add** in either place. The results go to that chat.
 
 Pictures can't go through Everything yet: send them in their chat. Deleting Everything empties it;
 what it filed in other chats stays there.
@@ -508,7 +512,7 @@ Local AI key updates it there by itself; on your other computers, put the new ke
 
 | Tool | What it does |
 |---|---|
-| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. It always runs with Tools, so it can log, edit files and look things up. `chat`: a chat's name, to skip the filing. `files` and `context`: material for the agent's folder (20 MB in all). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit (20 by default, 120 at most). |
+| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. It always runs with Tools, so it can log, edit files, look things up and suggest schedules (you still press **Add** yourself; the agent is told so). `chat`: a chat's name, to skip the filing. `files` and `context`: material for the agent's folder (20 MB in all). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit (20 by default, 120 at most). |
 | `check_ask` | The answer to a request `ask` gave an id for, or how far it has got. |
 | `cancel_ask` | Stops a request that is still working. Nothing is added to its chat; Everything shows it as stopped. |
 | `list_asks` | Recent requests: id, status, the chat each went to and who sent it. |
@@ -518,8 +522,8 @@ Local AI key updates it there by itself; on your other computers, put the new ke
 Good to know:
 
 - An agent with the key, or an app you signed in, can do what you can do in a chat: its requests run
-  in your chats, with your memory, and with Tools (including the MCP servers you connected) when
-  that chat uses them. Let in only agents you trust. Bookings through the home base browser still
+  in your chats, with your memory, and with Tools (including the MCP servers you connected). Let in
+  only agents you trust. Bookings through the home base browser still
   wait for your OK.
 - Unlike the host connector, everything an agent asks is saved in your chats, so you can read it
   and carry on from it. If you'd rather keep something out of a topic chat, ask the agent to send it
