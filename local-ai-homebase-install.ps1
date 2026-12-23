@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-23-0100"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-23-1200"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -4963,7 +4963,7 @@ def oc_message(m: dict) -> dict:
             kind = err.get("type") if isinstance(err, dict) else ""
             if kind not in ("aborted", "interrupted"):
                 error = one_line((err.get("message") or kind) if isinstance(err, dict) else err, 300)
-        return dict(out, role="assistant", parts=parts, done=bool(tm.get("completed")), error=error,
+        return dict(out, role="assistant", parts=parts, done=bool(tm.get("completed")), completed=tm.get("completed") or 0, error=error,
                     model=str((m.get("model") or {}).get("id") or ""), agent=str(m.get("agent") or ""))
     if t == "idle":
         return dict(out, role="status", outcome=str(m.get("outcome") or ""))
@@ -9826,6 +9826,7 @@ def selftest() -> int:
         ok(st == 200 and [m["role"] for m in v["messages"]] == ["user", "assistant", "status"]
            and v["messages"][1]["parts"][1] == {"type": "tool", "name": "shell", "status": "completed", "title": "ls -la",
                                                  "output": "a.txt\n"}
+           and v["messages"][1]["time"] == 3 and v["messages"][1]["completed"] == 4
            and v["messages"][2]["outcome"] == "interrupted" and v["permissions"][0]["resources"] == ["rm -rf build"]
            and v["busy"] and v["stamp"] and v["older"] == ""
            and v["messages"][0]["files"] == [{"n": 0, "name": "shot.png", "mime": "image/png", "image": True}],
