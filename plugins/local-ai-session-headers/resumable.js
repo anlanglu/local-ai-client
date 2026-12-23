@@ -103,7 +103,42 @@ const say = (text) => {
   throw new Error("[local-ai] " + text);
 };
 
+// The rename (2026-12-23): the providers mtplx-* became local-ai-*. A session whose model was
+// picked by hand still names the old provider, and OpenCode answers "Model unavailable" for it
+// (it never reaches the host, so the router's old-name handling can't help). When OpenCode
+// starts, move each such session to the same model under its new name. Sessions on the default
+// model, or on another provider, are left alone; once moved, a session is never touched again.
+export async function moveRenamedSessions(ctx, providerIDs) {
+  const s = ctx && ctx.session;
+  if (!s || typeof s.list !== "function" || typeof s.switchModel !== "function") return 0;
+  const known = new Set(providerIDs);
+  const renamed = (v) => (typeof v === "string" && v.startsWith("mtplx-") ? "local-ai-" + v.slice(6) : v);
+  let cursor;
+  let moved = 0;
+  for (let page = 0; page < 100; page++) {
+    const res = await s.list(cursor ? { cursor, limit: 100 } : { limit: 100 });
+    const list = (res && res.data) || [];
+    for (const info of list) {
+      const m = info && info.model;
+      if (!m || typeof m.providerID !== "string" || !m.providerID.startsWith("mtplx-")) continue;
+      const model = { id: renamed(m.id), providerID: renamed(m.providerID) };
+      if (!known.has(model.providerID)) continue;
+      if (m.variant) model.variant = m.variant;
+      try {
+        await s.switchModel({ sessionID: info.id, model });
+        moved++;
+      } catch {}
+    }
+    cursor = res && res.cursor && res.cursor.next;
+    if (!cursor || !list.length) break;
+  }
+  return moved;
+}
+
 export async function setupResumable(ctx, providerIDs) {
+  // 0. Sessions still on an old provider name (see moveRenamedSessions); in the background.
+  moveRenamedSessions(ctx, providerIDs).catch(() => {});
+
   // 1. Ask the host for a resumable job on every primary chat request.
   const header = (event) => {
     if (event.kind === "primary" && configured() && isOn()) {
