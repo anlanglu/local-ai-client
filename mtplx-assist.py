@@ -118,12 +118,15 @@ CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
-PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit",
-             "mtplx-inkling-2-mini-optimized-quality"]       # as the chat page's PREFERRED
+PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit"]   # as the chat page's PREFERRED
 # The 6-bit Qwen4 packs were retired 2026-12-14; a schedule, request or chat that still names
 # one runs on its 8-bit successor (same base model and access class), as the router does.
+# Inkling and the two Gemmas (retired 2026-12-22) run on the default model of their class.
 SUCCESSOR = {"mtplx-qwen4-35b-a3b": "mtplx-qwen4-35b-a3b-8bit",
-             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
+             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit",
+             "mtplx-inkling-2-mini-optimized-quality": "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-gemma-4-31b": "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-gemma-4-26b-a4b-uncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
 
 
 def current_model(mid: str) -> str:

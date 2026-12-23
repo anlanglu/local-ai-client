@@ -14,7 +14,7 @@ its own installers: `mtplx-homebase-install.sh` (macOS and Linux) and `mtplx-hom
 
 ## What you get
 
-Three local MTPLX chat models run on the host via a FIFO RAM queue/router
+Five local chat models run on the host via a FIFO RAM queue/router
 (port 8100), exposed over Tailscale. You run your own OpenCode locally, so
 only prompts and token streams cross the wire (~1.2 MB/s upload).
 
@@ -24,16 +24,16 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 |---|---|---|
 | `mtplx-qwen48` | Qwen4 35B-A3B 8-bit (the default) | every key |
 | `mtplx-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
-| `mtplx-gemma4u` | Gemma 4 26B-A4B Uncensored (full precision) | restricted |
-| `mtplx-gemma4` | Gemma 4 31B (dense, full precision) | unrestricted |
 | `mtplx-glimmer` | Muse Glimmer 1.5 30B (Meta, dense, full precision) | unrestricted |
 | `mtplx-glimmerou` | Muse Glimmer 1.5 30B OpenUncensored (full precision) | restricted |
 | `mtplx-mistral5u` | Mistral 5 Nano 95B-A7B OpenUncensored (MoE, experts in their native MXFP4) | restricted |
-| `mtplx-inkling` | Inkling 2 Mini | every key |
 
 The 6-bit `mtplx-qwen4` and `mtplx-qwen4ou` were retired on 2026-12-14. Re-run the
 installer with `--update` to drop them from OpenCode; until then the host answers them with
-their 8-bit successors (`mtplx-qwen48` and `mtplx-qwen4ou8`).
+their 8-bit successors (`mtplx-qwen48` and `mtplx-qwen4ou8`). Inkling 2 Mini and both Gemma 4
+models were retired on 2026-12-22 the same way: `--update` drops them, and until then the host
+answers `mtplx-inkling` and `mtplx-gemma4` with `mtplx-qwen48`, and `mtplx-gemma4u` with
+`mtplx-qwen4ou8`.
 
 The installer only writes the models your key may use (the host's `/v1/models`
 answers with exactly those). A *restricted* model needs your key to be granted
@@ -250,7 +250,7 @@ Your API key and the host URL live in `~/.config/opencode/opencode.jsonc`
 
 All providers share these settings:
 
-- **context**: per model, set by the installer to match the host (Qwen4 family 458752, Inkling 196608)
+- **context**: per model, set by the installer to match the host (Qwen4 family and Mistral 5 Nano 458752, Muse Glimmer 131072)
 - **KV cache**: q8
 - **output**: 16384
 - **compaction**: `{ "auto": true, "buffer": "25%" }`

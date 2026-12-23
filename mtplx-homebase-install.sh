@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-22-1100"
+HOMEBASE_INSTALLER_VERSION="2026-12-22-1500"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -378,12 +378,15 @@ CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
-PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit",
-             "mtplx-inkling-2-mini-optimized-quality"]       # as the chat page's PREFERRED
+PREFERRED = ["mtplx-qwen4-35b-a3b-8bit", "mtplx-qwen4-35b-a3b-openuncensored-8bit"]   # as the chat page's PREFERRED
 # The 6-bit Qwen4 packs were retired 2026-12-14; a schedule, request or chat that still names
 # one runs on its 8-bit successor (same base model and access class), as the router does.
+# Inkling and the two Gemmas (retired 2026-12-22) run on the default model of their class.
 SUCCESSOR = {"mtplx-qwen4-35b-a3b": "mtplx-qwen4-35b-a3b-8bit",
-             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
+             "mtplx-qwen4-35b-a3b-openuncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit",
+             "mtplx-inkling-2-mini-optimized-quality": "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-gemma-4-31b": "mtplx-qwen4-35b-a3b-8bit",
+             "mtplx-gemma-4-26b-a4b-uncensored": "mtplx-qwen4-35b-a3b-openuncensored-8bit"}
 
 
 def current_model(mid: str) -> str:

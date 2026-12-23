@@ -94,7 +94,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-22-0900"
+INSTALLER_VERSION="2026-12-22-1500"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -535,7 +535,7 @@ MTPLX_FILL
 cat > "$PLUGIN_DIR/index.js" <<'MTPLX_PLUGIN_INDEX'
 const mtplxProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const mtplxProviderIDs = new Set(["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"]);
+const mtplxProviderIDs = new Set(["mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"]);
 
 const mtplxInjectedOutputCap = 32000;
 const mtplxRequestedOutputHeader = "x-mtplx-max-response-tokens";
@@ -609,7 +609,7 @@ cat > "$PLUGIN_DIR/server.js" <<'MTPLX_PLUGIN_SERVER'
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { MTPLXSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["mtplx-inkling", "mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"];
+const providerIDs = ["mtplx-qwen4ou8", "mtplx-qwen48", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"];
 export default {
   id: "mtplx.session-headers",
   server: MTPLXSessionHeaders,
@@ -2523,11 +2523,8 @@ def load():
 # Build provs from discovered model IDs.
 provs = {}
 for prefix, name, mid_key, display_key in [
-    ("mtplx-inkling",   "MTPLX (Inkling 2 Mini)",            "id",  "Inkling-2-Mini-MTPLX-Optimized-Quality"),
     ("mtplx-qwen4ou8",  "MTPLX (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
     ("mtplx-qwen48",    "MTPLX (Qwen4 35B-A3B 8-bit)","id",  "Qwen4-35B-A3B-oQ8e-mtp"),
-    ("mtplx-gemma4u",   "MTPLX (Gemma 4 26B-A4B Uncensored)","id",  "gemma-4-26B-A4B-it-ultra-uncensored-heretic"),
-    ("mtplx-gemma4",    "MTPLX (Gemma 4 31B)",              "id",  "gemma-4-31B-it"),
     ("mtplx-glimmer",   "MTPLX (Muse Glimmer 1.5 30B)",     "id",  "Muse-Glimmer-1.5-30B"),
     ("mtplx-glimmerou", "MTPLX (Muse Glimmer 1.5 30B OpenUncensored)","id",  "Muse-Glimmer-1.5-30B-Uncensored"),
     ("mtplx-mistral5u", "MTPLX (Mistral 5 Nano 95B-A7B OpenUncensored)","id",  "NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
@@ -2557,11 +2554,8 @@ if _allowed is not None:
 # Context window per provider, matching the host's CONTEXT_WINDOW in
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
-    "mtplx-inkling": 196608,
     "mtplx-qwen4ou8": 458752,
     "mtplx-qwen48": 458752,
-    "mtplx-gemma4u": 262144,
-    "mtplx-gemma4": 98304,
     "mtplx-glimmer": 131072,
     "mtplx-glimmerou": 131072,
     "mtplx-mistral5u": 458752,
@@ -2570,7 +2564,8 @@ CONTEXT = {
 # Providers of models removed from the host. Not offered any more; listed so that
 # --update deletes them from an old config (see the clean-up loop below).
 RETIRED_PROVIDERS = set(["mtplx", "mtplx-27b", "mtplx-35b", "mtplx-flashnext", "mtplx-sushi", "mtplx-qwen4u", "mtplx-qwen35u",
-                         "mtplx-qwen4", "mtplx-qwen4ou"])   # the 6-bit Qwen4 packs, retired 2026-12-14
+                         "mtplx-qwen4", "mtplx-qwen4ou",    # the 6-bit Qwen4 packs, retired 2026-12-14
+                         "mtplx-inkling", "mtplx-gemma4u", "mtplx-gemma4"])   # retired 2026-12-22
 
 # Models that read text only (no vision tower): OpenCode must not send them images.
 TEXT_ONLY = set()
@@ -2616,7 +2611,7 @@ cfg.setdefault("$schema", "https://opencode.ai/config.json")
 # qwen48 default"), else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-gemma4u", "mtplx-gemma4", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u", "mtplx-inkling"]   # qwen48 is the default (2026-12-14)
+PREFERRED = ["mtplx-qwen48", "mtplx-qwen4ou8", "mtplx-glimmer", "mtplx-glimmerou", "mtplx-mistral5u"]   # qwen48 is the default (2026-12-14)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
