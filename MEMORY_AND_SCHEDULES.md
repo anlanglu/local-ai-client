@@ -840,11 +840,8 @@ see "A Windows PC as your home base" above.
   so the host can reuse its cache, which left long chats without their own notes (day-trading
   started before "Options exits" existed; health carried three options notes, not "Health"). Now
   the page takes a fresh copy (`memRefresh`/`memFresh`) when a summary is applied, and when a
-  chat's memory text is older than the current version (`memRenew`). It picks the notes the chat
-  saves to first (`memChatNotes`, most recent first), then by words from the first and latest
-  messages (`memQuery`). A chat started without memory stays without. The home base doesn't take
-  copies; with memory out of reach the page and the home base (`mem_text`) only swap in the current
-  instructions. A compaction marked but never sent (the page closed or slept, `job: ""`) is dropped
+  chat's memory text is old (`memRenew`). A chat started without memory stays without. With memory
+  out of reach the page only swaps in the current instructions. A compaction marked but never sent (the page closed or slept, `job: ""`) is dropped
   after 5 minutes (`compactStuck`): one did that to the health chat on 12-16 and it never compacted
   again.
 - **A full note is tidied, then the save goes in** (owner, 2026-12-18: "auto clean up and compaction,
@@ -891,6 +888,19 @@ see "A Windows PC as your home base" above.
     returns matching history lines, `memory_recall` marks notes that have a history. API:
     `GET /api/memory/history/<slug>` → {slug, path, text}; `GET /api/memory` adds `history`
     {slug: {lines, last}}.
-- A chat keeps its memory text word for word. Text from before `replaces=` (no `v: 2`) gets the
-  current saving instructions in place of its old ones: the page does it once at the next send and
-  stores it (`memRenew`); the home base does it on the fly for English text (`mem_text`).
+- **Only notes about the topic, and no copy stays old** (owner, 2026-12-24: "Why am I seeing day trading
+  messages mixed into my health messages?"). The health chat still had its first copy, from 12-11: three
+  options notes ("sell by Dec 23") and no Health. Two causes:
+  - Notes were the best three by shared words, however weak the match, so any long text got three. Now a
+    note is in only when it is about the text (`notes_about` here, `memAbout` on the page, `NotePick` in the
+    iPhone app; the same rule, checked to pick the same): everyday words don't count, a word counts for more
+    the fewer notes have it, and a note needs its name in the text, or a score close to the best that is
+    also a fair share of the text's words. None when no note fits; at most four (`NOTES_GIVEN`). Over the
+    owner's 183 requests to three chats: a note off the topic in 1 (was 68), one on it in 131 (was 138).
+    Used for a chat's copy, a scheduled run and Everything's own answers. `memory_search` (what an agent asks
+    for itself) is unchanged.
+  - Only the page renewed an old copy, when a message was sent there. A chat that gets its messages through
+    Everything (Claude, say) never did. Now the home base does too (`mem_renewed`), and stores the copy with
+    the answer. Old = an earlier `v` (instructions) or `pick` (how the notes were picked), or a day old with a
+    note in it, or the profile, changed since. The notes a chat keeps come first (`chat_saved_notes`,
+    `memKept`: from its last 30 saves, those it saves to at least a fifth as often as its main one).

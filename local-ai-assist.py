@@ -1223,6 +1223,27 @@ def chat_note_slugs(conv: dict) -> list:
     return list(dict.fromkeys(x for x in out if x))
 
 
+CHAT_SAVES = 30             # the saves looked at to tell which notes a chat keeps
+
+
+def chat_saved_notes(conv: dict) -> list:
+    """The notes a chat keeps: those its latest saves went to, most recent first, without one it saved to only
+    now and then (less than a fifth as often as its main one: 60 saves to "Health", one to "Options positions").
+    The chat page: memKept."""
+    notes, saved = list_notes(), []
+    for m in reversed([m for m in conv.get("messages") or [] if isinstance(m, dict)]):
+        for o in reversed(m.get("memOps") or []):
+            if isinstance(o, dict) and o.get("op") == "remember" and o.get("note") and not o.get("ro") \
+                    and not o.get("undone") and (o.get("done") or o.get("full")):
+                n = find_note(notes, o["note"])
+                if n:
+                    saved.append(n["slug"])
+    saved = saved[:CHAT_SAVES]
+    most = max([saved.count(x) for x in saved], default=0)
+    keep = [x for x in dict.fromkeys(saved) if saved.count(x) * 5 >= most]
+    return [n for x in keep for n in notes if n["slug"] == x]
+
+
 def has_fact(text: str, fact: str) -> bool:
     """Is "- fact" already a line of this text (ignoring case and spacing)? Then a save skips it."""
     want = ("- " + fact).lower()
@@ -1512,6 +1533,55 @@ def memory_search(query: str, limit: int = 3, minimum: int = 2) -> list:
     hits = [h for h in hits if h[0] >= minimum]
     hits.sort(key=lambda h: -h[0])
     return [n for _, n in hits[:limit]]
+
+
+# Words any text shares with any note: they say nothing about its topic (notes_about; the chat page has the same).
+EVERYDAY = set(
+    "add added after again against ago already always another anything ask asked asking back because been before being "
+    "best better between both bring call came check checked checks close closed come day days did does doing done down "
+    "each easy else end enough even ever every everything few find first full get gets getting give given going gone "
+    "good got had has her here high him his hour hours however instead item items keep kept know last late later least "
+    "left less let like line lines list little long look looks lot low made make makes making many max may maybe mean "
+    "might min minutes missing month morning much must need needed needs never new next night nothing now number off "
+    "often old once one only open order other out over own part past per place please point put read really right run "
+    "runs said same saw say says second see send sent set she show since size small something soon start started stay "
+    "step still stop sure take takes tell thank thanks thing things think three through time times today together "
+    "tomorrow tonight too took total try twice two under until update use used using usually want wants way week weeks "
+    "well went were whole within without word words work works year years yes yesterday yet "
+    "jan feb mar apr jun jul aug sep oct nov dec mon tue wed thu fri sat sun "
+    "monday tuesday wednesday thursday friday saturday sunday".split())
+NOTES_GIVEN = 4             # at most this many notes go into a chat's memory copy or a schedule's run
+
+
+def notes_about(text: str) -> list:
+    """The notes that are about the topic of a text (a chat's requests, a schedule's task), best first; none when
+    no note is. Until 2026-12-24 the best three were always given, however weak the match, and a long text shares
+    everyday words ("check", "only", "line") with any note: the health chat was given three options notes, and
+    reminded the owner of trades among their meals. Everyday words don't count now, and the others count for more
+    the fewer notes have them. A note is in when
+      - its whole name (two words or more) is in the text, or
+      - most of its name's words are, and it scores at least a quarter of the best, or
+      - it scores close to the best (45%), and either a note is in by its name, or it shares enough of the
+        text's words (two, and 15%) to be the topic without its name in it.
+    Measured on the owner's 183 requests to three chats: a note off the chat's topic in 1 (before: 68), one on it
+    in 131 (138). The chat page (memAbout) and the iPhone app (NotePick) pick the same way."""
+    q_all, notes = tokens(text), list_notes()
+    q = q_all - EVERYDAY
+    plain = lambda t: " " + re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", str(t or "")).lower()).strip() + " "
+    words = [(tokens(n["title"]), tokens(n["text"])) for n in notes]
+    have = {w: sum(1 for t, b in words if w in t or w in b) for w in q}
+    said, rows = plain(text), []
+    for n, (t, b) in zip(notes, words):
+        name = plain(n["title"])
+        hits = {w: (3 if w in t else 0) + (1 if w in b else 0) for w in q if w in t or w in b}
+        if sum(hits.values()) >= 2:
+            rows.append((n, sum(h / have[w] for w, h in hits.items()),
+                         len(name.split()) > 1 and name in said, len(q_all & t) > len(t) / 2, len(hits)))
+    best = max([r[1] for r in rows], default=0)
+    by_name = [r for r in rows if r[2] or (r[3] and r[1] >= best / 4)]
+    near = [r for r in rows if r not in by_name and r[1] >= 0.45 * best
+            and (by_name or (r[4] >= 2 and r[1] >= 0.15 * len(q)))]
+    return [r[0] for r in sorted(by_name + near, key=lambda r: (not r[2], -r[1]))[:NOTES_GIVEN]]
 
 
 NOTE_NAMES_MAX = 60
@@ -2841,7 +2911,7 @@ def run_schedule(sid: str) -> dict:
         base, key = credentials()
         model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
         use_memory = home or state().get("memory") is True
-        mem_notes = memory_search(s["task"], 3, 3) if use_memory else []
+        mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
         s = dict(s, history=history_files([n["slug"] for n in mem_notes]) if use_memory else ([], ""))
         job = dict(s, task=s["task"] + QUIET_RULE % s["when"]) if quiet else s    # the chat still shows the task as written
@@ -3430,26 +3500,38 @@ def chat_history(conv: dict) -> list:
     return keep
 
 
-MEM_HOWTO_START = "You can save short facts about this person"
+MEM_TEXT_V = 4              # the saving instructions (MEM_HOWTO) in a chat's memory copy
+MEM_PICK = 2                # how a copy's notes were picked: 2 = notes_about and chat_saved_notes (2026-12-24)
+MEM_COPY_S = 24 * 3600      # a copy older than this is taken again when what it holds has changed since
 
 
-MEM_TEXT_V = 4
-
-
-def mem_text(mem: dict) -> str:
-    """A chat's memory text. It is kept word for word for the whole chat, so an older one (v2 added replaces=,
-    v3 "memory is not a log", both 2026-12-18; v4 profile or note, 2026-12-22) gets the current saving
-    instructions in place of its old ones, and from v4 on the names of the notes it doesn't show. The chat page
-    takes a fresh copy then (memRenew, with the notes the chat saves to) and stores it; Chinese ones are left to
-    the page."""
-    t = str(mem.get("text") or "")
-    if mem.get("save") and mem.get("v") != MEM_TEXT_V:
-        i = t.find(MEM_HOWTO_START)
-        if i >= 0:
-            names = "" if "Their other notes, not shown here" in t else note_names(
-                [x.get("slug") for x in mem.get("notes") or [] if isinstance(x, dict)])
-            t = t[:i] + (names + "\n\n" if names else "") + MEM_HOWTO
-    return t
+def mem_renewed(conv: dict, text: str) -> Optional[dict]:
+    """A fresh memory copy for a chat whose copy is old, or None when it can stay (or the chat has none). Only the
+    chat page used to do this, when a message was sent there, so a chat that gets its messages through Everything
+    kept its first copy for good: the health chat still had one from 2026-12-11, with three options notes ("sell by
+    Dec 23") and no Health, on 2026-12-24. Old means: other instructions (`v`), notes picked the old way (`pick`),
+    or a day old with a note or the profile changed since. It is kept with the chat (chat_append), so the chat's
+    opening, and the host's cache of it, stays the same from then on. The chat page: memRenew."""
+    m = conv.get("memory")
+    if not isinstance(m, dict) or not m.get("save") or not m.get("text"):
+        return None
+    profile, notes = read_profile(), list_notes()
+    if m.get("v") == MEM_TEXT_V and m.get("pick") == MEM_PICK:
+        shown = [x.get("slug") for x in m.get("notes") or [] if isinstance(x, dict)]
+        now_ = {n["slug"]: n["text"] for n in notes}
+        same = profile in m["text"] and all(x in now_ and now_[x] in m["text"] for x in shown)
+        if same or ms(now()) - (stamp(m.get("at")) or 0) < MEM_COPY_S * 1000:
+            return None
+    asked = [str(x.get("content") or "") for x in conv.get("messages") or []
+             if isinstance(x, dict) and x.get("role") == "user" and not x.get("sched")]
+    picked = chat_saved_notes(conv)[:NOTES_GIVEN]
+    for n in notes_about("\n".join(asked[:1] + asked[-4:] + [text])):
+        if len(picked) < NOTES_GIVEN and n["slug"] not in [x["slug"] for x in picked]:
+            picked.append(n)
+    block = memory_block(profile, picked, others=True)
+    return {"text": (block + "\n\n" if block else "") + MEM_HOWTO, "v": MEM_TEXT_V, "pick": MEM_PICK, "save": True,
+            "profile": bool(profile), "notes": [{"slug": n["slug"], "title": n["title"]} for n in picked],
+            "at": ms(now())}
 
 
 def chat_system(conv: dict, summary: bool, sched: bool = False) -> str:
@@ -3458,7 +3540,7 @@ def chat_system(conv: dict, summary: bool, sched: bool = False) -> str:
     parts = []
     mem, sc = conv.get("memory"), conv.get("sched")
     if isinstance(mem, dict) and mem.get("text"):
-        parts.append(mem_text(mem))
+        parts.append(mem["text"])
     if isinstance(sc, dict) and sc.get("text") and not sched:
         parts.append(sc["text"])
     if str(conv.get("system") or "").strip():
@@ -3693,15 +3775,18 @@ def everything_set(ask: dict, reply: dict, model: str = "") -> None:
     everything_change(put)
 
 
-def chat_append(cid: str, msgs: list, model: str = "") -> bool:
+def chat_append(cid: str, msgs: list, model: str = "", memory: Optional[dict] = None) -> bool:
     """Add messages the home base made to the end of a chat. False when the chat is gone. A chat with no
-    model yet keeps `model`, the one it was answered with, so a later default doesn't change it."""
+    model yet keeps `model`, the one it was answered with, so a later default doesn't change it. `memory`: the
+    fresh memory copy it was answered with (mem_renewed), unless a device gave the chat a newer one meanwhile."""
     with Locked(me().chats / "chats"):
         cur = pread_json(chat_path(cid), None)
         if not isinstance(cur, dict) or cid in chats_deleted():
             return False
         if model and not cur.get("model"):
             cur["model"] = model
+        if memory and (stamp(dict_or_empty(cur.get("memory")).get("at")) or 0) < memory["at"]:
+            cur["memory"] = memory
         cur["messages"] = list(cur.get("messages") or []) + msgs
         cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
         cur["updated"] = max(ms(now()), (cur.get("updated") or 0) + 1)
@@ -4086,7 +4171,7 @@ class Asks:
             ask = {"id": uuid.uuid4().hex, "role": "user", "content": a["text"], "images": [],
                    "desk": {"via": a["via"], "from": EVERYTHING_ID}}
             mine = dict(reply, memOps=ops) if ops else reply
-            if chat_append(target["id"], [ask, mine], model=r["model"]):
+            if chat_append(target["id"], [ask, mine], model=r["model"], memory=r.get("copy")):
                 filed = {"id": target["id"], "title": chat_title(target), "msg": reply["id"]}
             else:
                 log("everything: the chat %s was deleted meanwhile; the answer stays in Everything" % target["id"])
@@ -4137,9 +4222,12 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     cm = current_model(conv.get("model"))
     model = a.get("model") or (cm if cm in ids else default)
     minutes = a.get("minutes") or AGENT_MINUTES
+    copy = None if here else mem_renewed(conv, a["text"])
+    if copy:
+        conv = dict(conv, memory=copy)
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
-        notes = memory_search(a["text"], 3, 3)
+        notes = notes_about(a["text"])
         mem = memory_block(read_profile(), notes, others=True)
         names = ["- %s%s" % (one_line(chat_title(c), 80), " (pinned)" if c.get("pinned") else "") for c in chats[:40]]
         system = "\n\n".join(x for x in (
@@ -4181,7 +4269,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             res = wait_task(base, key, tid, now() + (minutes + 30) * 60)
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
-            return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory,
+            return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory, "copy": copy,
                     "schedules": res.get("schedules"),
                     "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
                     "agent": {"id": tid, "files": res.get("files") or [], "recent": [],
@@ -4194,7 +4282,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     out = live_chat(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
                     conv.get("id") or EVERYTHING_ID, now() + LIVE_WAIT_S, on_id=lambda j: asks().started_job(a, j))
     return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
-            "usage": out["usage"], "finish": out["finish"], "memory": memory}
+            "usage": out["usage"], "finish": out["finish"], "memory": memory, "copy": copy}
 
 
 ASKS_BY = {}                        # person id -> their Asks
@@ -8156,14 +8244,49 @@ def selftest() -> int:
            "Everything is told the names of the notes it isn't shown (sorted); a scheduled run isn't")
         ok("not shown here" not in memory_block("", [find_note(list_notes(), x) for x in ("Garden", "taxes", "Japan trip")], others=True),
            "no names line when every note is shown")
-        old3 = {"text": blk + "\n\nYou can save short facts about this person ... (v3)", "save": True, "v": 3,
-                "notes": [{"slug": "garden", "title": "Garden"}]}
-        t4 = mem_text(old3)
-        ok(t4.startswith(blk) and t4.endswith(MEM_HOWTO) and "(v3)" not in t4
-           and t4.count('Their other notes, not shown here: "Japan trip", "taxes".\n\nYou can save') == 1,
-           "an older chat's memory text gets the names of the notes it doesn't show, before the new instructions")
-        ok(mem_text(dict(old3, text=t4.replace(MEM_HOWTO, MEM_HOWTO_START + " ... (v3)"))).count("not shown here") == 1,
-           "and never twice")
+        # --- which notes are about a text, and a chat's memory copy taken again when it is old (owner, 2026-12-24:
+        # "Why am I seeing day trading messages mixed into my health messages?")
+        for t_, x in (("Options rules", "- Check the price first, ask before orders over 100\n- Only one open line per call; "
+                                        "never against his cash rule\n- Read the size, give a max, stay short"),
+                      ("Options exits", "- Exits: check every open position; one limit order each\n- GLD 320p TP 5.85, cut 1.95"),
+                      ("Trading check cadence", "- The quiet check runs on market days only; append one log line per run"),
+                      ("Health", "- Protein 130-150 g a day, sat fat under 25 g\n- Lunch and dinner are logged; oil and sugar count")):
+            note_write(slugify(t_), note_file({"title": t_, "text": x}))
+        about = lambda t_: [n["title"] for n in notes_about(t_)]
+        meal = ("Lunch check: read the log in the work folder first. If he already reported lunch, give one short line "
+                "only; ask about protein, oil and sugar, check the day against the health targets, and stop there.")
+        ok(len(memory_search(meal, 3, 3)) == 3 and about(meal) == ["Health"], "notes: a meal task gets Health, not the notes that share its everyday words")
+        note_unlink("health")
+        ok(memory_search(meal, 3, 3) != [] and about(meal) == [],
+           "notes: with no note on the topic yet, a long text gets none (the health chat got three options notes)")
+        note_write("health", note_file({"title": "Health", "text": "- Protein 130-150 g a day\n- Lunch and dinner are logged"}))
+        ok(about("Quiet trading check: run the exits in Options exits, then the Options rules for each order")
+           == ["Options exits", "Options rules", "Trading check cadence"], "notes: a trading task gets the notes it names, and its own")
+        ok(about("what did I have for lunch, was it enough protein?") == ["Health"] and about("hello there") == []
+           and about("which options are there for a new phone?") == [], "notes: a short question still finds its note, one shared word doesn't")
+        said = lambda *t_: [{"role": "assistant", "memOps": [{"op": "remember", "note": x, "done": True}]} for x in t_]
+        keeps = {"messages": [{"role": "user", "content": meal}] + said(*["Health"] * 9 + ["Options exits"]) + [
+            {"role": "assistant", "memOps": [{"op": "remember", "note": "Options rules", "ro": True},
+                                             {"op": "remember", "note": "taxes", "done": True, "undone": True}]}]}
+        ok([n["title"] for n in chat_saved_notes(keeps)] == ["Health"]
+           and [n["title"] for n in chat_saved_notes({"messages": said("Health", "Options exits", "Health")})] == ["Health", "Options exits"],
+           "notes: a chat keeps the notes it saves to, not one it saved to once in a while")
+        old3 = {"text": 'Their saved note "Options exits":\n- sell by Dec 23\n\nYou can save short facts ... (v3)', "save": True, "v": 3,
+                "notes": [{"slug": "options-exits", "title": "Options exits"}], "at": 5}
+        m4 = mem_renewed(dict(keeps, memory=old3), "I had noodles")
+        ok(m4 and [n["title"] for n in m4["notes"]] == ["Health"] and "sell by" not in m4["text"] and "(v3)" not in m4["text"]
+           and m4["text"].endswith(MEM_HOWTO) and 'note "Health":\n- Protein' in m4["text"] and '"Options exits"' in m4["text"]
+           and m4["v"] == MEM_TEXT_V and m4["save"] and m4["at"] > 5,
+           "copy: an old one is taken again: today's notes on the chat's topic, the names of the others, the current instructions")
+        ok(mem_renewed(dict(keeps, memory=m4), "x") is None and mem_renewed(dict(keeps, memory=dict(m4, at=5)), "x") is None
+           and mem_renewed(dict(keeps, memory=dict(m4, pick=1)), "x") and mem_renewed(dict(keeps, memory={"text": "a"}), "x") is None
+           and mem_renewed(keeps, "x") is None, "copy: a current one stays word for word; a chat without memory gets none")
+        memory_save("Weight goal 210", "Health")
+        ok(mem_renewed(dict(keeps, memory=m4), "x") is None
+           and "Weight goal 210" in mem_renewed(dict(keeps, memory=dict(m4, at=ms(now()) - MEM_COPY_S * 1000 - 1)), "x")["text"],
+           "copy: once a day old, it is taken again if a note in it changed")
+        for x in ("options-rules", "options-exits", "trading-check-cadence", "health"):
+            note_unlink(x)
         ok("in one of two places" in MEM_HOWTO and 'Never make a note called \\"Profile\\"' not in MEM_HOWTO
            and 'Never make a note called "Profile"' in MEM_HOWTO and "when a note named above covers the topic, use its exact name" in MEM_HOWTO,
            "the instructions say profile or note, and to use a named note")
@@ -8226,11 +8349,6 @@ def selftest() -> int:
         conv = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "status": "done", "content": "ok",
                                                                  "memOps": ops}]}
         ok("(memory: NOT saved" in agent_task_text(conv, "next", ""), "the next agent task sees it")
-        old = {"text": "Their saved note \"Trades\":\n- a\n\n" + MEM_HOWTO.split(" When something you saved")[0] +
-                       " When they ask you to forget something ...", "save": True}
-        ok(mem_text(old).endswith(MEM_HOWTO) and mem_text(old).startswith("Their saved note")
-           and mem_text(dict(old, v=MEM_TEXT_V)) == old["text"] and mem_text(dict(old, v=2)).endswith(MEM_HOWTO) and mem_text(dict(old, save=False)) == old["text"],
-           "an older chat's saving instructions are brought up to date, once, and only where it saves")
         # --- a full note is tidied by a model, then the save goes in (owner, 2026-12-18: "auto clean up and
         # compaction, instead of just hard failure")
         old_text = "\n".join("- Open list v%d: NVDA, T, GME %s" % (i, "z" * 380) for i in range(10))
@@ -8895,7 +9013,7 @@ def selftest() -> int:
             return v
         t0 = int(now() * 1000)
         garden = {"id": "conv-garden01", "title": "Garden plan", "model": "local-ai-qwen4-35b-a3b-8bit", "updated": t0,
-                  "active": t0, "memory": {"text": "MEMORY-FOR-GARDEN", "save": True},
+                  "active": t0, "memory": {"text": "MEMORY-FROM-LONG-AGO", "save": True, "notes": [{"slug": "old", "title": "Old"}]},
                   "messages": [{"id": "g1", "role": "user", "content": "What should I plant in bed 2?"},
                                {"id": "g2", "role": "assistant", "content": "Tomatoes.", "status": "done",
                                 "kind": "agent", "agent": {"id": "agent_chat0001", "files": [{"path": "plan.md"}]}}]}
@@ -8905,6 +9023,7 @@ def selftest() -> int:
                               {"id": "t2", "role": "assistant", "content": "Jan 15.", "status": "done", "kind": "chat"}]}
         for c in (garden, taxes):
             http("PUT", hb + "/api/chats/" + c["id"], H, c)
+        note_write("garden-beds", note_file({"title": "Garden beds", "text": "- Bed 2 gets the most sun: tomatoes"}))
         ok("everything" in http("GET", hb + "/api/info", H)[1]["features"], "everything: the page is told it can")
         order = [c["id"] for c in desk_chats()]
         seen["job_answer"] = '<think>the garden one</think>{"chat": %d, "why": "garden"}' % (order.index("conv-garden01") + 1)
@@ -8928,13 +9047,27 @@ def selftest() -> int:
         remove_schedule(gq["id"])
         ok(task["inherit"] == ["agent_chat0001", "agent_qgarden1"] and "What should I plant in bed 2?" in task["task"]
            and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
-           and task["system"] == "MEMORY-FOR-GARDEN" and task["session"] == "conv-garden01"
+           and "Bed 2 gets the most sun" in task["system"] and "LONG-AGO" not in task["system"] and task["session"] == "conv-garden01"
            and task["model"] == "local-ai-qwen4-35b-a3b-8bit",
            "everything: it runs as that chat would: tools, history, files (with a quiet check's newer ones), memory, model")
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
            and g["messages"][3]["content"] == "agent answer" and g["messages"][3]["id"] in g["schedIds"]
            and g["updated"] > t0, "everything: the request and answer are added to that chat")
+        ok(g["memory"]["text"] == task["system"] and [x["title"] for x in g["memory"]["notes"]] == ["Garden beds"],
+           "everything: a chat with an old memory copy is answered with a fresh one, which it keeps")
+        memory_save("Bed 3 is empty", "Garden beds")
+        ask_done(http("POST", hb + "/api/everything/asks", H, {"message": "And mint?", "chat": "Garden plan"})[1]["id"])
+        ok(seen["tasks"][-1]["system"] == g["memory"]["text"], "everything: word for word at its next request")
+        note_write("options-rules", note_file({"title": "Options rules", "text": "- Check the price first, give one short line, stop there"}))
+        gs = add_schedule(new_schedule("daily 23:59", "Look at the garden beds: check them first, give one short line only, and stop there", tools=True))
+        run_schedule(gs["id"])
+        ok("Bed 2 gets the most sun" in seen["tasks"][-1]["system"] and "Options rules" not in seen["tasks"][-1]["system"],
+           "a scheduled run gets the notes its task is about, no others")
+        remove_schedule(gs["id"])
+        note_unlink("options-rules")
+        http("PUT", hb + "/api/chats/conv-garden01", H, dict(g, updated=int(now() * 1000) + 5))
+        note_unlink("garden-beds")
         e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
         ok(e["messages"][-1]["status"] == "done" and e["messages"][-1]["desk"]["chat"]["id"] == "conv-garden01"
            and e["messages"][-1]["content"] == "agent answer" and e["messages"][-1]["agent"]["id"] == "agent_abcdefgh"
@@ -8944,7 +9077,7 @@ def selftest() -> int:
         note_write("cat-names", note_file({"title": "Cat names", "text": "- Likes short cat names"}))
         with Locked(me().profile):
             history_add("cat-names", "Cat names", ["- Dec 2: shortlist Miso, Tofu"], "2026-12-09 08:00:00")
-        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "A good name for a cat?"})
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Any ideas for cat names?"})
         v = ask_done(a["id"])
         task = seen["tasks"][-1]
         ok([f["path"] for f in task.get("files") or []] == ["memory/cat-names-history.md"]
