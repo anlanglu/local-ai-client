@@ -62,6 +62,7 @@ system's own copy, e.g. Ubuntu's python3-cryptography, when there is one).
 import base64
 import calendar
 import datetime as dt
+import gzip
 import hashlib
 import hmac
 import json
@@ -112,6 +113,7 @@ MEM = HOME / "memory"
 NOTES = MEM / "notes"
 PROFILE = MEM / "profile.md"
 CHATS = HOME / "chats"
+GZIP_MIN = 2000            # answers longer than this are compressed for clients that take gzip
 SCHEDULES = HOME / "schedules.json"
 RESULTS = HOME / "schedules" / "results"
 STATE = HOME / "client-state.json"
@@ -3079,6 +3081,19 @@ def chat_get(cid: str) -> Optional[dict]:
     return pread_json(chat_path(cid), None)
 
 
+def slim_chat(conv: dict) -> dict:
+    """The chat without its pictures, each message saying how many were left out (`picsLeft`): for a page
+    that has them already and takes in a newer copy. On 2026-12-25 the owner's health chat was 2.5 MB,
+    1.7 of it four photos, fetched whole by a phone after every change."""
+    out = []
+    for m in conv.get("messages") or []:
+        if isinstance(m, dict) and isinstance(m.get("images"), list) and m["images"]:
+            m = dict(m, picsLeft=len(m["images"]))
+            del m["images"]
+        out.append(m)
+    return dict(conv, messages=out)
+
+
 def chat_put(cid: str, conv: dict) -> dict:
     """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one.
     One exception: a scheduled result the home base added to this chat (listed in `schedIds`) that
@@ -3146,10 +3161,11 @@ def keep_pictures(conv: dict, cur: dict) -> tuple:
         return conv, 0
     kept, out = 0, []
     for m in conv.get("messages") or []:
-        if (isinstance(m, dict) and m.get("dropped") and not m.get("images")
+        if (isinstance(m, dict) and (m.get("dropped") or m.get("picsLeft")) and not m.get("images")
                 and isinstance(m.get("id"), str) and m["id"] in had):
             m = dict(m, images=had[m["id"]])
             m.pop("dropped", None)
+            m.pop("picsLeft", None)
             kept += len(m["images"])
         out.append(m)
     return (dict(conv, messages=out), kept) if kept else (conv, 0)
@@ -6326,9 +6342,16 @@ def make_handler(home: Home):
 
         def send(self, code: int, obj) -> None:
             data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            # a chat's text shrinks to about a fifth, in ~15 ms: seconds less for a phone away from home
+            small = len(data) > GZIP_MIN and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            if small:
+                data = gzip.compress(data, 5)
             self.send_response(code)
             self.cors()
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if small:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -6368,7 +6391,7 @@ def make_handler(home: Home):
             self.cors()
             self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Access-Control-Max-Age", "86400")     # a browser keeps it up to its own limit
             if self.headers.get("Access-Control-Request-Private-Network") == "true":
                 self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Content-Length", "0")
@@ -6448,7 +6471,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs"]
+                         "everything", "prefs", "chat-slim"]
                 if mine.owner:
                     feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -6463,7 +6486,7 @@ def make_handler(home: Home):
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
             if p[:1] == ["chats"]:
-                return self.chats(method, p[1:])
+                return self.chats(method, p[1:], q)
             if p[:1] == ["schedules"]:
                 return self.schedules(method, p[1:])
             if p == ["prefs"]:
@@ -7108,11 +7131,13 @@ def make_handler(home: Home):
                     return self.send(200, {"ok": history_drop(p[1], (q.get("at") or [""])[0])})
             return self.send(404, {"error": "not found"})
 
-        def chats(self, method: str, p: list) -> None:
+        def chats(self, method: str, p: list, q: dict) -> None:
             if p == [] and method == "GET":
                 return self.send(200, chat_list())
             if len(p) == 1 and method == "GET":
                 c = chat_get(p[0])
+                if c and (q.get("pics") or [""])[0] == "0":
+                    c = slim_chat(c)
                 return self.send(200, c) if c else self.send(404, {"error": "no such chat"})
             if len(p) == 1 and method == "PUT":
                 r = chat_put(p[0], self.body())
@@ -8756,6 +8781,30 @@ def selftest() -> int:
         ok(st == 200 and v.get("kept") == 0 and g["messages"][0]["images"] == []
            and g["messages"][2].get("dropped") == 1 and g["messages"][2]["images"] == [],
            "only pictures a full browser left out come back")
+        # a page that has the pictures asks for the chat without them (owner, 2026-12-25: slow to load)
+        whole = http("GET", hb + "/api/chats/conv-pics0001", H)[1]
+        st, slim = http("GET", hb + "/api/chats/conv-pics0001?pics=0", H)
+        ok(st == 200 and [m.get("picsLeft") for m in slim["messages"]] == [None, None, None, None, 1]
+           and "QkJC" not in json.dumps(slim) and "chat-slim" in http("GET", hb + "/api/info", H)[1]["features"]
+           and dict(slim, messages=0) == dict(whole, messages=0)
+           and [m.get("content") for m in slim["messages"]] == [m.get("content") for m in whole["messages"]],
+           "a chat without its pictures, saying how many each message had")
+        st, v = http("PUT", hb + "/api/chats/conv-pics0001", H, dict(slim, updated=4000))
+        g = http("GET", hb + "/api/chats/conv-pics0001", H)[1]
+        ok(st == 200 and v.get("kept") == 1 and g["messages"][4]["images"] == [pic[1]] and "picsLeft" not in g["messages"][4],
+           "such a copy sent back loses no picture")
+
+        def packed(accept, path="/api/chats/conv-pics0001"):
+            rq = urllib.request.Request(hb + path, headers=dict({"Authorization": "Bearer " + home_token(KEY)}, **accept))
+            with urllib.request.urlopen(rq, timeout=10) as r:
+                return r.headers.get("Content-Encoding"), int(r.headers["Content-Length"]), r.read()
+        http("PUT", hb + "/api/chats/conv-pics0001", H, dict(g, updated=5000, messages=[
+            {"id": "z1", "role": "user", "content": "the same words again, 你好 " * 400}]))
+        enc, size, raw = packed({"Accept-Encoding": "gzip, br"})
+        plain = packed({})
+        ok(enc == "gzip" and size == len(raw) and size * 5 < plain[1] and gzip.decompress(raw) == plain[2] and plain[0] is None,
+           "a long answer is sent compressed to those who take it: %d of %d bytes" % (size, plain[1]))
+        ok(packed({"Accept-Encoding": "gzip"}, "/api/ping")[0] is None, "a short one as it is")
         http("DELETE", hb + "/api/chats/conv-pics0001", H)
 
         st, s2 = http("POST", hb + "/api/schedules", H, {"when": "weekdays 07:30", "task": "Morning brief"})
