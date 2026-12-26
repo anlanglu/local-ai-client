@@ -3057,10 +3057,22 @@ def chats_deleted() -> dict:
     return pread_json(me().chats / "deleted.json", {})
 
 
+CHAT_ROWS = {}              # a chat file's path -> (its time and size, its row in the list)
+
+
 def chat_list() -> dict:
-    out = []
+    out, seen = [], set()
     for f in me().chats.glob("*.json"):
         if f.name == "deleted.json":
+            continue
+        try:
+            st = f.stat()
+        except OSError:     # deleted this moment
+            continue
+        mark, had = (st.st_mtime_ns, st.st_size, st.st_ino), CHAT_ROWS.get(str(f))
+        seen.add(str(f))
+        if had and had[0] == mark:      # a phone asks often, and reading every chat for its name took longest
+            out.append(dict(had[1]))
             continue
         try:
             c = pread_json(f, None)
@@ -3068,9 +3080,14 @@ def chat_list() -> dict:
             log("chats: %s can't be opened; left out" % f.stem)
             continue
         if isinstance(c, dict):
-            out.append({"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
-                        "created": c.get("created", 0), "live": c.get("live") or None,
-                        "scheduled": c.get("scheduled") or None})
+            row = {"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
+                   "created": c.get("created", 0), "live": c.get("live") or None,
+                   "scheduled": c.get("scheduled") or None}
+            CHAT_ROWS[str(f)] = (mark, row)
+            out.append(dict(row))
+    here = str(me().chats) + os.sep
+    for k in [k for k in list(CHAT_ROWS) if k.startswith(here) and k not in seen]:
+        CHAT_ROWS.pop(k, None)
     out.sort(key=lambda c: -(c["updated"] or 0))
     return {"chats": out, "deleted": chats_deleted()}
 
@@ -3094,6 +3111,135 @@ def slim_chat(conv: dict) -> dict:
     return dict(conv, messages=out)
 
 
+# A device keeps part of a chat (owner, 2026-12-26: "i think we dont need that much data stored locally on the phone.
+# it's ok for everything to be stored at the home base, and on the home or the browser, it should only keep 2 days at
+# most, and i think it's ok to offload images"). The owner's four chats were 4.1 MB, 0.4 of it from the last two days,
+# and a phone read, wrote and sent a chat whole at every message (the health chat: 2.6 MB each time).
+#   GET  chats/<id>?part=1&since=<ms>   the chat with its messages from <since> on, without pictures (`picsLeft`: how
+#        many), and `earlier` {n, last, first, agent, saves} when some are left out: how many, the id of the last of
+#        them, and what the page needs to know of them. least=<n>: at least the newest n. ctx=1: also what the
+#        model still reads (all after the summary). from=<id>: at least from that message on.
+#   GET  chats/<id>/messages?upto=<id>&n=40     the ones before, a page at a time
+#   GET  chats/<id>/pics, /pics/<message id>/<k>     which messages have pictures here; one picture, as a file
+#   PUT  chats/<id> with `earlier`: the messages up to and including `earlier.last` stay as they are here (join_part)
+# A chat a device knows only by name is a `stub`: it says so when it renames or pins it, and all else stays.
+PART_MOST = 400
+
+
+def msg_time(m: dict) -> float:
+    """When a message was written, in ms (0: it doesn't say; the page's own messages from the person don't)."""
+    for v in (m.get("started"), m.get("ended"), m.get("at"), dict_or_empty(m.get("sched")).get("at")):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return v * 1000 if v < 1e11 else v
+    return 0
+
+
+def msgs_of(conv: dict) -> list:
+    return [m for m in conv.get("messages") or [] if isinstance(m, dict)]
+
+
+def turn_start(msgs: list, i: int) -> int:
+    """Not a reply without what it answers: one earlier when the part would start with it."""
+    return i - 1 if 0 < i < len(msgs) and msgs[i].get("role") == "assistant" and msgs[i - 1].get("role") == "user" else i
+
+
+def earlier_of(msgs: list, i: int) -> Optional[dict]:
+    """What a device is told about the first i messages, which it doesn't get."""
+    if i <= 0:
+        return None
+    saves, first = [], ""
+    for m in reversed(msgs[:i]):
+        for o in reversed(m.get("memOps") or []):
+            if len(saves) < CHAT_SAVES and isinstance(o, dict) and o.get("op") == "remember" and o.get("note") \
+                    and not o.get("ro") and not o.get("undone") and (o.get("done") or o.get("full")):
+                saves.append(str(o["note"])[:80])       # which notes the chat keeps (chat_saved_notes, the page's memKept)
+    for m in msgs[:i]:
+        if m.get("role") == "user" and m.get("content"):
+            first = str(m["content"])[:500]             # its automatic name, and what the chat is about
+            break
+    return {"n": i, "last": msgs[i - 1].get("id"), "first": first, "saves": saves,
+            "agent": any(m.get("kind") == "agent" for m in msgs[:i])}
+
+
+def part_chat(conv: dict, since: float, least: int = 0, ctx: bool = False, first: str = "") -> dict:
+    msgs = msgs_of(conv)
+    i, t = len(msgs), float("inf")
+    while i > 0:
+        at = msg_time(msgs[i - 1]) or t         # one that doesn't say: as the one after it
+        if at < since:
+            break
+        i, t = i - 1, at
+    i = min(i, max(0, len(msgs) - max(0, least)))
+    ids = {m.get("id"): k for k, m in enumerate(msgs)}
+    if ctx:
+        i = min(i, ids.get(dict_or_empty(conv.get("summary")).get("upTo"), -1) + 1)
+    if first:
+        i = min(i, ids.get(first, i))
+    i = turn_start(msgs, i)
+    out = slim_chat(dict(conv, messages=msgs[i:]))
+    e = earlier_of(msgs, i)
+    if e:
+        out["earlier"] = e
+    return out
+
+
+def part_page(conv: dict, upto: str, n: int) -> Optional[dict]:
+    """The n messages up to and including `upto` (what a device calls earlier.last), and what is before them."""
+    msgs = msgs_of(conv)
+    end = next((k for k, m in enumerate(msgs) if m.get("id") == upto), -1) + 1
+    if not end:
+        return None
+    a = turn_start(msgs, max(0, end - max(1, min(n, PART_MOST))))
+    return {"messages": slim_chat({"messages": msgs[a:end]})["messages"], "earlier": earlier_of(msgs, a),
+            "updated": conv.get("updated")}
+
+
+def join_part(conv: dict, cur: Optional[dict]) -> dict:
+    """The whole chat from a device's copy: what it didn't have (`earlier`, a `stub`) comes from the one here. Also
+    when a copy starts in the middle of the chat without saying so: no device takes messages out at the beginning."""
+    part, stub = conv.get("earlier"), conv.get("stub") is True
+    conv = {k: v for k, v in conv.items() if k not in ("earlier", "stub")}
+    if not isinstance(cur, dict):
+        return conv
+    mine, had = msgs_of(conv), msgs_of(cur)
+    where = {m.get("id"): k for k, m in enumerate(had)}
+    shared = [where[m.get("id")] for m in mine if m.get("id") in where]
+    if stub:                # what it wrote before it had the chat goes after all of it
+        cut = len(had)
+    elif isinstance(part, dict) and part.get("last") in where:
+        cut = where[part["last"]] + 1
+    elif part:
+        cut = min(shared) if shared else len(had)       # its last one is gone here: up to the first both have
+    else:
+        cut = where.get(mine[0].get("id"), 0) if mine else 0
+    if stub:            # it knows the chat's name, pin and model only: no pin in it is a pin taken off
+        conv = dict({k: v for k, v in cur.items() if k not in ("pinned", "named")}, **conv)
+    if cut:
+        ids = set(m.get("id") for m in mine)
+        conv = dict(conv, messages=[m for m in had[:cut] if m.get("id") not in ids] + mine)
+    return conv
+
+
+PIC_URL = re.compile(r"^data:(image/(?:jpeg|png|webp|gif|heic|heif|avif));base64,", re.I)
+
+
+def chat_pics(conv: dict) -> dict:
+    return {str(m["id"]): len(m["images"]) for m in msgs_of(conv)
+            if isinstance(m.get("id"), str) and isinstance(m.get("images"), list) and m["images"]}
+
+
+def chat_pic(conv: dict, mid: str, k: int) -> Optional[tuple]:
+    """(type, bytes) of a message's picture k."""
+    m = next((m for m in msgs_of(conv) if m.get("id") == mid), None)
+    pics = m.get("images") if m and isinstance(m.get("images"), list) else []
+    url = pics[k] if 0 <= k < len(pics) and isinstance(pics[k], str) else ""
+    kind = PIC_URL.match(url)
+    try:
+        return (kind.group(1).lower(), base64.b64decode(url[kind.end():])) if kind else None
+    except ValueError:
+        return None
+
+
 def chat_put(cid: str, conv: dict) -> dict:
     """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one.
     One exception: a scheduled result the home base added to this chat (listed in `schedIds`) that
@@ -3102,7 +3248,8 @@ def chat_put(cid: str, conv: dict) -> dict:
     Pictures are kept too: a browser whose storage is full saves its own copy of older chats
     without their pictures (the message says how many with `dropped`), and after a reload that is
     the copy it has. When it changes such a chat, the pictures this copy has are put back
-    (`kept`), so the chat never loses them here (owner, 2026-12-18)."""
+    (`kept`), so the chat never loses them here (owner, 2026-12-18).
+    A device that keeps part of a chat sends that part: the rest stays (join_part, 2026-12-26)."""
     if not CHAT_ID.match(cid) or not isinstance(conv, dict) or conv.get("id") != cid:
         raise Fail("bad chat")
     for k in ("updated", "created", "active"):
@@ -3122,6 +3269,9 @@ def chat_put(cid: str, conv: dict) -> dict:
                 return {"ok": False, "deleted": gone[cid]}
             del gone[cid]
             pwrite(me().chats / "deleted.json", json.dumps(gone))
+        if conv.get("stub") is True and not isinstance(cur, dict):
+            return {"ok": False, "missing": True}       # a name without its chat (another home base's): nothing to keep
+        conv = join_part(conv, cur)
         if isinstance(cur, dict):
             seen = set(x for x in conv.get("schedIds") or [] if isinstance(x, str))
             unseen = [x for x in cur.get("schedIds") or [] if isinstance(x, str) and x not in seen]
@@ -6474,7 +6624,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim"]
+                         "everything", "prefs", "chat-slim", "chat-part"]
                 if mine.owner:
                     feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -6679,7 +6829,10 @@ def make_handler(home: Home):
                 tools = b.get("tools")
                 a = asks().start(str(b.get("message") or ""), str(b.get("chat") or ""),
                                  tools if isinstance(tools, bool) else None)
-                return self.send(202, dict(asks().public(a), conv=chat_get(EVERYTHING_ID)))
+                c, since = chat_get(EVERYTHING_ID), b.get("since")
+                if c and isinstance(since, (int, float)) and not isinstance(since, bool):
+                    c = part_chat(c, since)     # a page that keeps the last days only
+                return self.send(202, dict(asks().public(a), conv=c))
             if len(p) == 2 and p[0] == "asks" and method == "GET":
                 try:
                     wait = float((q.get("wait") or ["0"])[0])
@@ -7134,14 +7287,44 @@ def make_handler(home: Home):
                     return self.send(200, {"ok": history_drop(p[1], (q.get("at") or [""])[0])})
             return self.send(404, {"error": "not found"})
 
+        @staticmethod
+        def num(q: dict, name: str, other: float) -> float:
+            try:
+                v = float((q.get(name) or [other])[0])
+            except ValueError:
+                return other
+            return v if abs(v) < 1e15 else other        # (nan and inf too)
+
+        def send_file(self, kind: str, data: bytes) -> None:
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", kind)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")       # the page keeps it while it is open, the browser never
+            self.end_headers()
+            self.wfile.write(data)
+
         def chats(self, method: str, p: list, q: dict) -> None:
             if p == [] and method == "GET":
                 return self.send(200, chat_list())
             if len(p) == 1 and method == "GET":
                 c = chat_get(p[0])
-                if c and (q.get("pics") or [""])[0] == "0":
+                if c and (q.get("part") or [""])[0] == "1":
+                    c = part_chat(c, self.num(q, "since", 0), int(self.num(q, "least", 0)),
+                                  (q.get("ctx") or [""])[0] == "1", (q.get("from") or [""])[0])
+                elif c and (q.get("pics") or [""])[0] == "0":
                     c = slim_chat(c)
                 return self.send(200, c) if c else self.send(404, {"error": "no such chat"})
+            if len(p) == 2 and p[1] in ("messages", "pics") and method == "GET":
+                c = chat_get(p[0])
+                v = c and ({"pics": chat_pics(c)} if p[1] == "pics" else
+                           part_page(c, (q.get("upto") or [""])[0], int(self.num(q, "n", 40))))
+                return self.send(200, v) if v else self.send(404, {"error": "no such chat or message"})
+            if len(p) == 4 and p[1] == "pics" and method == "GET" and re.match(r"^\d{1,3}$", p[3]):
+                c = chat_get(p[0])
+                got = chat_pic(c, p[2], int(p[3])) if c else None
+                return self.send_file(got[0], got[1]) if got else self.send(404, {"error": "no such picture"})
             if len(p) == 1 and method == "PUT":
                 r = chat_put(p[0], self.body())
                 return self.send(200 if r["ok"] else 409, r)
@@ -8809,6 +8992,90 @@ def selftest() -> int:
            "a long answer is sent compressed to those who take it: %d of %d bytes" % (size, plain[1]))
         ok(packed({"Accept-Encoding": "gzip"}, "/api/ping")[0] is None, "a short one as it is")
         http("DELETE", hb + "/api/chats/conv-pics0001", H)
+        # a device that keeps part of a chat (2026-12-26)
+        day, t0 = 86400e3, now() * 1000
+        pic = lambda c: "data:image/jpeg;base64," + base64.b64encode(c * 50).decode()
+        def turns(n, start):        # question (the page gives it no time) and answer, `n` pairs, half a day apart
+            out = []
+            for k in range(n):
+                at = start + k * day / 2
+                out += [dict({"id": "q%d" % k, "role": "user", "content": "Question %d" % k}, **({"images": [pic(b"%d" % k)]} if k % 5 == 1 else {})),
+                        {"id": "a%d" % k, "role": "assistant", "kind": "agent", "status": "done", "started": at, "ended": at + 9e3, "content": "Answer %d" % k,
+                         "memOps": [{"op": "remember", "note": "Health", "text": "x", "done": True}] if k in (3, 11) else []}]
+            return out
+        PC = hb + "/api/chats/conv-part0001"
+        long = {"id": "conv-part0001", "title": "Long", "model": "m", "system": "Be brief.", "created": 5, "updated": t0 - 1e4, "schedIds": ["a2"],
+                "memory": {"text": "MEM"}, "pinned": 7, "named": True, "summary": {"text": "SO FAR", "upTo": "a9"}, "messages": turns(20, t0 - 9.6 * day)}
+        ok(http("PUT", PC, H, long)[0] == 200 and "chat-part" in http("GET", hb + "/api/info", H)[1]["features"], "part: a chat of ten days")
+        ids = lambda c: [m["id"] for m in c["messages"]]
+        every = ids(long)
+        st, two = http("GET", PC + "?part=1&since=%d" % (t0 - 2 * day), H)
+        ok(st == 200 and ids(two) == every[32:] and two["system"] == "Be brief." and two["earlier"]["n"] == 32
+           and two["earlier"]["last"] == "a15" and two["earlier"]["agent"] is True and two["earlier"]["first"] == "Question 0"
+           and two["earlier"]["saves"] == ["Health", "Health"], "part: the last two days, and what is before them: %s" % two.get("earlier"))
+        ok(ids(http("GET", PC + "?part=1&since=%d&ctx=1" % (t0 - 2 * day), H)[1]) == every[20:]
+           and ids(http("GET", PC + "?part=1&since=%d&least=11" % t0, H)[1]) == every[28:]
+           and ids(http("GET", PC + "?part=1&since=%d&from=q3" % t0, H)[1]) == every[6:]
+           and ids(http("GET", PC + "?part=1&since=%d" % t0, H)[1]) == []
+           and "earlier" not in http("GET", PC + "?part=1&since=0", H)[1]
+           and http("GET", PC + "?part=1&since=nan&least=x", H)[0] == 200,
+           "part: with what the model still reads, at least so many (a turn whole), from a message on, none, all")
+        st, pg = http("GET", PC + "/messages?upto=a15&n=5", H)
+        ok(st == 200 and ids(pg) == every[26:32] and pg["earlier"]["last"] == "a12" and pg["earlier"]["n"] == 26
+           and http("GET", PC + "/messages?upto=a2&n=99", H)[1]["earlier"] is None and http("GET", PC + "/messages?upto=nope", H)[0] == 404,
+           "part: the page before it, and the first")
+        ok(http("GET", PC + "/pics", H)[1] == {"pics": {"q1": 1, "q6": 1, "q11": 1, "q16": 1}} and pic(b"16") not in json.dumps(two)
+           and next(m for m in two["messages"] if m["id"] == "q16")["picsLeft"] == 1, "part: which messages have pictures")
+        rq = urllib.request.Request(PC + "/pics/q16/0", headers={"Authorization": "Bearer " + H})
+        with urllib.request.urlopen(rq, timeout=10) as r:
+            ok(r.read() == b"16" * 50 and r.headers["Content-Type"] == "image/jpeg" and r.headers["Cache-Control"] == "no-store",
+               "part: one picture, as a file nothing keeps")
+        ok(http("GET", PC + "/pics/q16/1", H)[0] == 404 and http("GET", PC + "/pics/q0/0", H)[0] == 404
+           and http("GET", PC + "/pics/q16/0", "nope")[0] == 401, "part: no such picture, and never without the key")
+        # sent back: a new turn, a change in the part, and nothing lost
+        back = json.loads(json.dumps(two))
+        back["messages"][-1]["content"] = "Edited"
+        back["messages"] += [{"id": "q20", "role": "user", "content": "New", "images": [pic(b"n")]}, {"id": "a20", "role": "assistant", "status": "done", "started": t0, "content": "Sure"}]
+        back["updated"] = t0
+        st, v = http("PUT", PC, H, back)
+        g = http("GET", PC, H)[1]
+        ok(st == 200 and ids(g) == every + ["q20", "a20"] and g["messages"][39]["content"] == "Edited" and "earlier" not in g
+           and chat_pics(g) == {"q1": 1, "q6": 1, "q11": 1, "q16": 1, "q20": 1} and g["messages"][32].get("images") == long["messages"][32].get("images")
+           and not any("picsLeft" in m for m in g["messages"]), "part: sent back, the chat is whole again, pictures too")
+        ok(http("PUT", PC, H, dict(back, updated=t0 - 5e5))[0] == 409, "part: an older part is refused like an older chat")
+        # its last reply tried again: that one goes, the rest stays
+        redo = dict(back, updated=t0 + 1, messages=back["messages"][:-1] + [{"id": "a20b", "role": "assistant", "status": "done", "started": t0, "content": "Again"}])
+        http("PUT", PC, H, redo)
+        ok(ids(http("GET", PC, H)[1]) == every + ["q20", "a20b"], "part: a retried reply is replaced")
+        # the last message it doesn't have is gone here: up to the first both have
+        odd = dict(redo, updated=t0 + 2, earlier=dict(two["earlier"], last="gone"))
+        http("PUT", PC, H, odd)
+        ok(ids(http("GET", PC, H)[1]) == every + ["q20", "a20b"], "part: joined where the two meet")
+        # a copy that lost its mark (a page from before parts, say) can't cut the beginning off
+        bare = {k: v for k, v in dict(redo, updated=t0 + 3).items() if k != "earlier"}
+        http("PUT", PC, H, bare)
+        ok(ids(http("GET", PC, H)[1]) == every + ["q20", "a20b"], "part: a copy that starts in the middle keeps the beginning")
+        # known by name only: renamed, unpinned
+        st, v = http("PUT", PC, H, {"id": "conv-part0001", "title": "Renamed", "named": True, "stub": True, "messages": [], "earlier": {"n": 42, "last": "a20b"}, "updated": t0 + 4})
+        g = http("GET", PC, H)[1]
+        ok(st == 200 and g["title"] == "Renamed" and "pinned" not in g and "stub" not in g and g["memory"]["text"] == "MEM" and g["summary"]["upTo"] == "a9"
+           and ids(g) == every + ["q20", "a20b"], "part: a chat known by name is renamed and unpinned, all else stays")
+        ok(http("PUT", hb + "/api/chats/conv-stub0001", H, {"id": "conv-stub0001", "title": "X", "stub": True, "messages": [], "updated": 5})[1].get("missing")
+           and http("GET", hb + "/api/chats/conv-stub0001", H)[0] == 404, "part: a name without its chat makes no chat")
+        # a scheduled result that came while the part was away is kept, at the end
+        with as_person(OWNER):
+            c = chat_get("conv-part0001")
+            c["messages"].append({"id": "sr1", "role": "assistant", "status": "done", "started": t0, "content": "Scheduled"})
+            c["schedIds"] = c["schedIds"] + ["sr1"]
+            pwrite(chat_path("conv-part0001"), json.dumps(c))
+        st, v = http("PUT", PC, H, dict(redo, updated=t0 + 9))
+        ok(v.get("merged") and ids(http("GET", PC, H)[1]) == every + ["q20", "a20b", "sr1"], "part: a scheduled result it never had stays")
+        rows = {c["id"]: c for c in http("GET", hb + "/api/chats", H)[1]["chats"]}
+        http("PUT", PC, H, {"id": "conv-part0001", "title": "Again", "named": True, "stub": True, "messages": [], "updated": t0 + 1e6})
+        rows2 = {c["id"]: c for c in http("GET", hb + "/api/chats", H)[1]["chats"]}
+        ok(rows["conv-part0001"]["title"] == "Long" and rows2["conv-part0001"]["title"] == "Again", "the list shows a change at once: %s %s" % (rows["conv-part0001"]["title"], rows2["conv-part0001"]["title"]))
+        http("DELETE", PC, H)
+        ok("conv-part0001" not in [c["id"] for c in http("GET", hb + "/api/chats", H)[1]["chats"]], "and a deleted chat leaves it")
 
         st, s2 = http("POST", hb + "/api/schedules", H, {"when": "weekdays 07:30", "task": "Morning brief"})
         ok(st == 200 and s2["when"] == "weekdays 07:30", "add schedule over HTTP")

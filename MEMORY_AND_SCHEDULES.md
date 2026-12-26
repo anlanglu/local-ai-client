@@ -347,12 +347,22 @@ stream word by word, as before. A reply being written on your laptop can be foll
 on your phone. If the home base is off, chats still work; memory and syncing pause until
 it is back.
 
-Pictures you attach stay on the home base. A browser keeps its own copy of your chats too,
-and that space is small (Safari gives a site about 5 MB). When it fills up, the page keeps
-older chats there without their pictures and says so ("Storage was full: pictures in older
-chats were removed from this browser."). With a home base, opening such a chat brings its
-pictures back, and changing it on that device never takes them off the home base. Without
-one, those pictures are gone from that browser.
+**What your phone and browsers keep** (home base version 2026-12-26-1500 or later). Your chats live
+on the home base; a phone or a browser keeps the last two days of them, so it opens at once and
+stays quick:
+- Older messages: tap **Show Earlier Messages** at the top of a chat. A chat you haven't used for
+  two days is kept by name and comes back when you open it.
+- Pictures go from the device once the home base has them, and come back when you look at them.
+- Nothing goes from a device before the home base has it. A message or picture sent while the home
+  base is out of reach stays there until it has been saved.
+- When the home base can't be reached, you can read the last two days and keep chatting. The model
+  then gets the chat's summary and what is on the device, and the reply says so.
+- So the home base holds the only full copy: back it up (on a Mac, Time Machine includes
+  `~/.local_ai`). If you disconnect a device, it has only those two days.
+
+With an older home base, or none, each device keeps everything, as before. A browser without
+room for that ("Storage was full: pictures in older chats were removed from this browser.")
+gets its pictures back from a home base; without one they are gone from that browser.
 
 To remove it: `./local-ai-homebase-install.sh --uninstall` (Windows: `-Uninstall`). This:
 - stops the home base and its schedule jobs (on Windows, its Task Scheduler task);
