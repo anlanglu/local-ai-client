@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-25-1100"
+HOMEBASE_INSTALLER_VERSION="2026-12-26-1300"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -3196,7 +3196,7 @@ def run_schedule(sid: str) -> dict:
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
         s = dict(s, history=history_files([n["slug"] for n in mem_notes]) if use_memory else ([], ""))
         job = dict(s, task=s["task"] + QUIET_RULE % s["when"]) if quiet else s    # the chat still shows the task as written
-        deadline = started + 3 * 3600
+        deadline = started + 3 * 3600       # an agent run: 30 minutes of work and up to HOST_WAIT_S in line
         r = (run_agent(base, key, job, model, system, deadline, out_dir, home) if s.get("tools")
              else run_text(base, key, job, model, system, deadline))
         status, error = "done", ""
@@ -3497,6 +3497,8 @@ TRANSCRIPT_CHARS = 60000            # as the chat page's TOOLS_TRANSCRIPT_CHARS
 PLAIN_CHARS = 120000                # a plain reply gets the newest messages up to this many characters
 AGENT_MINUTES = 20                  # the chat page's default time limit with Tools on
 AGENT_MINUTES_MAX = 120             # the host's limit
+HOST_WAIT_S = 2 * 3600              # and how long a task may wait in line there besides (since 2026-12-26 that time
+                                    # isn't in its limit; local_ai_agent.MAX_WAITED_S)
 ASK_FILES_MAX = 500                 # files an agent may send with a request, as the host takes
 ASK_FILES_BYTES = 20 << 20
 QUEUE_NOTICE_RE = re.compile(r"\[(?:local-ai|mtplx)\] Queued for [^\n]*?once it is admitted\.\s*")   # mtplx: before the rename
@@ -4561,7 +4563,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         else:
             tid = v["id"]
             asks().started_job(a, "agent:" + tid)
-            res = wait_task(base, key, tid, now() + (minutes + 30) * 60)
+            res = wait_task(base, key, tid, now() + (minutes + 30) * 60 + HOST_WAIT_S)
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
             return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory, "copy": copy,
@@ -4629,7 +4631,8 @@ def everything_tools() -> list:
              "model": {"type": "string", "description": "Optional: the model to use instead of the chat's own. "
                                                          "Leave it out unless the person asked for one."},
              "max_minutes": {"type": "integer", "minimum": 1, "maximum": AGENT_MINUTES_MAX,
-                             "description": "Optional: the agent's time limit in minutes (default %d)."
+                             "description": "Optional: the agent's time limit in minutes of work (default %d). "
+                                            "Time spent waiting in line for the host doesn't count."
                                             % AGENT_MINUTES},
              "wait_seconds": wait}, "required": ["message"]},
          "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
@@ -9637,11 +9640,16 @@ def selftest() -> int:
             st, v = emcp({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                           "params": {"name": name, "arguments": args}}, key or EK, sid if sid_ is None else sid_)
             return v["result"]["content"][0]["text"], v["result"].get("isError")
+        gave, real_wait = [], wait_task
+        globals()["wait_task"] = lambda *x: gave.append(x[3] - now()) or real_wait(*x)
         txt, bad = etool("ask", {"message": "Sum the sales", "chat": "Garden plan", "context": "NOTES-HERE",
                                  "files": [{"path": "data/a.csv", "content": "x,1\n"},
                                            {"path": "pic.png", "content": base64.b64encode(b"\x89PNG").decode(),
                                             "encoding": "base64"}],
                                  "model": "other", "max_minutes": 5, "wait_seconds": 20})
+        globals()["wait_task"] = real_wait
+        ok(len(gave) == 1 and abs(gave[0] - (35 * 60 + HOST_WAIT_S)) < 5,
+           "everything: waits for the task's limit and the time it may stand in line on the host: %s" % gave)
         task = seen["tasks"][-1]
         ok(not bad and [f["path"] for f in task.get("files") or []] == ["CONTEXT.md", "data/a.csv", "pic.png"]
            and task["files"][0]["content"] == "NOTES-HERE" and task["model"] == "other" and task["max_minutes"] == 5
