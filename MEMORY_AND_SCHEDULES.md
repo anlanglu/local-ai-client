@@ -120,11 +120,17 @@ sends them to the home base with `POST /api/health/snapshots`. No paid Apple Dev
 or APNs push is needed for this daily upload.
 
 The home base keeps about a month of snapshots for each person, one a day, and gives the newest
-to the schedules that are about health, as labelled context; the others never see it. A schedule
-is about health when the chat its results go to is (a chat named "health", "fitness", "meals" and
-the like), or when its own text says so: "Apple Health", "my health", "calories", "workouts", "my
-steps", "my weight". It is a stored daily snapshot, not a live HealthKit reading. If the phone is offline or iOS defers background work, the app catches up on its
-next launch or foreground; until then the schedule uses the newest snapshot it already has.
+to some schedules as labelled context; the others never see it. You choose which in the app
+(Settings, Health, Where It Goes, or on the schedule's own page). Until you do, a schedule follows
+the chat its results go to, if you chose there (Use Health Data, in the menu under a chat's title),
+and else gets it when it is about health: a chat named "health", "fitness", "meals" and the like,
+or a task that says "Apple Health", "my health", "calories", "workouts", "my steps" or "my weight".
+Other devices set it with `PUT /api/schedules/<id>` `{"health": true | false | null}` (`null`: not
+chosen); the list says what it comes to in `health_on`.
+
+It is a stored daily snapshot, not a live HealthKit reading. If the phone is offline or iOS defers
+background work, the app catches up on its next launch or foreground; until then the schedule uses
+the newest snapshot it already has.
 HealthKit unavailable, unauthorized and error states are uploaded explicitly rather than
 being presented as a day of zero measurements.
 
