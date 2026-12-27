@@ -674,9 +674,10 @@ connected to your home base. What happens:
 
 One home base can hold two or more people's things, kept apart: for example you and someone you
 live with, each with your own Local AI key. Each of you sees only your own memory, chats, schedules,
-Everything and notification devices. OpenCode control and the browser stay with whoever set the
+Everything and notification devices. The browser and the owner's OpenCode stay with whoever set the
 home base up (its owner), because both run as the owner's account on that computer, with the
-owner's sign-ins.
+owner's sign-ins. The other person can have an OpenCode of their own there: see "Their own
+OpenCode" below.
 
 1. The owner: chat page → Settings → **Home Base** → **People** → type the person's name → **Make an
    Invite**. Send them the code it shows. It works once, within 24 hours. On the home base itself,
@@ -709,9 +710,27 @@ What this does and doesn't protect:
   account (its owner) could, with effort, dig out a key and open that person's files. Share a home
   base only with someone who trusts its owner with that.
 
+**Their own OpenCode.** It runs in an account of their own on the home base computer, so its commands
+can touch their files and not the owner's. (Never share the owner's: whoever drives it can do
+whatever the owner's account can.)
+
+1. The owner adds a **standard** account for them in System Settings → Users & Groups, and makes their
+   own home folder private: `chmod 700 ~`. (A new account can otherwise look into parts of it.)
+2. In the new account: run the client installer with **their** key, then `local-ai-assist opencode link`.
+   It gives their OpenCode a port of its own, starts it, keeps it running, and tells the home base
+   how to reach it. They join the home base first (above).
+3. The **OpenCode** group shows up in their chat list, with their sessions and folders only. Settings →
+   Home Base → OpenCode turns it off and on for them.
+
+The home base takes this only from a program on the same computer that has their key, and keeps the
+address and password sealed with the rest of their files. OpenCode's background service always uses
+the same port, so without step 2 a second account's OpenCode waits for the first one's for ever, in
+its own Terminal too. `local-ai-assist opencode link` has to keep running (it stops the OpenCode it
+started when it stops).
+
 **Replacing a key** works for everyone the usual way (Settings → Key → Replace my key): the home base
-re-wraps that person's data key for the new key, and clears the old key's Everything key, sign-ins
-and notification devices.
+re-wraps that person's data key for the new key, clears the old key's Everything key, sign-ins
+and notification devices, and turns their OpenCode control off until they turn it on again.
 
 **Removing someone:** the owner presses **Remove** next to their name (or runs `local-ai-assist home
 remove <id>`; `home people` lists the ids). Their place and every file of theirs are deleted for good.

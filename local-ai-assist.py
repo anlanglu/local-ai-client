@@ -33,6 +33,8 @@ Commands
   home people | home invite NAME | home remove ID
                                              share this home base: each person sees only their own
                                              things, sealed with their own key (see "people")
+  opencode link [http://127.0.0.1:PORT]      in the account of someone a home base is shared with, on the
+                                             home base's own computer: their OpenCode, from their phone
   check                                      is the key here accepted by the host?
   uninstall                                  stop the home base and every schedule job
                                              (your files stay; the installer runs this)
@@ -401,6 +403,7 @@ class Person:
     health = property(lambda self: self._at(HEALTH_FILE, "health/snapshots.json"))
     asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
     push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
+    opencode = property(lambda self: self.root / "opencode.json")  # not the owner's: homebase.json and OC_SERVICE
     keyreq_seen = property(lambda self: self._at(KEYREQ_SEEN, "key-requests-seen.json"))
     next_keyfile = property(lambda self: self._at(HB_NEXT_KEY, "next-key"))
     keyfile = property(lambda self: self.root / "key")          # not the owner's: see keys()
@@ -904,13 +907,17 @@ def person_rekey_tick(p: Person) -> None:
 
 def person_revoke(why: str) -> None:
     """A new key for someone invited: what their old key set up stops working (as revoke_old_access for
-    the owner): their Everything key and sign-ins, and the devices that get their notifications."""
+    the owner): their Everything key and sign-ins, the devices that get their notifications, and
+    driving their OpenCode (until they turn it on again)."""
     e = everything_conf()
     if e.get("key") or e.get("agents") or e.get("apps"):
         everything_save(key="", agents=False, apps=[])
     if push_list():
         push_save([])
-    log("home base: %s's Everything key and sign-ins and notification devices cleared (%s)" % (me().id, why))
+    if opencode_conf().get("on"):
+        opencode_save(on=False)
+    log("home base: %s's Everything key and sign-ins, OpenCode control and notification devices cleared (%s)"
+        % (me().id, why))
 
 
 # ---------------------------------------------------------------------- memory
@@ -4966,6 +4973,12 @@ EVERYTHING_MCP = EverythingMCP()
 # base talks to it there, on 127.0.0.1. Nothing new is put on the network: the page reaches it only
 # through the home base, with the owner's key. Off until the owner turns it on (Settings > Home Base
 # > OpenCode), because with it on the owner's key drives an agent that can run commands here.
+#
+# Someone the home base is shared with never gets the owner's OpenCode: its commands run as the owner,
+# with the owner's files. They can have their own, in their own account on this computer: there
+# `local-ai-assist opencode link` keeps it running and tells the home base its address and password,
+# which are kept sealed like the rest of their files. Only a program on this computer, with their key,
+# can do that (never a request through Tailscale), and their requests then go to that OpenCode alone.
 
 OC_SERVICE = Path(os.environ.get("LOCAL_AI_OPENCODE_SERVICE")
                   or (Path.home() / ".local" / "state" / "opencode" / "service.json"))
@@ -4987,10 +5000,29 @@ OC_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))     # ne
 
 
 def opencode_conf() -> dict:
-    return read_json(HB_CONF, {}).get("opencode") or {}
+    """The owner's: {on}. Someone else's: {on, url, password, home} once their own is connected, else {}."""
+    p = me()
+    if p.owner:
+        return read_json(HB_CONF, {}).get("opencode") or {}
+    v = pread_json(p.opencode, {})
+    return v if isinstance(v, dict) and v.get("url") else {}
+
+
+def opencode_here() -> bool:
+    """Whether this person has an OpenCode the home base can use (the owner's page always shows it)."""
+    try:
+        return me().owner or bool(opencode_conf())
+    except Fail:
+        return False            # their file won't open: the rest of the home base still answers
 
 
 def opencode_save(**change) -> dict:
+    p = me()
+    if not p.owner:
+        with Locked(p.opencode):
+            conf = dict(opencode_conf(), **change)
+            pwrite(p.opencode, json.dumps(conf))
+        return conf
     with Locked(HB_CONF):
         conf = read_json(HB_CONF, {})
         conf["opencode"] = dict(conf.get("opencode") or {}, **change)
@@ -4998,9 +5030,34 @@ def opencode_save(**change) -> dict:
     return conf["opencode"]
 
 
+def oc_local(url: str) -> bool:
+    """An OpenCode service's address: this computer, plain http, nothing after the port."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        return u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1") and bool(u.port) \
+            and u.path in ("", "/") and not (u.query or u.fragment or u.username or u.password)
+    except ValueError:
+        return False
+
+
+def opencode_link(b: dict, port: int) -> dict:
+    """Someone this home base is shared with connects the OpenCode of their own account here."""
+    if me().owner:
+        raise Fail("this account's OpenCode is the home base's own: it is found by itself")
+    url, pw, home = (str(b.get(k) or "") for k in ("url", "password", "home"))
+    if not oc_local(url) or urllib.parse.urlsplit(url).port == port or not pw or len(url + pw + home) > 2000:
+        raise Fail("that isn't an OpenCode service on this computer")
+    had = opencode_conf()
+    # connecting it is what turns it on; turned off in Settings, it stays off through a restart of theirs
+    opencode_save(url=url.rstrip("/"), password=pw, home=home, on=had.get("on", True) is True)
+    if had.get("url") != url.rstrip("/") or had.get("password") != pw:
+        log("opencode: the OpenCode of %s is connected" % me().id)
+    return {"ok": True}
+
+
 def oc(method: str, path: str, body=None, timeout: float = 30) -> tuple:
-    """A request to OpenCode's background service on this computer: (status, JSON or None)."""
-    s = read_json(OC_SERVICE, None)
+    """A request to OpenCode's background service on this computer, the person's own: (status, JSON or None)."""
+    s = read_json(OC_SERVICE, None) if me().owner else opencode_conf()
     if not isinstance(s, dict) or not s.get("url") or not s.get("password"):
         raise Fail("OpenCode isn't running on your home base")
     url = str(s["url"]).rstrip("/")
@@ -5180,6 +5237,18 @@ def oc_view(sid: str) -> dict:
 def oc_projects() -> list:
     """The folders a new session can start in: OpenCode's projects and the folders of its sessions,
     if they are still there, most recently used first."""
+    mine = me().owner
+
+    def there(d: str) -> bool:
+        if mine:
+            return os.path.isdir(d)
+        try:
+            os.stat(d)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            pass                    # in the other account's home, which this one can't look into
+        return True
     seen = {}
     st, v = oc("GET", "/api/project")
     for x in (v if st == 200 and isinstance(v, list) else []):
@@ -5190,10 +5259,10 @@ def oc_projects() -> list:
         if s["directory"]:
             d = s["directory"].rstrip("/") or "/"
             seen[d] = max(seen.get(d, 0), s["updated"] or 0)
-    home = str(Path.home()).rstrip("/")
+    home = (str(Path.home()) if mine else str(opencode_conf().get("home") or "-")).rstrip("/")
     return [{"directory": d, "name": os.path.basename(d) or d,
              "path": "~" + d[len(home):] if d == home or d.startswith(home + "/") else d}
-            for d, _ in sorted(seen.items(), key=lambda kv: -kv[1]) if os.path.isdir(d)][:40]
+            for d, _ in sorted(seen.items(), key=lambda kv: -kv[1]) if there(d)][:40]
 
 
 def oc_files(images) -> list:
@@ -5327,6 +5396,108 @@ def oc_file(sid: str, mid: str, n: int) -> tuple:
 
 def oc_stamp(view: dict) -> str:
     return hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
+
+
+# The other side, in the account of someone the home base is shared with: `opencode link`, kept running
+# by launchd. It needs nothing from the owner's account but the home base's address on this computer.
+
+OC_LINK_EVERY = 600                 # told again this often, in case the home base lost it
+OC_LINK_REFUSED = 300               # a refused key is not tried more often (10 wrong ones lock everyone here out)
+
+
+def opencode_bin() -> str:
+    for f in (os.environ.get("LOCAL_AI_OPENCODE_BIN"), shutil.which("opencode"),
+              str(Path.home() / ".opencode" / "bin" / "opencode"), "/opt/homebrew/bin/opencode",
+              "/usr/local/bin/opencode"):
+        if f and os.access(f, os.X_OK):
+            return f
+    raise Fail("OpenCode isn't installed in this account: run the Local AI installer here first")
+
+
+def opencode_port(exe: str) -> None:
+    """OpenCode's background service always takes the same port, so a second account's waits for the
+    first one's for ever, in its own Terminal too: this account's gets one of its own, once."""
+    r = subprocess.run([exe, "service", "get"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    try:
+        if json.loads(r.stdout or "{}").get("port"):
+            return
+    except (ValueError, AttributeError):
+        raise Fail("OpenCode didn't say its settings (%s)" % one_line(r.stderr or r.stdout, 200))
+    first = 49400 + (os.getuid() if hasattr(os, "getuid") else 0) % 100
+    for port in range(first, first + 100):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        r = subprocess.run([exe, "service", "set", "port", str(port)], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise Fail("OpenCode didn't take a port of its own (%s)" % one_line(r.stderr or r.stdout, 200))
+        log("opencode link: this account's OpenCode uses port %d" % port)
+        return
+    raise Fail("no free port for this account's OpenCode")
+
+
+def opencode_answers() -> dict:
+    """This account's OpenCode service as {url, password}, if it answers; {} if not."""
+    s = read_json(OC_SERVICE, None)
+    if not isinstance(s, dict) or not oc_local(str(s.get("url") or "")) or not s.get("password"):
+        return {}
+    try:
+        if oc("GET", "/api/info", timeout=5)[0] == 200:
+            return {"url": str(s["url"]), "password": str(s["password"])}
+    except Fail:
+        pass
+    return {}
+
+
+def opencode_link_run(base: str) -> None:
+    """Keeps this account's OpenCode running and the home base told how to reach it, until stopped."""
+    if not re.fullmatch(r"http://(127\.0\.0\.1|localhost):[0-9]{1,5}", base):
+        raise Fail("the home base is on this computer: give its address like http://127.0.0.1:%d" % DEFAULT_PORT)
+    if is_home_base():
+        raise Fail("this account has the home base itself, which finds its OpenCode without this")
+    exe = opencode_bin()
+    credentials(owner=True)             # says so now if there is no key here
+    opencode_port(exe)
+    child, started, told, told_at, hold, said = None, 0.0, None, 0.0, 0.0, ""
+
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while True:
+            s = opencode_answers()
+            if not s:
+                if (child is None or child.poll() is not None) and now() - started > 10:
+                    child, started = subprocess.Popen([exe, "serve", "--service"], stdin=subprocess.DEVNULL,
+                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                      cwd=str(Path.home())), now()
+                time.sleep(0.5)
+                continue
+            if now() >= hold and (s != told or now() - told_at >= OC_LINK_EVERY):
+                why = ""
+                try:
+                    st, v = http("PUT", base + "/api/opencode/link", home_token(credentials(owner=True)[1]),
+                                 dict(s, home=str(Path.home())), timeout=15)
+                    if st == 401 and isinstance(v, dict) and v.get("invite"):
+                        why = "it doesn't know this account's key: join it first (chat page > Settings > Home Base)"
+                    elif st != 200:
+                        why = err_text(v)
+                    hold = now() + (OC_LINK_REFUSED if why else 0)
+                except (OSError, ValueError) as e:
+                    why, hold = "it isn't answering (%s)" % e, now() + 5
+                if not why:
+                    told, told_at = s, now()
+                word = "not connected to the home base: " + why if why else "connected to the home base"
+                if word != said:
+                    log("opencode link: " + word)
+                    said = word
+            time.sleep(2)
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
 
 
 # ---------------------------------------------------------------------- signing in to Everything (OAuth)
@@ -6869,14 +7040,26 @@ def make_handler(home: Home):
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
                          "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick"]
+                if opencode_here():
+                    feats += ["opencode", "opencode-model"]
                 if mine.owner:
-                    feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
+                    feats += ["people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
                                             "person": {"name": mine.name, "owner": mine.owner,
                                                        "shared": bool(people_list())},
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
-            if p[:1] in (["browser"], ["opencode"], ["people"]) and not mine.owner:
-                # both run as the owner's account here, with the owner's sign-ins
+            if p == ["opencode", "link"] and method in ("PUT", "DELETE"):
+                b = self.body()
+                if self.headers.get("X-Forwarded-For") or self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self.send(403, {"error": "only a program on the home base's own computer can do that"})
+                if method == "PUT":
+                    return self.send(200, opencode_link(b, self.server.server_address[1]))
+                if not mine.owner:
+                    with Locked(mine.opencode):
+                        mine.opencode.unlink(missing_ok=True)
+                return self.send(200, {"ok": True})
+            if p[:1] in (["browser"], ["people"]) and not mine.owner or p[:1] == ["opencode"] and not opencode_here():
+                # the browser and the owner's OpenCode run as the owner's account here, with the owner's sign-ins
                 return self.send(403, {"error": "only the home base's owner can use that", "owner_only": True})
             if p[:1] == ["people"]:
                 return self.people(method, p[1:])
@@ -7097,7 +7280,7 @@ def make_handler(home: Home):
             return self.send(404, {"error": "not found"})
 
         def opencode(self, method: str, p: list, q: dict) -> None:
-            """The owner's OpenCode sessions on this computer (see "OpenCode (home base)")."""
+            """The person's own OpenCode sessions on this computer (see "OpenCode (home base)")."""
             if p == [] and method == "GET":
                 return self.send(200, opencode_status())
             if p == [] and method == "PUT":
@@ -8320,6 +8503,11 @@ def main(argv: list) -> int:
                                                                   HOME))
             return 0
         raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID")
+    if cmd == "opencode":
+        if rest[:1] == ["link"] and len(rest) <= 2:
+            opencode_link_run((rest[1] if len(rest) == 2 else "http://127.0.0.1:%d" % DEFAULT_PORT).rstrip("/"))
+            return 0
+        raise Fail("usage: opencode link [http://127.0.0.1:PORT]")
     if cmd == "check":
         print(check_key())
         return 0
@@ -8348,6 +8536,40 @@ def main(argv: list) -> int:
 
 
 # ---------------------------------------------------------------------- selftest
+
+# the selftest's stand-in for the `opencode` command in someone else's account: its settings, and the
+# background service, which writes its address and a new password each time it starts
+HER_OPENCODE = """#!PYTHON
+import base64, json, os, pathlib, secrets, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+home = pathlib.Path(os.environ["HOME"])
+conf = home / "conf.json"
+c = json.loads(conf.read_text()) if conf.exists() else {}
+if sys.argv[1:] == ["service", "get"]:
+    print(json.dumps(c))
+elif sys.argv[1:4] == ["service", "set", "port"]:
+    conf.write_text(json.dumps(dict(c, port=int(sys.argv[4]))))
+elif sys.argv[1:] == ["serve", "--service"]:
+    pw = secrets.token_hex(16)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            good = self.headers.get("Authorization") == "Basic " + base64.b64encode(("opencode:" + pw).encode()).decode()
+            data = b'{"version": "her"}'
+            self.send_response(200 if good else 401)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    HTTPServer.allow_reuse_address = True
+    s = HTTPServer(("127.0.0.1", c["port"]), H)
+    f = home / ".local/state/opencode/service.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"url": "http://127.0.0.1:%d" % c["port"], "password": pw, "pid": os.getpid()}))
+    s.serve_forever()
+"""
 
 BROWSER_STUB = r'''import json, os, sys
 state = {"url": "about:blank", "hist": []}
@@ -9380,8 +9602,8 @@ def selftest() -> int:
         ok(st == 200 and all(x["next"] > now() for x in v["schedules"] if x["id"] == s2["id"]), "next run listed")
 
         # results into a chat the person chose
-        def wait_for(test):
-            for _ in range(200):
+        def wait_for(test, s=10):
+            for _ in range(s * 20):
                 v = test()
                 if v:
                     return v
@@ -11038,9 +11260,146 @@ def selftest() -> int:
             st, v = http("GET", hb + "/api/memory", H)
             ok(st != 200 and "otters" not in json.dumps(v), "sharing: a sealed file moved to someone else's place won't open")
             atomic_write(PROFILE, saved)
-            for route in ("/api/opencode", "/api/browser", "/api/people"):
+            for route in ("/api/opencode", "/api/opencode/sessions", "/api/browser", "/api/people"):
                 st, v = http("GET", hb + route, G)
                 ok(st == 403 and v.get("owner_only"), "sharing: %s is the owner's only" % route)
+
+            # --- her own OpenCode, in her own account on this computer (a fake one; the owner's is another)
+            herdir = tmp / "herhome"
+            (herdir / "seed-library").mkdir(parents=True)
+            theirs = {}
+
+            def fake_oc(who, pw, folder):
+                got = theirs.setdefault(who, [])
+
+                class Fake(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def answer(self, body=None):
+                        good = self.headers.get("Authorization") == "Basic " + base64.b64encode(("opencode:" + pw).encode()).decode()
+                        u = urllib.parse.urlsplit(self.path).path
+                        got.append((self.command, u, good, body))
+                        out = {"/api/info": {"version": "2.5.1"}, "/api/session/active": {"data": {}},
+                               "/api/project": [{"canonical": str(folder)}, {"canonical": str(folder) + "-gone"}],
+                               "/api/session": {"data": [{"id": "ses_of%s00001" % who, "title": "%s session" % who, "time": {"updated": 5},
+                                                          "location": {"directory": str(folder)}}]}}.get(u, {"data": {}})
+                        data = json.dumps(out if good else {"_tag": "UnauthorizedError"}).encode()
+                        self.send_response(200 if good else 401)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                    def do_GET(self):
+                        self.answer()
+
+                    def do_POST(self):
+                        self.answer(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"))
+                s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+            ownoc, ownurl = fake_oc("owner", "owner-oc-pass", tmp)
+            heroc, herurl = fake_oc("robin", "robin-oc-pass", herdir / "seed-library")
+            atomic_write(OC_SERVICE, json.dumps({"url": ownurl, "password": "owner-oc-pass"}))
+            http("PUT", hb + "/api/opencode", H, {"on": True})
+            LINK = {"url": herurl, "password": "robin-oc-pass", "home": str(herdir)}
+
+            def link(b, who=G, **headers):
+                return http("PUT", hb + "/api/opencode/link", who, b, headers=headers)
+            st, v = link(LINK, **{"X-Forwarded-For": "100.64.0.9"})
+            ok(st == 403 and http("GET", hb + "/api/opencode", G)[0] == 403,
+               "her OpenCode: only a program on this computer can connect it, never a request through Tailscale")
+            ok(all(link(dict(LINK, url=u))[0] == 400 for u in ("http://192.0.2.9:4000", "https://127.0.0.1:4000", "http://127.0.0.1",
+                                                               "http://127.0.0.1:%d" % box["port"], herurl + "/x", "http://a@127.0.0.1:4000",
+                                                               "http://127.0.0.1:99999", ""))
+               and link(dict(LINK, password=""))[0] == 400 and link(LINK, H)[0] == 400
+               and http("PUT", hb + "/api/opencode/link", "", LINK)[0] == 401 and not theirs["robin"],
+               "her OpenCode: only an address on this computer, with a password and a key, and not the owner's")
+            box["home"].fails.clear()
+            ok(link(LINK) == (200, {"ok": True}) and "opencode" in http("GET", hb + "/api/info", G)[1]["features"]
+               and "opencode-model" in http("GET", hb + "/api/info", G)[1]["features"]
+               and "people" not in http("GET", hb + "/api/info", G)[1]["features"]
+               and http("GET", hb + "/api/opencode", G)[1]["on"] and http("GET", hb + "/api/opencode", G)[1]["running"],
+               "her OpenCode: connected, it is offered to her, and on")
+            mine, hers = (http("GET", hb + "/api/opencode/sessions", x)[1]["sessions"] for x in (H, G))
+            ok([x["title"] for x in mine] == ["owner session"] and [x["title"] for x in hers] == ["robin session"],
+               "her OpenCode: each sees only the sessions of their own")
+            st, v = http("GET", hb + "/api/opencode/projects", G)
+            ok([(x["name"], x["path"]) for x in v["projects"]] == [("seed-library", "~/seed-library")],
+               "her OpenCode: her folders, from her home, without one that is gone: %s" % v)
+            if not WINDOWS and os.getuid():
+                herdir.chmod(0)             # another account's home: nothing in it can be looked at
+                try:
+                    v = http("GET", hb + "/api/opencode/projects", G)[1]
+                finally:
+                    herdir.chmod(0o700)
+                ok(len(v["projects"]) == 2, "her OpenCode: folders this account can't look into are listed: %s" % v)
+            n = len(theirs["owner"])
+            ok(http("POST", hb + "/api/opencode/sessions/ses_ofrobin00001/prompt", G, {"text": "water the beds"})[0] == 200
+               and http("POST", hb + "/api/opencode/sessions/ses_ofowner00001/prompt", G, {"text": "not mine"})[0] == 200
+               and len(theirs["owner"]) == n and theirs["robin"][-1][1] == "/api/session/ses_ofowner00001/prompt",
+               "her OpenCode: whatever session she names, it is asked of hers, never of the owner's")
+            ok(all(good for _, _, good, _ in theirs["owner"] + theirs["robin"]) and not everywhere(b"robin-oc-pass")
+               and read_bytes(GR.opencode).startswith(SEAL_MAGIC), "her OpenCode: its password is sealed on disk, and only it was used there")
+            http("PUT", hb + "/api/opencode", G, {"on": False})
+            ok(http("GET", hb + "/api/opencode/sessions", G)[0] == 403 and http("GET", hb + "/api/opencode/sessions", H)[0] == 200
+               and link(dict(LINK, password="robin-oc-pass"))[0] == 200 and not http("GET", hb + "/api/opencode", G)[1]["on"],
+               "her OpenCode: her switch is hers, and stays off when her OpenCode starts again")
+            http("PUT", hb + "/api/opencode", G, {"on": True})
+            with as_person(GR):
+                person_revoke("a test")
+            ok(not http("GET", hb + "/api/opencode", G)[1]["on"] and http("GET", hb + "/api/opencode", H)[1]["on"],
+               "her OpenCode: a new key of hers turns it off, for her only")
+
+            # the program that connects it, as it runs in her account (its own home, a stand-in for OpenCode's command)
+            if not WINDOWS:
+                herbin, herlog = tmp / "her-opencode", tmp / "her-link.log"
+                herbin.write_text(HER_OPENCODE.replace("PYTHON", sys.executable))
+                herbin.chmod(0o755)
+                http("DELETE", hb + "/api/opencode/link", G)
+                ok("opencode" not in http("GET", hb + "/api/info", G)[1]["features"], "her OpenCode: disconnected, it is no longer offered")
+
+                def her_link(key):
+                    env = {"PATH": "/usr/bin:/bin", "HOME": str(herdir), "LOCAL_AI_OPENCODE_BIN": str(herbin), "LOCAL_AI_KEY": key,
+                           "LOCAL_AI_BASE": "http://127.0.0.1:9"}
+                    return subprocess.Popen([sys.executable, os.path.abspath(__file__), "opencode", "link", hb], env=env,
+                                            stderr=open(herlog, "ab"), stdout=subprocess.DEVNULL)
+
+                def her_info():
+                    v = http("GET", hb + "/api/opencode", G)[1]
+                    return v.get("running")
+                run = her_link(GK)
+                try:
+                    wait_for(her_info)
+                    conf = read_json(herdir / "conf.json", {})
+                    ok(her_info() and 49400 <= conf.get("port", 0) < 49600,
+                       "opencode link: starts her OpenCode on a port of its own, and connects it: %s" % read_text(herlog)[-300:])
+                    first = read_json(herdir / ".local/state/opencode/service.json", {})
+                    os.kill(first["pid"], signal.SIGKILL)
+                    wait_for(lambda: read_json(herdir / ".local/state/opencode/service.json", {}).get("pid") != first["pid"] and her_info(), 30)
+                    second = read_json(herdir / ".local/state/opencode/service.json", {})
+                    ok(her_info() and second["password"] != first["password"],
+                       "opencode link: after a crash it starts again, and the home base gets the new password")
+                    ok(not run.poll() and GK not in read_text(herlog) and first["password"] not in read_text(herlog),
+                       "opencode link: no key and no password in its log")
+                finally:
+                    run.terminate()
+                    run.wait(10)
+                wait_for(lambda: not her_info())
+                ok(run.returncode == 0 and not her_info(), "opencode link: stopped, it stops the OpenCode it started")
+                run = her_link("mtr_" + "n" * 40)
+                try:
+                    wait_for(lambda: "doesn't know this account's key" in read_text(herlog))
+                    time.sleep(3)
+                    ok(read_text(herlog).count("doesn't know this account's key") == 1 and sum(len(x) for x in box["home"].fails.values()) <= 1,
+                       "opencode link: a key the home base doesn't know is said once, and not tried again and again")
+                finally:
+                    run.terminate()
+                    run.wait(10)
+                box["home"].fails.clear()
+            for x in (ownoc, heroc):
+                x.shutdown()
             ok(http("POST", hb + "/api/people/invite", G, {"name": "Eve"})[0] == 403, "sharing: only the owner invites")
 
             n_by = len(seen.get("by", []))
