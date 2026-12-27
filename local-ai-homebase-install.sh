@@ -28,6 +28,11 @@
 #   5. Checks that it answers, and the power settings an always-on computer needs (Linux:
 #      also that it starts at boot before anyone logs in, which may ask for your password)
 #
+# On a Mac that already has a home base in someone else's account, it sets up *this* account to use that
+# one instead: your own OpenCode and a browser of your own, from your phone (see --account).
+#
+#   --account     this account uses the home base another account on this Mac runs (Mac only; found by
+#                 itself). It needs your key and, the first time, an invite code from its owner
 #   --laptop      no home base: only schedules, run by launchd while this Mac is awake (Mac only)
 #   --port N      the local port (default 8765)
 #   --no-browser  do not set up the browser
@@ -37,8 +42,9 @@
 #                 with your key, and 10 wrong keys lock a device out for 15 minutes, but
 #                 anyone who gets your key could read your memory and chats
 #   --private     your tailnet only again (turns Funnel off)
-#   --uninstall   stop the home base and its schedule jobs and remove local-ai-assist,
-#                 ~/.local_ai/pylib and ~/.local_ai/browser; your memory, chats and schedules stay
+#   --uninstall   stop the home base and its schedule jobs (or this account's part in someone else's) and
+#                 remove local-ai-assist, ~/.local_ai/pylib and ~/.local_ai/browser; your memory, chats
+#                 and schedules stay
 #   -h | --help
 #
 # Re-running it is safe: it updates local-ai-assist and keeps your data.
@@ -62,11 +68,12 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
 HOMEBASE_INSTALLER_VERSION="2026-12-27-0945"
 
-LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
+LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0 ACCOUNT=0
+usage() { sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --laptop)    LAPTOP=1; shift ;;
+    --account)   ACCOUNT=1; shift ;;
     --no-browser) NO_BROWSER=1; shift ;;
     --port)      PORT="${2:-}"; PORT_GIVEN=1; shift 2 ;;
     --no-serve)  NO_SERVE=1; shift ;;
@@ -199,11 +206,21 @@ ask_no() {    # ask_no "question": default no; --yes and no terminal mean no
   case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
+# Whether another account on this Mac runs the home base: one answers here, this account has none, and the
+# program on that port is not this account's (lsof shows an account only its own).
+others_home_base() {
+  [ "$OS" = "Darwin" ] && [ ! -f "$LOCAL_AI/homebase.json" ] || return 1
+  curl -fsS --max-time 5 "http://127.0.0.1:$PORT/api/ping" 2>/dev/null | grep -q '"mtplx-home"' || return 1
+  [ -z "$(lsof -nP -a -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)" ]
+}
+
 # ---------------------------------------------------------------------------
 # --uninstall
 # ---------------------------------------------------------------------------
 if [ "$UNINSTALL" = "1" ]; then
-  step "Removing the home base"
+  THEIRS=0                          # the home base here is another account's: its Tailscale address stays on
+  if [ -f "$HOME/Library/LaunchAgents/com.local-ai.account.plist" ] || others_home_base; then THEIRS=1; fi
+  if [ "$THEIRS" = "1" ]; then step "Removing this account from the home base"; else step "Removing the home base"; fi
   OLD_ASSIST="$LOCAL_AI/bin/mtplx-assist"     # the copy from before the rename (2026-12-22)
   if [ ! -f "$ASSIST" ] && [ -f "$OLD_ASSIST" ]; then ASSIST="$OLD_ASSIST"; fi
   if [ -f "$ASSIST" ]; then
@@ -225,7 +242,7 @@ if [ "$UNINSTALL" = "1" ]; then
     rm -f "$KEYFILE"
     ok "removed the copy of your key in $KEYFILE"
   fi
-  if [ -n "$TS" ]; then
+  if [ -n "$TS" ] && [ "$THEIRS" = "0" ]; then
     case "$(serve_state)" in
       ours)
         "$TS" funnel --https=443 off >/dev/null 2>&1 || true
@@ -238,7 +255,15 @@ if [ "$UNINSTALL" = "1" ]; then
   exit 0
 fi
 
+if [ "$ACCOUNT" = "0" ] && [ "$LAPTOP" = "0" ] && others_home_base; then ACCOUNT=1; fi
+if [ "$ACCOUNT" = "1" ]; then
+  if [ "$OS" != "Darwin" ]; then err "--account works on a Mac only, so far."; exit 2; fi
+  if [ "$LAPTOP" = "1" ]; then err "--account and --laptop don't go together: your schedules run on the home base."; exit 2; fi
+  if [ -f "$LOCAL_AI/homebase.json" ]; then err "this account runs a home base itself; --account is for another account on this Mac."; exit 2; fi
+fi
+
 say "Local AI home base setup (version $HOMEBASE_INSTALLER_VERSION)"
+if [ "$ACCOUNT" = "1" ]; then info "another account on this Mac runs the home base: setting up this account to use it."; fi
 
 # ---------------------------------------------------------------------------
 step "1. This computer"
@@ -312,6 +337,10 @@ Commands
   home people | home invite NAME | home remove ID
                                              share this home base: each person sees only their own
                                              things, sealed with their own key (see "people")
+  account setup | run | off [http://127.0.0.1:PORT]
+                                             in the account of someone a home base is shared with, on the
+                                             home base's own computer: their own OpenCode and browser, from
+                                             their phone (the installer does it when run in that account)
   check                                      is the key here accepted by the host?
   uninstall                                  stop the home base and every schedule job
                                              (your files stay; the installer runs this)
@@ -349,6 +378,7 @@ import math
 import os
 import plistlib
 import re
+import select
 import shutil
 import signal
 import socket
@@ -680,6 +710,8 @@ class Person:
     health = property(lambda self: self._at(HEALTH_FILE, "health/snapshots.json"))
     asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
     push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
+    opencode = property(lambda self: self.root / "opencode.json")  # not the owner's: homebase.json and OC_SERVICE
+    browser = property(lambda self: self.root / "browser.json")  # not the owner's: homebase.json
     keyreq_seen = property(lambda self: self._at(KEYREQ_SEEN, "key-requests-seen.json"))
     next_keyfile = property(lambda self: self._at(HB_NEXT_KEY, "next-key"))
     keyfile = property(lambda self: self.root / "key")          # not the owner's: see keys()
@@ -1072,6 +1104,7 @@ def people_remove(pid: str) -> bool:
         return False
     _DEKS.pop(pid, None)
     ASKS_BY.pop(pid, None)
+    browser_forget(Person(pid))
     shutil.rmtree(HOME / "people" / pid, ignore_errors=True)
     log("home base: %s was removed, with their files" % pid)
     return True
@@ -1183,13 +1216,21 @@ def person_rekey_tick(p: Person) -> None:
 
 def person_revoke(why: str) -> None:
     """A new key for someone invited: what their old key set up stops working (as revoke_old_access for
-    the owner): their Everything key and sign-ins, and the devices that get their notifications."""
+    the owner): their Everything key and sign-ins, the devices that get their notifications, and
+    driving their OpenCode and their browser (until they turn those on again)."""
     e = everything_conf()
     if e.get("key") or e.get("agents") or e.get("apps"):
         everything_save(key="", agents=False, apps=[])
     if push_list():
         push_save([])
-    log("home base: %s's Everything key and sign-ins and notification devices cleared (%s)" % (me().id, why))
+    if opencode_conf().get("on"):
+        opencode_save(on=False)
+    b = browser_conf()
+    if b.get("key") or b.get("on"):
+        browser_save(key="", on=False)
+        my_browser().stop()
+    log("home base: %s's Everything key and sign-ins, OpenCode control, browser and notification devices cleared (%s)"
+        % (me().id, why))
 
 
 # ---------------------------------------------------------------------- memory
@@ -5245,6 +5286,12 @@ EVERYTHING_MCP = EverythingMCP()
 # base talks to it there, on 127.0.0.1. Nothing new is put on the network: the page reaches it only
 # through the home base, with the owner's key. Off until the owner turns it on (Settings > Home Base
 # > OpenCode), because with it on the owner's key drives an agent that can run commands here.
+#
+# Someone the home base is shared with never gets the owner's OpenCode: its commands run as the owner,
+# with the owner's files. They can have their own, in their own account on this computer: there
+# `local-ai-assist account run` keeps it running and tells the home base its address and password,
+# which are kept sealed like the rest of their files. Only a program on this computer, with their key,
+# can do that (never a request through Tailscale), and their requests then go to that OpenCode alone.
 
 OC_SERVICE = Path(os.environ.get("LOCAL_AI_OPENCODE_SERVICE")
                   or (Path.home() / ".local" / "state" / "opencode" / "service.json"))
@@ -5266,10 +5313,29 @@ OC_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))     # ne
 
 
 def opencode_conf() -> dict:
-    return read_json(HB_CONF, {}).get("opencode") or {}
+    """The owner's: {on}. Someone else's: {on, url, password, home} once their own is connected, else {}."""
+    p = me()
+    if p.owner:
+        return read_json(HB_CONF, {}).get("opencode") or {}
+    v = pread_json(p.opencode, {})
+    return v if isinstance(v, dict) and v.get("url") else {}
+
+
+def opencode_here() -> bool:
+    """Whether this person has an OpenCode the home base can use (the owner's page always shows it)."""
+    try:
+        return me().owner or bool(opencode_conf())
+    except Fail:
+        return False            # their file won't open: the rest of the home base still answers
 
 
 def opencode_save(**change) -> dict:
+    p = me()
+    if not p.owner:
+        with Locked(p.opencode):
+            conf = dict(opencode_conf(), **change)
+            pwrite(p.opencode, json.dumps(conf))
+        return conf
     with Locked(HB_CONF):
         conf = read_json(HB_CONF, {})
         conf["opencode"] = dict(conf.get("opencode") or {}, **change)
@@ -5277,9 +5343,34 @@ def opencode_save(**change) -> dict:
     return conf["opencode"]
 
 
+def oc_local(url: str) -> bool:
+    """An OpenCode service's address: this computer, plain http, nothing after the port."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        return u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1") and bool(u.port) \
+            and u.path in ("", "/") and not (u.query or u.fragment or u.username or u.password)
+    except ValueError:
+        return False
+
+
+def opencode_link(b: dict, port: int) -> dict:
+    """Someone this home base is shared with connects the OpenCode of their own account here."""
+    if me().owner:
+        raise Fail("this account's OpenCode is the home base's own: it is found by itself")
+    url, pw, home = (str(b.get(k) or "") for k in ("url", "password", "home"))
+    if not oc_local(url) or urllib.parse.urlsplit(url).port == port or not pw or len(url + pw + home) > 2000:
+        raise Fail("that isn't an OpenCode service on this computer")
+    had = opencode_conf()
+    # connecting it is what turns it on; turned off in Settings, it stays off through a restart of theirs
+    opencode_save(url=url.rstrip("/"), password=pw, home=home, on=had.get("on", True) is True)
+    if had.get("url") != url.rstrip("/") or had.get("password") != pw:
+        log("opencode: the OpenCode of %s is connected" % me().id)
+    return {"ok": True}
+
+
 def oc(method: str, path: str, body=None, timeout: float = 30) -> tuple:
-    """A request to OpenCode's background service on this computer: (status, JSON or None)."""
-    s = read_json(OC_SERVICE, None)
+    """A request to OpenCode's background service on this computer, the person's own: (status, JSON or None)."""
+    s = read_json(OC_SERVICE, None) if me().owner else opencode_conf()
     if not isinstance(s, dict) or not s.get("url") or not s.get("password"):
         raise Fail("OpenCode isn't running on your home base")
     url = str(s["url"]).rstrip("/")
@@ -5459,6 +5550,18 @@ def oc_view(sid: str) -> dict:
 def oc_projects() -> list:
     """The folders a new session can start in: OpenCode's projects and the folders of its sessions,
     if they are still there, most recently used first."""
+    mine = me().owner
+
+    def there(d: str) -> bool:
+        if mine:
+            return os.path.isdir(d)
+        try:
+            os.stat(d)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            pass                    # in the other account's home, which this one can't look into
+        return True
     seen = {}
     st, v = oc("GET", "/api/project")
     for x in (v if st == 200 and isinstance(v, list) else []):
@@ -5469,10 +5572,10 @@ def oc_projects() -> list:
         if s["directory"]:
             d = s["directory"].rstrip("/") or "/"
             seen[d] = max(seen.get(d, 0), s["updated"] or 0)
-    home = str(Path.home()).rstrip("/")
+    home = (str(Path.home()) if mine else str(opencode_conf().get("home") or "-")).rstrip("/")
     return [{"directory": d, "name": os.path.basename(d) or d,
              "path": "~" + d[len(home):] if d == home or d.startswith(home + "/") else d}
-            for d, _ in sorted(seen.items(), key=lambda kv: -kv[1]) if os.path.isdir(d)][:40]
+            for d, _ in sorted(seen.items(), key=lambda kv: -kv[1]) if there(d)][:40]
 
 
 def oc_files(images) -> list:
@@ -5606,6 +5709,316 @@ def oc_file(sid: str, mid: str, n: int) -> tuple:
 
 def oc_stamp(view: dict) -> str:
     return hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------- the account of someone it is shared with
+#
+# Someone the home base is shared with can have an account of their own on the home base's computer. There,
+# `local-ai-assist account run` (kept running by launchd while they are logged in: `account setup`) lets
+# them use their own OpenCode and their own browser from the chat page. It needs nothing from the owner's
+# account but the home base's address on this computer, and shows it their own code:
+#   - their OpenCode service: kept running on a port of its own, and the home base told how to reach it
+#     (opencode_link);
+#   - their browser: Playwright MCP and Chrome start here when the home base says so, with a profile in this
+#     account's ~/.local_ai/browser. It asks the home base for what to do (Relay); nothing here listens.
+
+ACCOUNT_LABEL = "com.local-ai.account"
+ACCOUNT_TELL = 600                  # the home base is told of OpenCode again this often, in case it lost it
+ACCOUNT_REFUSED = 300               # a refused key is not tried more often (10 wrong ones lock everyone here out)
+ACCOUNT_LOOK = 60                   # something not installed yet is looked for this often
+NOT_JOINED = "it doesn't know this account's key: join it first (chat page > Settings > Home Base)"
+
+
+def opencode_bin() -> str:
+    for f in (os.environ.get("LOCAL_AI_OPENCODE_BIN"), shutil.which("opencode"),
+              str(Path.home() / ".opencode" / "bin" / "opencode"), "/opt/homebrew/bin/opencode",
+              "/usr/local/bin/opencode"):
+        if f and os.access(f, os.X_OK):
+            return f
+    raise Fail("OpenCode isn't installed in this account: run the Local AI installer here first")
+
+
+def opencode_port(exe: str) -> None:
+    """OpenCode's background service always takes the same port, so a second account's waits for the
+    first one's for ever, in its own Terminal too: this account's gets one of its own, once."""
+    r = subprocess.run([exe, "service", "get"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    try:
+        if json.loads(r.stdout or "{}").get("port"):
+            return
+    except (ValueError, AttributeError):
+        raise Fail("OpenCode didn't say its settings (%s)" % one_line(r.stderr or r.stdout, 200))
+    first = 49400 + (os.getuid() if hasattr(os, "getuid") else 0) % 100
+    for port in range(first, first + 100):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        r = subprocess.run([exe, "service", "set", "port", str(port)], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode:
+            raise Fail("OpenCode didn't take a port of its own (%s)" % one_line(r.stderr or r.stdout, 200))
+        log("OpenCode: this account's uses port %d" % port)
+        return
+    raise Fail("no free port for this account's OpenCode")
+
+
+def opencode_answers() -> dict:
+    """This account's OpenCode service as {url, password}, if it answers; {} if not."""
+    s = read_json(OC_SERVICE, None)
+    if not isinstance(s, dict) or not oc_local(str(s.get("url") or "")) or not s.get("password"):
+        return {}
+    try:
+        if oc("GET", "/api/info", timeout=5)[0] == 200:
+            return {"url": str(s["url"]), "password": str(s["password"])}
+    except Fail:
+        pass
+    return {}
+
+
+def account_base(url: str) -> str:
+    url = (url or "http://127.0.0.1:%d" % DEFAULT_PORT).rstrip("/")
+    if not re.fullmatch(r"http://(127\.0\.0\.1|localhost):[0-9]{1,5}", url):
+        raise Fail("the home base is on this computer: give its address like http://127.0.0.1:%d" % DEFAULT_PORT)
+    if is_home_base():
+        raise Fail("this account has the home base itself: its OpenCode and browser work without this")
+    return url
+
+
+class Account:
+    """`account run`: this account's OpenCode and browser, for the home base on this computer."""
+
+    def __init__(self, base: str):
+        self.base, self.id = base, uuid.uuid4().hex
+        self.over = threading.Event()
+        self.lock = threading.Lock()
+        self.oc = None                      # the OpenCode service, if this started it
+        self.proc, self.proc_id, self.count = None, "", 0
+        self.said = {}
+
+    def say(self, what: str, word: str) -> None:
+        if self.said.get(what) != word:
+            self.said[what] = word
+            log("%s: %s" % (what, word))
+
+    def call(self, method: str, path: str, body: dict, timeout: float) -> tuple:
+        """(what it answered or None, why not, how long to leave it)."""
+        try:
+            st, v = http(method, self.base + path, home_token(credentials(owner=True)[1]), body, timeout=timeout)
+        except (OSError, ValueError, HTTPException) as e:
+            return None, "the home base isn't answering (%s)" % one_line(str(e), 120), 3
+        v = dict_or_empty(v)
+        if st == 200:
+            return v, "", 0
+        if st == 401 and v.get("invite"):
+            return None, "not connected to the home base: " + NOT_JOINED, ACCOUNT_REFUSED
+        if st == 401 and v.get("replaced"):
+            return None, "not connected to the home base: your key was replaced. Run the Local AI installer in this " \
+                         "account again with the new one", ACCOUNT_REFUSED
+        return None, "not connected to the home base: " + ("it needs its update first" if st == 404 else err_text(v)), \
+            ACCOUNT_REFUSED if st in (401, 429) else ACCOUNT_LOOK
+
+    def keep(self, what: str, fn) -> None:
+        """Runs fn until told to stop. What it can't do yet (not installed, no key) is said once, tried again."""
+        while not self.over.is_set():
+            try:
+                fn()
+            except Fail as e:
+                self.say(what, str(e))
+            except Exception as e:  # noqa: BLE001 — one of the two failing never stops the other
+                self.say(what, "failed (%s)" % type(e).__name__)
+            self.over.wait(ACCOUNT_LOOK)
+
+    # -- OpenCode
+    def opencode(self) -> None:
+        exe = opencode_bin()
+        credentials(owner=True)             # says so now if there is no key here
+        opencode_port(exe)
+        started, told, told_at, hold = 0.0, None, 0.0, 0.0
+        while not self.over.is_set():
+            s = opencode_answers()
+            if not s:
+                if (self.oc is None or self.oc.poll() is not None) and now() - started > 10:
+                    self.oc, started = subprocess.Popen([exe, "serve", "--service"], stdin=subprocess.DEVNULL,
+                                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                        cwd=str(Path.home())), now()
+                self.over.wait(0.5)
+                continue
+            if now() >= hold and (s != told or now() - told_at >= ACCOUNT_TELL):
+                v, why, leave = self.call("PUT", "/api/opencode/link", dict(s, home=str(Path.home())), 15)
+                hold = now() + leave
+                if v is not None:
+                    told, told_at = s, now()
+                self.say("OpenCode", why or "connected to the home base")
+            self.over.wait(2)
+
+    # -- the browser
+    def running(self) -> str:
+        p = self.proc
+        return self.proc_id if p and p.alive() else ""
+
+    def browser(self) -> None:
+        if not browser_installed():
+            raise Fail("not set up in this account: run the home base installer here again (it needs Node.js "
+                       "and Google Chrome)")
+        while not self.over.is_set():
+            v, why, leave = self.call("POST", "/api/browser/relay",
+                                      {"relay": self.id, "running": self.running(), "wait": RELAY_WAIT}, RELAY_WAIT + 20)
+            self.say("browser", why or "connected to the home base")
+            if v is None:
+                self.over.wait(leave)
+                continue
+            for job in v.get("todo") or []:
+                threading.Thread(target=self.do, args=(dict_or_empty(job),), daemon=True).start()
+
+    def do(self, job: dict) -> None:
+        op, pid, result, error = job.get("op"), job.get("proc"), None, ""
+        try:
+            if op == "start":
+                with self.lock:
+                    self.close_browser()
+                    if self.over.is_set():
+                        raise Fail("the browser stopped")
+                    self.proc, self.count = browser_start(), self.count + 1
+                    self.proc_id = "%s-%d" % (self.id[:8], self.count)
+                    result = {"proc": self.proc_id}
+                    threading.Thread(target=self.watch, args=(self.proc,), daemon=True).start()
+            elif op == "stop":
+                with self.lock:
+                    if pid == self.proc_id:
+                        self.close_browser()
+            else:
+                proc = self.proc
+                if not proc or pid != self.proc_id or not proc.alive():
+                    raise Fail("the browser stopped")
+                if op == "send":
+                    proc.send(dict_or_empty(job.get("message")))
+                elif op == "request":
+                    result = proc.request(str(job.get("method") or ""), dict_or_empty(job.get("params")),
+                                          float(job.get("timeout") or 60))
+                else:
+                    raise Fail("this account's local-ai-assist is older than the home base's: run the installer again")
+        except Fail as e:
+            error = str(e)
+        except Exception as e:  # noqa: BLE001 — the home base always hears back
+            error = "the browser failed (%s)" % type(e).__name__
+        self.tell(job.get("n"), result, error)
+
+    def tell(self, n, result=None, error: str = "") -> None:
+        for _ in range(2):
+            v, _why, _leave = self.call("POST", "/api/browser/relay/done", {
+                "relay": self.id, "running": self.running(), "n": n if isinstance(n, int) else 0,
+                "result": result, "error": error}, 30)
+            if v is not None or self.over.wait(1):
+                return
+
+    def watch(self, proc) -> None:
+        proc.p.wait()                       # it stopped, or closed itself after half an hour of nothing to do
+        if proc is self.proc and not self.over.is_set():
+            self.tell(0)
+
+    def close_browser(self) -> None:
+        """Caller holds the lock."""
+        proc, self.proc, self.proc_id = self.proc, None, ""
+        if proc:
+            proc.stop()
+
+    def run(self) -> None:
+        threading.Thread(target=self.keep, args=("OpenCode", self.opencode), daemon=True).start()
+        threading.Thread(target=self.keep, args=("browser", self.browser), daemon=True).start()
+        while not self.over.wait(3600):
+            pass
+
+    def close(self) -> None:
+        self.over.set()
+        with self.lock:
+            self.close_browser()
+        if self.oc is not None and self.oc.poll() is None:
+            self.oc.terminate()
+
+
+def account_run(base: str) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    hold = open(HOME / "account.lock", "a")
+    try:
+        fcntl.flock(hold, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Fail("it is running in this account already")
+    a = Account(base)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: a.over.set())
+    try:
+        a.run()
+    finally:
+        a.close()
+
+
+def account_plist() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / (ACCOUNT_LABEL + ".plist")
+
+
+def account_job(base: str) -> dict:
+    """The launchd job: from this account's login until it logs out. launchd's own PATH is bare: the one this
+    is set up with goes along, so commands OpenCode runs are found as in this account's Terminal."""
+    log_file = str(LOGS / "account.log")
+    return {"Label": ACCOUNT_LABEL, "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+            "ProgramArguments": ["/usr/bin/python3", str(HOME / "bin" / "local-ai-assist"), "account", "run", base],
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"},
+            "StandardOutPath": log_file, "StandardErrorPath": log_file}
+
+
+def account_setup(base: str, invite: str = "") -> int:
+    """Connects this account to the home base on this computer, for good. 3: it doesn't know the key here yet
+    (an invite code is needed)."""
+    if not MAC:
+        raise Fail("this works on a Mac only, so far")
+    key = credentials(owner=True)[1]
+
+    def ask() -> tuple:
+        try:
+            return http("GET", base + "/api/info", home_token(key), timeout=20)
+        except (OSError, ValueError, HTTPException) as e:
+            raise Fail("no home base answers at %s (%s): its owner has to be logged in on this computer" % (base, e))
+    st, v = ask()
+    if st == 401 and dict_or_empty(v).get("invite"):
+        if not invite:
+            print(NOT_JOINED)
+            return 3
+        st, v = http("POST", base + "/api/join", "", {"invite": invite, "key": key}, timeout=40)
+        if st != 200:
+            raise Fail("the home base didn't take that invite: %s" % err_text(v))
+        st, v = ask()
+    if st != 200:
+        raise Fail("the home base refused this account: %s" % err_text(v))
+    LOGS.mkdir(parents=True, exist_ok=True)
+    atomic_write(account_plist(), plistlib.dumps(account_job(base)), 0o644)
+    if not launchd_restart(ACCOUNT_LABEL, account_plist()):
+        raise Fail("launchd did not take it: log out and in again, or run: launchctl bootstrap gui/%d %s"
+                   % (os.getuid(), account_plist()))
+    if not state().get("homeBase"):         # OpenCode's memory here is the one on the home base
+        set_state(homeBase=base)
+    print("This account is connected to the home base, as %s." % (dict_or_empty(v.get("person")).get("name") or "you"))
+    return 0
+
+
+def account_off(base: str = "") -> bool:
+    """Takes this account's OpenCode and browser off the home base again. True if they were on it."""
+    path = account_plist()
+    try:
+        base = base or plistlib.loads(path.read_bytes())["ProgramArguments"][-1]
+    except (OSError, ValueError, KeyError, IndexError, plistlib.InvalidFileException):
+        return False
+    launchctl("bootout", "gui/%d/%s" % (os.getuid(), ACCOUNT_LABEL))
+    path.unlink(missing_ok=True)
+    a = Account(base)
+    for route in ("/api/opencode/link", "/api/browser/relay"):
+        try:
+            why = a.call("DELETE", route, {}, 20)[1]
+        except Fail as e:
+            why = str(e)
+        if why:
+            print("The home base still lists this account's %s (%s)." % ("OpenCode" if "opencode" in route else "browser", why))
+    return True
 
 
 # ---------------------------------------------------------------------- signing in to Everything (OAuth)
@@ -5885,6 +6298,11 @@ def html_escape(s: str) -> str:
 #   - the browser stays on the sites the person allowed: a page anywhere else is left at once;
 #   - a click (or Enter) on a button that books, pays or cancels waits for the person's OK in the
 #     chat page (a notification asks for it too), then works once.
+#
+# The owner's browser runs here, in the owner's account. Someone the home base is shared with can have one
+# of their own: the same Chrome program in *their* account on this computer, with their sign-ins, run by
+# `local-ai-assist account run` there (see "the account of someone it is shared with"). That program calls
+# in and asks what to do (Relay); the guard above it is the same, with their own sites, key and OKs.
 
 BROWSER_DIR = HOME / "browser"
 PLAYWRIGHT_MCP = "@playwright/mcp@0.0.87"
@@ -5971,10 +6389,44 @@ ACT_JS = """async (page) => {
 
 
 def browser_conf() -> dict:
-    return read_json(HB_CONF, {}).get("browser") or {}
+    """{on, sites, key (its hash)}, and for someone who isn't the owner {linked}, once theirs is connected."""
+    p = me()
+    if p.owner:
+        return read_json(HB_CONF, {}).get("browser") or {}
+    return dict_or_empty(pread_json(p.browser, {}))
+
+
+def browser_here() -> bool:
+    """Whether this person has a browser on this home base: the owner's own, or one in their account."""
+    try:
+        return browser_installed() if me().owner else bool(browser_conf().get("linked"))
+    except Fail:
+        return False            # their file won't open: the rest of the home base still answers
+
+
+def browser_key_person(tok: str) -> Optional[Person]:
+    """Whose browser key this is (each person makes their own), or None."""
+    if not tok.startswith("mtb_") or not tok.isascii():
+        return None
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    for p in people_all():
+        with as_person(p):
+            try:
+                k = browser_conf().get("key")
+            except Fail:
+                continue
+        if k and hmac.compare_digest(h, str(k)):
+            return p
+    return None
 
 
 def browser_save(**change) -> dict:
+    p = me()
+    if not p.owner:
+        with Locked(p.browser):
+            b = dict(browser_conf(), **change)
+            pwrite(p.browser, json.dumps(b))
+        return b
     with Locked(HB_CONF):
         conf = read_json(HB_CONF, {})
         b = dict(conf.get("browser") or {}, **change)
@@ -6079,6 +6531,61 @@ def outline_book_buttons(outline: str) -> list:
     return out
 
 
+def outline_file(text: str) -> Optional[str]:
+    """The page's outline, when Playwright put it in a file instead of its reply. Only Playwright's own
+    line, and only a file in browser/out: a page title can hold "[Snapshot](...)" too (audit H2)."""
+    f = re.search(r"^- \[Snapshot\]\((out/[^)\s]+)\)$", text, re.M)
+    if f:
+        try:
+            path = (BROWSER_DIR / f.group(1)).resolve()
+            path.relative_to((BROWSER_DIR / "out").resolve())
+            return read_text(path)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def browser_command() -> list:
+    if os.environ.get("LOCAL_AI_BROWSER_CMD"):            # the selftest's stand-in
+        return json.loads(os.environ["LOCAL_AI_BROWSER_CMD"])
+    return [browser_node(), str(browser_cli()), "--browser", "chrome",
+            "--user-data-dir", str(BROWSER_DIR / "profile"), "--output-dir", str(BROWSER_DIR / "out"),
+            "--no-webmcp", "--block-service-workers", "--ignore-roots", "--viewport-size", "1280x900",
+            "--idle-timeout", "1800000", "--output-max-size", str(50 * 1024 * 1024)]
+
+
+def browser_start() -> "BrowserProc":
+    """Starts this account's browser: the owner's home base does, or `account run` in someone else's account."""
+    if not browser_installed():
+        raise Fail("the browser is not set up on this home base: run the home base installer again")
+    browser_stop_stale()
+    env = dict(os.environ)
+    node = browser_node()
+    if node:
+        env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
+    (BROWSER_DIR / "out").mkdir(parents=True, exist_ok=True)
+    proc = BrowserProc(browser_command(), BROWSER_DIR, env, LOGS / "browser.log")
+    atomic_write(BROWSER_DIR / "child.pid", "%d\n" % proc.p.pid)
+    return proc
+
+
+def browser_stop_stale() -> None:
+    """A browser left running by an earlier copy of this program would keep the profile locked."""
+    try:
+        pid = int((BROWSER_DIR / "child.pid").read_text("utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if WINDOWS:
+        return                                  # its process group went with the old home base
+    try:
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        if "playwright" in cmd or "LOCAL_AI_BROWSER" in cmd or "browserstub" in cmd:
+            os.killpg(pid, signal.SIGTERM)
+            time.sleep(1)
+    except OSError:
+        pass
+
+
 class BrowserProc:
     """Playwright MCP as a child process, spoken to over stdio (JSON-RPC, one message a line)."""
 
@@ -6132,7 +6639,12 @@ class BrowserProc:
             raise Fail("the browser stopped")
         if "error" in m:
             raise Fail("browser: %s" % (m["error"].get("message") or m["error"]))
-        return m.get("result") or {}
+        res = m.get("result") or {}
+        for c in (res.get("content") or []) if method == "tools/call" else []:
+            page = outline_file(c.get("text") or "") if c.get("type") == "text" else None
+            if page is not None:
+                res["_outline"] = page      # for the guard, which may be in another account (see tidy)
+        return res
 
     def alive(self) -> bool:
         return self.p.poll() is None
@@ -6156,10 +6668,150 @@ class BrowserProc:
                 pass
 
 
-class Browser:
-    """The guard between the agent and the browser. One browser, one tool call at a time."""
+RELAY_WAIT = 20.0            # how long a waiting program's question is held open
+RELAY_GONE = 8.0             # not heard from for this long (and not waiting here): it is gone
+RELAYS = {}                  # person id -> Relay
+RELAYS_LOCK = threading.Lock()
+BROWSER_AWAY = ("your browser isn't running: it starts when you log in to your account on the home base "
+                "computer (once after each restart; stay logged in, and switch users instead of logging out)")
 
-    def __init__(self):
+
+def hung_up(sock) -> bool:
+    """The other end of a request that is being held open has gone."""
+    try:
+        return bool(select.select([sock], [], [], 0)[0]) and sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
+class Relay:
+    """The program in someone's own account that runs their browser. It calls in and is held until there is
+    something to do (poll), does it, and calls again with what came of it (done): nothing in their
+    account listens, and what it is told goes only to a caller with their key, on this computer."""
+
+    def __init__(self, person: Person, rid: str):
+        self.person, self.id = person, rid
+        self.cv = threading.Condition()
+        self.todo, self.waiting, self.next = [], {}, 1
+        self.seen, self.polling, self.gone = now(), 0, False
+        self.proc = ""                      # the browser the guard uses, as the program there numbers them
+        self.running = ""                   # the one it says is running
+        self.starting = False
+
+    def online(self) -> bool:
+        return not self.gone and (self.polling > 0 or now() - self.seen < RELAY_GONE)
+
+    def ask(self, op: str, timeout: float = 30, **more):
+        """Has the program there do one thing; what it answers."""
+        ev = threading.Event()
+        with self.cv:
+            if not self.online():
+                raise Fail(BROWSER_AWAY)
+            n, self.next = self.next, self.next + 1
+            slot = self.waiting[n] = [ev, None]
+            self.todo.append(dict(more, n=n, op=op, timeout=timeout))
+            self.cv.notify_all()
+        end = now() + timeout + 5
+        try:
+            while not ev.wait(0.5):
+                if not self.online():
+                    raise Fail("the browser stopped")
+                if now() > end:
+                    raise Fail("the browser did not answer within %d s" % timeout)
+        finally:
+            with self.cv:
+                self.waiting.pop(n, None)
+        v = dict_or_empty(slot[1])
+        if v.get("error"):
+            raise Fail(one_line(str(v["error"]), 300))
+        return v.get("result")
+
+    def poll(self, running: str, wait: float, sock=None) -> list:
+        with self.cv:
+            self.running = running
+            if running and running != self.proc and not self.starting:
+                # one the guard doesn't use: left from before the home base restarted, or turned off meanwhile
+                self.todo.append({"n": 0, "op": "stop", "proc": running, "timeout": 10})
+            self.polling += 1
+            try:
+                end = now() + wait
+                while not self.todo and not self.gone and now() < end:
+                    self.cv.wait(min(0.5, max(0.01, end - now())))
+                    if sock is not None and hung_up(sock):
+                        return []           # nobody to hand it to: it stays for the next call
+                if sock is not None and hung_up(sock):
+                    return []
+                out, self.todo = self.todo, []
+                return out
+            finally:
+                self.polling -= 1
+                self.seen = now()
+
+    def done(self, n: int, result, error: str, running: str) -> None:
+        with self.cv:
+            self.running, self.seen = running, now()
+            slot = self.waiting.get(n)
+            if slot:
+                slot[1] = {"result": result, "error": error}
+                slot[0].set()
+
+    def close(self) -> None:
+        with self.cv:
+            self.gone = True
+            self.cv.notify_all()
+
+
+def relay_of(p: Person, rid: str = "") -> Optional[Relay]:
+    """The program running this person's browser. rid: it is the one calling, new or not."""
+    with RELAYS_LOCK:
+        r = RELAYS.get(p.id)
+        if rid and (r is None or r.id != rid):
+            if r:
+                r.close()                   # it was started again: whatever the earlier one was doing is lost
+            r = RELAYS[p.id] = Relay(p, rid)
+        return r
+
+
+class RelayProc:
+    """What BrowserProc is to the owner's browser, for one in someone else's account."""
+
+    def __init__(self, relay: Optional[Relay]):
+        if not relay:
+            raise Fail(BROWSER_AWAY)
+        self.relay = relay
+        with relay.cv:
+            relay.starting = True
+        try:
+            self.id = str(dict_or_empty(relay.ask("start", 60)).get("proc") or "")
+            with relay.cv:
+                relay.proc = relay.running = self.id
+        finally:
+            with relay.cv:
+                relay.starting = False
+
+    def request(self, method: str, params=None, timeout: float = 120):
+        return dict_or_empty(self.relay.ask("request", timeout, proc=self.id, method=method, params=params or {}))
+
+    def send(self, obj) -> None:
+        self.relay.ask("send", 15, proc=self.id, message=obj)
+
+    def alive(self) -> bool:
+        return self.relay.online() and bool(self.id) and self.relay.running == self.id
+
+    def stop(self) -> None:
+        with self.relay.cv:
+            self.relay.proc = ""            # should it miss this, its next call is told again
+        try:
+            self.relay.ask("stop", 10, proc=self.id)
+        except Fail:
+            pass
+
+
+class Browser:
+    """The guard between the agent and one person's browser. One browser, one tool call at a time."""
+
+    def __init__(self, person: Person):
+        self.person = person
         self.proc = None
         self.lock = threading.Lock()
         self.tools = None           # Playwright's tool list, by name
@@ -6171,51 +6823,27 @@ class Browser:
         self.declined = None
         self.owner_until = 0.0      # the person has taken over until then (renewed while they watch)
 
-    # -- the child process
-    def command(self) -> list:
-        if os.environ.get("LOCAL_AI_BROWSER_CMD"):            # the selftest's stand-in
-            return json.loads(os.environ["LOCAL_AI_BROWSER_CMD"])
-        return [browser_node(), str(browser_cli()), "--browser", "chrome",
-                "--user-data-dir", str(BROWSER_DIR / "profile"), "--output-dir", str(BROWSER_DIR / "out"),
-                "--no-webmcp", "--block-service-workers", "--ignore-roots", "--viewport-size", "1280x900",
-                "--idle-timeout", "1800000", "--output-max-size", str(50 * 1024 * 1024)]
+    def log(self, what: str, more: str = "") -> None:
+        """The log is the owner's file: of anyone else's browser it says only that something happened."""
+        log("browser: " + what + more if self.person.owner else "browser of %s: %s" % (self.person.id, what))
 
-    def ensure(self) -> BrowserProc:
+    # -- the child process
+    def ensure(self):
         if self.proc and self.proc.alive():
             return self.proc
-        if not browser_installed():
-            raise Fail("the browser is not set up on this home base: run the home base installer again")
-        self.stop_stale()
-        env = dict(os.environ)
-        node = browser_node()
-        if node:
-            env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
-        (BROWSER_DIR / "out").mkdir(parents=True, exist_ok=True)
-        self.proc = BrowserProc(self.command(), BROWSER_DIR, env, LOGS / "browser.log")
-        atomic_write(BROWSER_DIR / "child.pid", "%d\n" % self.proc.p.pid)
-        self.proc.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                         "clientInfo": {"name": "mtplx-home", "version": VERSION}}, 60)
-        self.proc.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        self.tools = {t["name"]: t for t in self.proc.request("tools/list", {}, 60).get("tools", [])}
+        proc = browser_start() if self.person.owner else RelayProc(relay_of(self.person))
+        try:
+            proc.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "mtplx-home", "version": VERSION}}, 60)
+            proc.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self.tools = {t["name"]: t for t in proc.request("tools/list", {}, 60).get("tools", [])}
+        except Exception:
+            proc.stop()                     # not kept half started: the next call starts it afresh
+            raise
+        self.proc = proc
         self.outline, self.url = "", ""
-        log("browser: started")
+        self.log("started")
         return self.proc
-
-    def stop_stale(self) -> None:
-        """A browser left running by an earlier home base would keep the profile locked."""
-        try:
-            pid = int((BROWSER_DIR / "child.pid").read_text("utf-8").strip())
-        except (OSError, ValueError):
-            return
-        if WINDOWS:
-            return                                  # its process group went with the old home base
-        try:
-            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
-            if "playwright" in cmd or "LOCAL_AI_BROWSER" in cmd or "browserstub" in cmd:
-                os.killpg(pid, signal.SIGTERM)
-                time.sleep(1)
-        except OSError:
-            pass
 
     def stop(self) -> None:
         with self.lock:
@@ -6223,7 +6851,7 @@ class Browser:
             if self.proc:
                 self.proc.stop()
                 self.proc = None
-                log("browser: stopped")
+                self.log("stopped")
 
     # -- what the agent sees
     def tool_list(self) -> list:
@@ -6258,16 +6886,6 @@ class Browser:
             m = re.search(r"```yaml\n(.*?)```", t, re.S)
             if m:
                 self.outline = m.group(1)
-            # only Playwright's own line, and only a file in browser/out: a page title can hold
-            # "[Snapshot](...)" too (audit H2)
-            f = re.search(r"^- \[Snapshot\]\((out/[^)\s]+)\)$", t, re.M)
-            if f:
-                try:
-                    path = (BROWSER_DIR / f.group(1)).resolve()
-                    path.relative_to((BROWSER_DIR / "out").resolve())
-                    self.outline = read_text(path)
-                except (OSError, ValueError):
-                    pass
             u = re.search(r"^- Page URL: (\S+)", t, re.M)
             if u:
                 self.url = u.group(1)
@@ -6280,6 +6898,9 @@ class Browser:
             t = re.sub(r"^### Events\n(?:- .*\n?)*", "", t, flags=re.M)
             t = re.sub(r"^- .*\]\((?:out/|\.\./)[^)]*\).*$\n?", "", t, flags=re.M)
             c["text"] = t.strip()
+        page = res.pop("_outline", None)            # it was in a file (outline_file)
+        if isinstance(page, str):
+            self.outline = page
         return res
 
     def call(self, name: str, args: dict) -> dict:
@@ -6362,15 +6983,15 @@ class Browser:
         t = now()
         if self.approved and self.approved["key"] == key and self.approved["until"] > t:
             self.approved = None                    # one OK, one click
-            log("browser: approved click on %r at %s" % (button, host))
+            self.log("approved click", " on %r at %s" % (button, host))
             return None
         if self.declined and self.declined["key"] == key and self.declined["until"] > t:
             return self.result("The person declined “%s”. Do not do it; ask them what they want instead." % button)
         if not (self.pending and self.pending["key"] == key and self.pending["until"] > t):
             self.pending = {"id": uuid.uuid4().hex[:10], "key": key, "host": host, "button": button,
                             "url": self.url, "at": t, "until": t + 1800}
-            log("browser: waiting for the person's OK to click %r at %s" % (button, host))
-            threading.Thread(target=push_browser_ok, args=(dict(self.pending),), daemon=True).start()
+            self.log("waiting for the person's OK", " to click %r at %s" % (button, host))
+            threading.Thread(target=push_browser_ok, args=(self.person, dict(self.pending)), daemon=True).start()
         return self.result(
             "Stopped before “%s” on %s: it books, pays or cancels, so the person has to approve it first. "
             "Tell them exactly what it will do (place, date and time, how many people, price, deposit or "
@@ -6387,13 +7008,15 @@ class Browser:
         else:
             self.declined, self.approved = rec, None
         self.pending = None
-        log("browser: the person %s %r at %s" % ("approved" if ok else "declined", p["button"], p["host"]))
+        self.log("the person %s it" % ("approved" if ok else "declined"), ": %r at %s" % (p["button"], p["host"]))
         return True
 
     def status(self) -> dict:
         b = browser_conf()
         p = self.pending if self.pending and self.pending["until"] > now() else None
-        return {"installed": browser_installed(), "on": bool(b.get("on")), "sites": browser_sites(),
+        r = None if self.person.owner else relay_of(self.person)
+        return {"installed": browser_here(), "on": bool(b.get("on")), "sites": browser_sites(),
+                "away": not self.person.owner and not (r and r.online()),
                 "default_sites": DEFAULT_SITES, "key": bool(b.get("key")),
                 "running": bool(self.proc and self.proc.alive()), "taken": self.taken(),
                 "page": urllib.parse.urlsplit(self.url).hostname or "" if self.url else "",
@@ -6421,12 +7044,12 @@ class Browser:
             self.owner_until = now() + TAKE_HOLD_S
         finally:
             self.lock.release()
-        log("browser: the person took over")
+        self.log("the person took over")
         return self.view()
 
     def release(self) -> None:
         if self.owner_until:
-            log("browser: the person handed it back")
+            self.log("the person handed it back")
         self.owner_until = 0.0
         self.outline = ""                   # the page has changed: the checks read it again
 
@@ -6559,15 +7182,58 @@ class Browser:
         return {"jsonrpc": "2.0", "id": mid, "result": res}
 
 
-BROWSER = Browser()
+BROWSER = Browser(OWNER)
+BROWSERS = {}                       # the others', by person id
 
 
-def push_browser_ok(p: dict) -> None:
-    with as_person(OWNER):              # the browser is the owner's
-        push_browser_ok_owner(p)
+def my_browser() -> Browser:
+    p = me()
+    if p.owner:
+        return BROWSER
+    with RELAYS_LOCK:
+        return BROWSERS.setdefault(p.id, Browser(p))
 
 
-def push_browser_ok_owner(p: dict) -> None:
+def browser_relay(b: dict, path: list, sock=None) -> dict:
+    """The program in someone's own account calls in: for something to do, or with what came of it."""
+    p = me()
+    if p.owner:
+        raise Fail("this account's browser is the home base's own: it runs by itself")
+    rid, running = str(b.get("relay") or ""), str(b.get("running") or "")[:40]
+    if not re.fullmatch(r"[0-9a-f]{32}", rid):
+        raise Fail("relay is 32 hex digits")
+    if path == ["done"]:
+        r = relay_of(p)
+        n = b.get("n")
+        if r and r.id == rid and isinstance(n, int):
+            r.done(n, b.get("result"), str(b.get("error") or ""), running)
+        return {"ok": True}
+    if not browser_conf().get("linked"):
+        browser_save(linked=int(now()))     # off until they turn it on in the chat page, like the owner's
+        log("browser: the browser of %s is connected" % p.id)
+    try:
+        wait = max(0.0, min(float(b.get("wait") or 0), RELAY_WAIT))
+    except (TypeError, ValueError):
+        wait = 0.0
+    return {"todo": relay_of(p, rid).poll(running, wait, sock)}
+
+
+def browser_forget(p: Person) -> None:
+    """Their browser is no longer here: a removed person, or one who took it off."""
+    with RELAYS_LOCK:
+        r, own = RELAYS.pop(p.id, None), BROWSERS.pop(p.id, None)
+    if own and own.proc:
+        own.proc.stop()
+    if r:
+        r.close()
+
+
+def push_browser_ok(person: Person, p: dict) -> None:
+    with as_person(person):
+        push_browser_ok_to(p)
+
+
+def push_browser_ok_to(p: dict) -> None:
     subs = push_list()
     if not subs:
         return
@@ -7093,8 +7759,7 @@ def make_handler(home: Home):
                 if parts == ["api", "ping"]:
                     return self.send(200, {"app": "mtplx-home", "version": VERSION})
                 if parts == ["browser", "mcp"]:
-                    with as_person(OWNER):      # the browser is the owner's
-                        return self.browser_mcp(method)
+                    return self.browser_mcp(method)
                 if parts == ["everything", "mcp"]:
                     return self.everything_mcp(method)
                 if parts[:1] in ([".well-known"], ["oauth"]):
@@ -7148,14 +7813,39 @@ def make_handler(home: Home):
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
                          "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick"]
+                if opencode_here():
+                    feats += ["opencode", "opencode-model"]
+                if browser_here():
+                    feats += ["browser"]
                 if mine.owner:
-                    feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
+                    feats += ["people"]
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
                                             "person": {"name": mine.name, "owner": mine.owner,
                                                        "shared": bool(people_list())},
                                             "limits": {"profile": PROFILE_MAX, "note": NOTE_MAX}}, **local_tz()))
-            if p[:1] in (["browser"], ["opencode"], ["people"]) and not mine.owner:
-                # both run as the owner's account here, with the owner's sign-ins
+            relay = p[:2] == ["browser", "relay"]
+            if p == ["opencode", "link"] and method in ("PUT", "DELETE") or relay and method in ("POST", "DELETE"):
+                b = self.body()
+                if self.headers.get("X-Forwarded-For") or self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self.send(403, {"error": "only a program on the home base's own computer can do that"})
+                if relay and method == "POST":
+                    return self.send(200, browser_relay(b, p[2:], self.connection))
+                if relay:
+                    if not mine.owner:
+                        browser_forget(mine)
+                        with Locked(mine.browser):
+                            mine.browser.unlink(missing_ok=True)
+                    return self.send(200, {"ok": True})
+                if method == "PUT":
+                    return self.send(200, opencode_link(b, self.server.server_address[1]))
+                if not mine.owner:
+                    with Locked(mine.opencode):
+                        mine.opencode.unlink(missing_ok=True)
+                return self.send(200, {"ok": True})
+            if p[:1] == ["people"] and not mine.owner or p[:1] == ["opencode"] and not opencode_here() \
+                    or p[:1] == ["browser"] and not mine.owner and not browser_here():
+                # the owner's browser and OpenCode run as the owner's account here, with the owner's sign-ins:
+                # someone else has these only once their own account runs them
                 return self.send(403, {"error": "only the home base's owner can use that", "owner_only": True})
             if p[:1] == ["people"]:
                 return self.people(method, p[1:])
@@ -7230,9 +7920,10 @@ def make_handler(home: Home):
             return self.send(404, {"error": "not found"})
 
         def browser(self, method: str, p: list, q: dict) -> None:
-            """The owner's side of the browser: on/off, the allowed sites, its key, the OKs."""
+            """The person's side of their browser: on/off, the allowed sites, its key, the OKs."""
+            mine = my_browser()
             if p == [] and method == "GET":
-                return self.send(200, BROWSER.status())
+                return self.send(200, mine.status())
             if p == [] and method == "PUT":
                 b = self.body()
                 change = {}
@@ -7249,34 +7940,34 @@ def make_handler(home: Home):
                     change["on"] = bool(b.get("on"))
                 browser_save(**change)
                 if change.get("on") is False:
-                    BROWSER.stop()
-                return self.send(200, BROWSER.status())
+                    mine.stop()
+                return self.send(200, mine.status())
             if p == ["key"] and method == "POST":
                 key = "mtb_" + base64.urlsafe_b64encode(os.urandom(24)).decode().rstrip("=")
                 browser_save(key=hashlib.sha256(key.encode()).hexdigest())
-                return self.send(200, dict(BROWSER.status(), new_key=key))
+                return self.send(200, dict(mine.status(), new_key=key))
             if p == ["decide"] and method == "POST":
                 b = self.body()
-                if not BROWSER.decide(str(b.get("id") or ""), bool(b.get("ok"))):
+                if not mine.decide(str(b.get("id") or ""), bool(b.get("ok"))):
                     return self.send(409, {"error": "that request is no longer waiting"})
-                return self.send(200, BROWSER.status())
+                return self.send(200, mine.status())
             if p == ["stop"] and method == "POST":
-                BROWSER.stop()
-                return self.send(200, BROWSER.status())
+                mine.stop()
+                return self.send(200, mine.status())
             # Take over: watch the page, drive it, hand it back (see Browser.view / act)
             if p == ["view"] and method == "GET":
                 if not browser_conf().get("on"):
                     return self.send(409, {"error": "turn the browser on first"})
-                return self.send(200, BROWSER.view(str((q.get("since") or [""])[0])[:32]))
+                return self.send(200, mine.view(str((q.get("since") or [""])[0])[:32]))
             if p == ["take"] and method == "POST":
-                return self.send(200, BROWSER.take())
+                return self.send(200, mine.take())
             if p == ["release"] and method == "POST":
-                BROWSER.release()
-                return self.send(200, BROWSER.status())
+                mine.release()
+                return self.send(200, mine.status())
             if p == ["act"] and method == "POST":
-                if not BROWSER.taken():
+                if not mine.taken():
                     return self.send(409, {"error": "take over first"})
-                return self.send(200, BROWSER.act(self.body()))
+                return self.send(200, mine.act(self.body()))
             if p == ["open"] and method == "POST":
                 # the person opens a site in it on the home base's screen, to sign in there
                 url = str(self.body().get("url") or "")
@@ -7284,13 +7975,13 @@ def make_handler(home: Home):
                     return self.send(409, {"error": "turn the browser on first"})
                 if not site_allowed(url, browser_sites()):
                     return self.send(400, {"error": "that site is not on the list"})
-                if BROWSER.taken():                 # the person is driving: open it as their own step
-                    BROWSER.act({"do": "go", "url": url})
-                    return self.send(200, BROWSER.status())
-                r = BROWSER.call("browser_navigate", {"url": url})
+                if mine.taken():                 # the person is driving: open it as their own step
+                    mine.act({"do": "go", "url": url})
+                    return self.send(200, mine.status())
+                r = mine.call("browser_navigate", {"url": url})
                 if r.get("isError"):
                     return self.send(502, {"error": " ".join(c.get("text", "") for c in r["content"])[:300]})
-                return self.send(200, BROWSER.status())
+                return self.send(200, mine.status())
             return self.send(404, {"error": "not found"})
 
         def browser_mcp(self, method: str) -> None:
@@ -7298,15 +7989,18 @@ def make_handler(home: Home):
             client = client_of(self)
             if home.is_locked(client):
                 return self.send(429, {"error": "too many wrong keys: try again in 15 minutes"})
-            b = browser_conf()
             auth = self.headers.get("Authorization", "")
-            tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not (tok.startswith("mtb_") and b.get("key")
-                    and hmac.compare_digest(hashlib.sha256(tok.encode()).hexdigest(), b["key"])):
+            person = browser_key_person(auth[7:].strip() if auth.lower().startswith("bearer ") else "")
+            if not person:
                 if auth:
                     home.wrong_try(client)
                 return self.send(401, {"error": "this browser key is not valid (make a new one in the chat page)"})
-            if not b.get("on"):
+            with as_person(person):
+                return self.browser_mcp_for(method)
+
+        def browser_mcp_for(self, method: str) -> None:
+            mine = my_browser()
+            if not browser_conf().get("on"):
                 return self.send(403, {"error": "the browser is off: turn it on in the chat page "
                                                 "(Settings > Home base > Browser)"})
             if method == "GET":
@@ -7320,7 +8014,7 @@ def make_handler(home: Home):
             if method != "POST":
                 return self.send(405, {"error": "use POST"})
             msg = self.body(any_json=True)
-            out = [r for r in (BROWSER.handle(m) for m in msg) if r] if isinstance(msg, list) else BROWSER.handle(msg)
+            out = [r for r in (mine.handle(m) for m in msg) if r] if isinstance(msg, list) else mine.handle(msg)
             if not out:
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
@@ -7376,7 +8070,7 @@ def make_handler(home: Home):
             return self.send(404, {"error": "not found"})
 
         def opencode(self, method: str, p: list, q: dict) -> None:
-            """The owner's OpenCode sessions on this computer (see "OpenCode (home base)")."""
+            """The person's own OpenCode sessions on this computer (see "OpenCode (home base)")."""
             if p == [] and method == "GET":
                 return self.send(200, opencode_status())
             if p == [] and method == "PUT":
@@ -8338,6 +9032,9 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
 
 def uninstall() -> None:
     """Stop the home base and remove every schedule job. Memory, chats, schedules stay."""
+    if MAC and not is_home_base() and account_off():
+        print("This account's OpenCode and browser are no longer on the home base. Your memory and chats stay there.")
+        return
     retire_old_jobs(home_base=True)
     if WINDOWS:
         win_uninstall()
@@ -8599,6 +9296,18 @@ def main(argv: list) -> int:
                                                                   HOME))
             return 0
         raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID")
+    if cmd == "account":
+        if rest[:1] == ["off"] and len(rest) == 1:
+            print("Off: this account's OpenCode and browser are no longer on the home base." if account_off()
+                  else "This account isn't connected to a home base on this computer.")
+            return 0
+        if rest[:1] in (["setup"], ["run"]) and len(rest) <= 2 and not WINDOWS:
+            base = account_base(rest[1] if len(rest) == 2 else "")
+            if rest[0] == "setup":          # the invite code: not as an argument, which every account here can see
+                return account_setup(base, os.environ.get("LOCAL_AI_INVITE", "").strip())
+            account_run(base)
+            return 0
+        raise Fail("usage: account setup | run | off [http://127.0.0.1:PORT] (on a Mac)")
     if cmd == "check":
         print(check_key())
         return 0
@@ -8627,6 +9336,40 @@ def main(argv: list) -> int:
 
 
 # ---------------------------------------------------------------------- selftest
+
+# the selftest's stand-in for the `opencode` command in someone else's account: its settings, and the
+# background service, which writes its address and a new password each time it starts
+HER_OPENCODE = """#!PYTHON
+import base64, json, os, pathlib, secrets, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+home = pathlib.Path(os.environ["HOME"])
+conf = home / "conf.json"
+c = json.loads(conf.read_text()) if conf.exists() else {}
+if sys.argv[1:] == ["service", "get"]:
+    print(json.dumps(c))
+elif sys.argv[1:4] == ["service", "set", "port"]:
+    conf.write_text(json.dumps(dict(c, port=int(sys.argv[4]))))
+elif sys.argv[1:] == ["serve", "--service"]:
+    pw = secrets.token_hex(16)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            good = self.headers.get("Authorization") == "Basic " + base64.b64encode(("opencode:" + pw).encode()).decode()
+            data = b'{"version": "her"}'
+            self.send_response(200 if good else 401)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    HTTPServer.allow_reuse_address = True
+    s = HTTPServer(("127.0.0.1", c["port"]), H)
+    f = home / ".local/state/opencode/service.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"url": "http://127.0.0.1:%d" % c["port"], "password": pw, "pid": os.getpid()}))
+    s.serve_forever()
+"""
 
 BROWSER_STUB = r'''import json, os, sys
 state = {"url": "about:blank", "hist": []}
@@ -9659,8 +10402,8 @@ def selftest() -> int:
         ok(st == 200 and all(x["next"] > now() for x in v["schedules"] if x["id"] == s2["id"]), "next run listed")
 
         # results into a chat the person chose
-        def wait_for(test):
-            for _ in range(200):
+        def wait_for(test, s=10):
+            for _ in range(s * 20):
                 v = test()
                 if v:
                     return v
@@ -11317,9 +12060,316 @@ def selftest() -> int:
             st, v = http("GET", hb + "/api/memory", H)
             ok(st != 200 and "otters" not in json.dumps(v), "sharing: a sealed file moved to someone else's place won't open")
             atomic_write(PROFILE, saved)
-            for route in ("/api/opencode", "/api/browser", "/api/people"):
+            for route in ("/api/opencode", "/api/opencode/sessions", "/api/browser", "/api/people"):
                 st, v = http("GET", hb + route, G)
                 ok(st == 403 and v.get("owner_only"), "sharing: %s is the owner's only" % route)
+
+            # --- her own OpenCode, in her own account on this computer (a fake one; the owner's is another)
+            herdir = tmp / "herhome"
+            (herdir / "seed-library").mkdir(parents=True)
+            theirs = {}
+
+            def fake_oc(who, pw, folder):
+                got = theirs.setdefault(who, [])
+
+                class Fake(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def answer(self, body=None):
+                        good = self.headers.get("Authorization") == "Basic " + base64.b64encode(("opencode:" + pw).encode()).decode()
+                        u = urllib.parse.urlsplit(self.path).path
+                        got.append((self.command, u, good, body))
+                        out = {"/api/info": {"version": "2.5.1"}, "/api/session/active": {"data": {}},
+                               "/api/project": [{"canonical": str(folder)}, {"canonical": str(folder) + "-gone"}],
+                               "/api/session": {"data": [{"id": "ses_of%s00001" % who, "title": "%s session" % who, "time": {"updated": 5},
+                                                          "location": {"directory": str(folder)}}]}}.get(u, {"data": {}})
+                        data = json.dumps(out if good else {"_tag": "UnauthorizedError"}).encode()
+                        self.send_response(200 if good else 401)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                    def do_GET(self):
+                        self.answer()
+
+                    def do_POST(self):
+                        self.answer(json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"))
+                s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+                threading.Thread(target=s.serve_forever, daemon=True).start()
+                return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+            ownoc, ownurl = fake_oc("owner", "owner-oc-pass", tmp)
+            heroc, herurl = fake_oc("robin", "robin-oc-pass", herdir / "seed-library")
+            atomic_write(OC_SERVICE, json.dumps({"url": ownurl, "password": "owner-oc-pass"}))
+            http("PUT", hb + "/api/opencode", H, {"on": True})
+            LINK = {"url": herurl, "password": "robin-oc-pass", "home": str(herdir)}
+
+            def link(b, who=G, **headers):
+                return http("PUT", hb + "/api/opencode/link", who, b, headers=headers)
+            st, v = link(LINK, **{"X-Forwarded-For": "100.64.0.9"})
+            ok(st == 403 and http("GET", hb + "/api/opencode", G)[0] == 403,
+               "her OpenCode: only a program on this computer can connect it, never a request through Tailscale")
+            ok(all(link(dict(LINK, url=u))[0] == 400 for u in ("http://192.0.2.9:4000", "https://127.0.0.1:4000", "http://127.0.0.1",
+                                                               "http://127.0.0.1:%d" % box["port"], herurl + "/x", "http://a@127.0.0.1:4000",
+                                                               "http://127.0.0.1:99999", ""))
+               and link(dict(LINK, password=""))[0] == 400 and link(LINK, H)[0] == 400
+               and http("PUT", hb + "/api/opencode/link", "", LINK)[0] == 401 and not theirs["robin"],
+               "her OpenCode: only an address on this computer, with a password and a key, and not the owner's")
+            box["home"].fails.clear()
+            ok(link(LINK) == (200, {"ok": True}) and "opencode" in http("GET", hb + "/api/info", G)[1]["features"]
+               and "opencode-model" in http("GET", hb + "/api/info", G)[1]["features"]
+               and "people" not in http("GET", hb + "/api/info", G)[1]["features"]
+               and http("GET", hb + "/api/opencode", G)[1]["on"] and http("GET", hb + "/api/opencode", G)[1]["running"],
+               "her OpenCode: connected, it is offered to her, and on")
+            mine, hers = (http("GET", hb + "/api/opencode/sessions", x)[1]["sessions"] for x in (H, G))
+            ok([x["title"] for x in mine] == ["owner session"] and [x["title"] for x in hers] == ["robin session"],
+               "her OpenCode: each sees only the sessions of their own")
+            st, v = http("GET", hb + "/api/opencode/projects", G)
+            ok([(x["name"], x["path"]) for x in v["projects"]] == [("seed-library", "~/seed-library")],
+               "her OpenCode: her folders, from her home, without one that is gone: %s" % v)
+            if not WINDOWS and os.getuid():
+                herdir.chmod(0)             # another account's home: nothing in it can be looked at
+                try:
+                    v = http("GET", hb + "/api/opencode/projects", G)[1]
+                finally:
+                    herdir.chmod(0o700)
+                ok(len(v["projects"]) == 2, "her OpenCode: folders this account can't look into are listed: %s" % v)
+            n = len(theirs["owner"])
+            ok(http("POST", hb + "/api/opencode/sessions/ses_ofrobin00001/prompt", G, {"text": "water the beds"})[0] == 200
+               and http("POST", hb + "/api/opencode/sessions/ses_ofowner00001/prompt", G, {"text": "not mine"})[0] == 200
+               and len(theirs["owner"]) == n and theirs["robin"][-1][1] == "/api/session/ses_ofowner00001/prompt",
+               "her OpenCode: whatever session she names, it is asked of hers, never of the owner's")
+            ok(all(good for _, _, good, _ in theirs["owner"] + theirs["robin"]) and not everywhere(b"robin-oc-pass")
+               and read_bytes(GR.opencode).startswith(SEAL_MAGIC), "her OpenCode: its password is sealed on disk, and only it was used there")
+            http("PUT", hb + "/api/opencode", G, {"on": False})
+            ok(http("GET", hb + "/api/opencode/sessions", G)[0] == 403 and http("GET", hb + "/api/opencode/sessions", H)[0] == 200
+               and link(dict(LINK, password="robin-oc-pass"))[0] == 200 and not http("GET", hb + "/api/opencode", G)[1]["on"],
+               "her OpenCode: her switch is hers, and stays off when her OpenCode starts again")
+            http("PUT", hb + "/api/opencode", G, {"on": True})
+            with as_person(GR):
+                person_revoke("a test")
+            ok(not http("GET", hb + "/api/opencode", G)[1]["on"] and http("GET", hb + "/api/opencode", H)[1]["on"],
+               "her OpenCode: a new key of hers turns it off, for her only")
+
+            # the program that connects it, as it runs in her account (its own home, a stand-in for OpenCode's command)
+            if not WINDOWS:
+                herbin, herlog = tmp / "her-opencode", tmp / "her-link.log"
+                herbin.write_text(HER_OPENCODE.replace("PYTHON", sys.executable))
+                herbin.chmod(0o755)
+                http("DELETE", hb + "/api/opencode/link", G)
+                ok("opencode" not in http("GET", hb + "/api/info", G)[1]["features"], "her OpenCode: disconnected, it is no longer offered")
+
+                herstub, herdid = tmp / "browserstub.py", tmp / "her-browserstub.log"
+                herstub.write_text(BROWSER_STUB)
+
+                def her_env(key, **more):
+                    return dict({"PATH": "/usr/bin:/bin", "HOME": str(herdir), "LOCAL_AI_OPENCODE_BIN": str(herbin), "LOCAL_AI_KEY": key,
+                                 "LOCAL_AI_BASE": "http://127.0.0.1:9", "LOCAL_AI_NO_LAUNCHD": "1",
+                                 "LOCAL_AI_BROWSER_CMD": json.dumps([sys.executable, str(herstub), str(herdid)])}, **more)
+
+                def her_link(key):
+                    return subprocess.Popen([sys.executable, os.path.abspath(__file__), "account", "run", hb], env=her_env(key),
+                                            stderr=open(herlog, "ab"), stdout=subprocess.DEVNULL)
+
+                def her_info():
+                    v = http("GET", hb + "/api/opencode", G)[1]
+                    return v.get("running")
+
+                def her_browser(run):
+                    """Her browser, run by the same program in her account; the owner's is another stand-in, here."""
+                    said, real_log = [], globals()["log"]
+                    globals()["log"] = lambda m: (said.append(m), real_log(m))[1]
+                    owndid = tmp / "own-browserstub.log"
+                    os.environ["LOCAL_AI_BROWSER_CMD"] = json.dumps([sys.executable, str(herstub), str(owndid)])
+
+                    def info(who=G):
+                        return http("GET", hb + "/api/browser", who)[1]
+
+                    def did(path=herdid):
+                        return path.read_text() if path.exists() else ""
+
+                    def mcp(key, name, args=None):
+                        st, v = http("POST", hb + "/browser/mcp", key, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                                                        "params": {"name": name, "arguments": args or {}}})
+                        if st != 200:
+                            return st, ""
+                        return bool(v["result"].get("isError")), " ".join(c.get("text", "") for c in v["result"]["content"])
+
+                    def offered():
+                        return "browser" in http("GET", hb + "/api/info", G)[1]["features"]
+                    try:
+                        wait_for(offered)
+                        b = info()
+                        ok(offered() and b["installed"] and not b["on"] and not b["key"] and not b["away"] and b["sites"] == DEFAULT_SITES
+                           and "people" not in http("GET", hb + "/api/info", G)[1]["features"],
+                           "her browser: connected, it is offered to her, off until she turns it on: %s" % b)
+                        R1 = {"relay": "a" * 32, "running": "", "wait": 0}
+                        ok(http("POST", hb + "/api/browser/relay", G, R1, headers={"X-Forwarded-For": "100.64.0.9"})[0] == 403
+                           and http("POST", hb + "/api/browser/relay", H, R1)[0] == 400 and http("POST", hb + "/api/browser/relay", "", R1)[0] == 401
+                           and http("POST", hb + "/api/browser/relay", G, dict(R1, relay="x"))[0] == 400 and not info()["away"],
+                           "her browser: only a program on this computer with her key runs it, never a request through Tailscale")
+                        # a program that died while its question was held open is handed nothing: the next one does it
+                        r, (near, far), out = Relay(GR, "b" * 32), socket.socketpair(), {}
+                        waits = threading.Thread(target=lambda: out.update(dead=r.poll("", 5, near)))
+                        waits.start()
+                        far.close()
+                        time.sleep(0.1)
+                        asks_ = threading.Thread(target=lambda: out.update(got=r.ask("look", 5, at="the page")))
+                        asks_.start()
+                        waits.join(10)
+                        todo = r.poll("", 2)
+                        for j in todo:
+                            r.done(j["n"], "seen", "", "")
+                        asks_.join(10)
+                        near.close()
+                        ok(out.get("dead") == [] and [(j["op"], j["at"]) for j in todo] == [("look", "the page")] and out.get("got") == "seen",
+                           "her browser: nothing is handed to a program that has just died: %s %s" % (out, todo))
+                        HK, OK_ = (http("POST", hb + "/api/browser/key", x)[1]["new_key"] for x in (G, H))
+                        http("PUT", hb + "/api/browser", H, {"on": True, "sites": ["opentable.com"]})
+                        ok(mcp(HK, "browser_snapshot")[0] == 403 and not info()["on"] and info(H)["on"],
+                           "her browser: the owner's switch isn't hers")
+                        http("PUT", hb + "/api/browser", G, {"on": True, "sites": ["opentable.com", "resy.com"]})
+                        ok(info(H)["sites"] == ["opentable.com"] and "resy.com" not in read_text(HB_CONF) and not everywhere(HK.encode())
+                           and read_bytes(GR.browser).startswith(SEAL_MAGIC), "her browser: her sites are hers, and sealed on disk")
+                        err, t = mcp(HK, "browser_navigate", {"url": "https://resy.com/"})
+                        err2, t2 = mcp(OK_, "browser_navigate", {"url": "https://resy.com/"})
+                        ok(not err and "resy.com" in did() and err2 and "not on the sites" in t2 and "resy.com" not in did(owndid),
+                           "her browser: her key drives hers, the owner's key the owner's, each on their own sites: %s / %s" % (t, t2))
+                        err, t = mcp(HK, "browser_navigate", {"url": "https://www.opentable.com/booking"})
+                        ok(not err and "out/page-1.yml" not in t and "_outline" not in t and (herdir / ".local_ai/browser/out/page-1.yml").exists(),
+                           "her browser: it runs in her account's folder; the reply is tidied")
+                        err, t = mcp(HK, "browser_click", {"target": "e9", "element": "Complete reservation"})
+                        p = info()["pending"]
+                        ok(err and "Stopped before" in t and '"e9"' not in did() and p and p["button"] == "Complete reservation"
+                           and (info(H)["pending"] or {}).get("id") != p["id"],
+                           "her browser: a booking waits for her OK, by the page's outline in her account; the owner isn't asked")
+                        ok(http("POST", hb + "/api/browser/decide", H, {"id": p["id"], "ok": True})[0] == 409 and mcp(HK, "browser_click", {"target": "e9"})[0] is True
+                           and http("POST", hb + "/api/browser/decide", G, {"id": p["id"], "ok": True})[0] == 200
+                           and mcp(HK, "browser_click", {"target": "e9"})[0] is False and did().count('"e9"') == 1,
+                           "her browser: only her OK counts, once")
+                        err, t = mcp(OK_, "browser_navigate", {"url": "https://www.opentable.com/r/owner"})
+                        st, v = http("GET", hb + "/api/browser/view", G)
+                        st2, v2 = http("GET", hb + "/api/browser/view", H)
+                        ok(st == st2 == 200 and base64.b64decode(v["img"]) == b"JPEG https://www.opentable.com/booking"
+                           and base64.b64decode(v2["img"]) == b"JPEG https://www.opentable.com/r/owner" and "r/owner" not in did(),
+                           "her browser: each watches their own page")
+                        http("POST", hb + "/api/browser/take", G)
+                        ok("taken over" in mcp(HK, "browser_snapshot")[1] and mcp(OK_, "browser_snapshot")[0] is False
+                           and http("POST", hb + "/api/browser/act", G, {"do": "type", "text": "hunter2 垣"})[0] == 200 and "hunter2" in did()
+                           and "hunter2" not in did(owndid) and "hunter2" not in read_text(herlog), "her browser: she takes over hers; the owner's agent goes on")
+                        http("POST", hb + "/api/browser/release", G)
+                        ok(not any(w in m for m in said for w in ("Complete reservation", "resy.com", "/booking", "hunter2")) and any("browser of p_" in m for m in said),
+                           "her browser: the owner's log says nothing of what she does with it")
+
+                        def pid_of():
+                            return int(read_text(herdir / ".local_ai/browser/child.pid"))
+                        one = pid_of()
+                        os.kill(one, signal.SIGKILL)
+                        wait_for(lambda: not info()["running"])
+                        err, t = mcp(HK, "browser_navigate", {"url": "https://resy.com/again"})
+                        ok(not err and pid_of() != one and "resy.com/again" in did(), "her browser: crashed, the next step starts it again: %s" % t)
+                        one = pid_of()
+                        run.kill()                  # her account's program is gone at once (she logged out)
+                        run.wait(10)
+                        os.kill(read_json(herdir / ".local/state/opencode/service.json", {})["pid"], signal.SIGKILL)   # launchd ends its group
+                        t0 = now()
+                        err, t = mcp(HK, "browser_snapshot")
+                        ok(err and now() - t0 < 15 and ("isn't running" in t or "stopped" in t), "her browser: gone, the agent is told, soon: %s (%.1f s)" % (t, now() - t0))
+                        wait_for(lambda: info()["away"], 15)
+                        ok(info()["away"] and "log in to your account" in mcp(HK, "browser_snapshot")[1] and mcp(OK_, "browser_snapshot")[0] is False,
+                           "her browser: until she logs in again it says so; the owner's goes on")
+                        run = her_link(GK)
+                        wait_for(lambda: not info()["away"], 20)
+                        err, t = mcp(HK, "browser_navigate", {"url": "https://resy.com/back"})
+                        ok(not err and info()["on"], "her browser: logged in again, it works with the same key: %s" % t)
+                        try:
+                            os.kill(one, 0)
+                            left = "browserstub" in subprocess.run(["ps", "-o", "command=", "-p", str(one)], capture_output=True, text=True).stdout
+                        except OSError:
+                            left = False
+                        ok(not left, "her browser: the one left from before was closed first")
+                        # the home base restarted: it knows nothing of the browser running there, which is closed
+                        two = pid_of()
+                        BROWSERS.clear()
+                        relay_of(GR).proc = ""
+                        wait_for(lambda: read_text(herlog) and not relay_of(GR).running, 30)
+                        ok(not relay_of(GR).running and mcp(HK, "browser_navigate", {"url": "https://resy.com/third"})[0] is False and pid_of() != two,
+                           "her browser: after the home base restarts, it starts afresh")
+                        with as_person(GR):
+                            person_revoke("a test")
+                        b = info()
+                        ok(not b["on"] and not b["key"] and not b["running"] and mcp(HK, "browser_snapshot")[0] == 401 and info(H)["on"] and mcp(OK_, "browser_snapshot")[0] is False,
+                           "her browser: a new key of hers closes it and its browser key; the owner's stays: %s" % b)
+                        box["home"].fails.clear()
+                        return run
+                    finally:
+                        globals()["log"] = real_log
+                        http("PUT", hb + "/api/browser", H, {"on": False})
+                        os.environ.pop("LOCAL_AI_BROWSER_CMD", None)
+                run = her_link(GK)
+                try:
+                    wait_for(her_info)
+                    conf = read_json(herdir / "conf.json", {})
+                    ok(her_info() and 49400 <= conf.get("port", 0) < 49600,
+                       "her account: starts her OpenCode on a port of its own, and connects it: %s" % read_text(herlog)[-300:])
+                    first = read_json(herdir / ".local/state/opencode/service.json", {})
+                    os.kill(first["pid"], signal.SIGKILL)
+                    wait_for(lambda: read_json(herdir / ".local/state/opencode/service.json", {}).get("pid") != first["pid"] and her_info(), 30)
+                    second = read_json(herdir / ".local/state/opencode/service.json", {})
+                    ok(her_info() and second["password"] != first["password"],
+                       "her account: after a crash her OpenCode starts again, and the home base gets the new password")
+                    ok(not run.poll() and GK not in read_text(herlog) and first["password"] not in read_text(herlog),
+                       "her account: no key and no password in its log")
+                    twice = her_link(GK)
+                    ok(twice.wait(20) != 0 and run.poll() is None and "running in this account already" in read_text(herlog),
+                       "her account: a second copy doesn't start")
+                    run = her_browser(run)
+                finally:
+                    run.terminate()
+                    run.wait(10)
+                wait_for(lambda: not her_info())
+                ok(run.returncode == 0 and not her_info(), "her account: stopped, it stops the OpenCode it started")
+                if MAC:
+                    def her_cmd(*args, key=GK, **more):
+                        r = subprocess.run([sys.executable, os.path.abspath(__file__), "account"] + list(args), env=her_env(key, **more),
+                                           capture_output=True, text=True, timeout=60)
+                        return r.returncode, r.stdout + r.stderr
+                    plist = herdir / "Library" / "LaunchAgents" / (ACCOUNT_LABEL + ".plist")
+                    rc, out = her_cmd("setup", hb, key="mtr_" + "v" * 40)
+                    ok(rc == 3 and not plist.exists(), "her account: setup with a key the home base doesn't know asks for an invite: %s" % out)
+                    rc, out = her_cmd("setup", hb, key="mtr_" + "v" * 40, LOCAL_AI_INVITE="mti_nope")
+                    ok(rc == 1 and "invite" in out and not plist.exists(), "her account: a wrong invite, said: %s" % out)
+                    box["home"].fails.clear()
+                    VK = "mtr_" + "w" * 40
+                    seen["other_keys"] = set(seen.get("other_keys", ())) | {VK}
+                    code = http("POST", hb + "/api/people/invite", H, {"name": "Vera"})[1]["invite"]
+                    rc, out = her_cmd("setup", hb, key=VK, LOCAL_AI_INVITE=code)
+                    job = plistlib.loads(plist.read_bytes()) if plist.exists() else {}
+                    ok(rc == 0 and "as Vera" in out and job.get("ProgramArguments", [])[-3:] == ["account", "run", hb] and job["KeepAlive"]
+                       and VK not in json.dumps(job) and read_json(herdir / ".local_ai" / "client-state.json", {}).get("homeBase") == hb,
+                       "her account: with an invite she joins and is set up in one go, her key not in the job: %s" % out)
+                    rc, out = her_cmd("off", key=VK)
+                    ok(rc == 0 and not plist.exists() and "Off" in out and "isn't connected" in her_cmd("off", key=VK)[1], "her account: off again: %s" % out)
+                    for x in people_list():
+                        if x["name"] == "Vera":
+                            people_remove(x["id"])
+                    ok(subprocess.run([sys.executable, os.path.abspath(__file__), "account", "run", "http://192.0.2.9:8765"], env=her_env(GK),
+                                      capture_output=True, timeout=30).returncode == 1, "her account: only a home base on this computer")
+                box["home"].fails.clear()
+                run = her_link("mtr_" + "n" * 40)
+                try:
+                    wait_for(lambda: "doesn't know this account's key" in read_text(herlog))
+                    time.sleep(3)
+                    ok(read_text(herlog).count("doesn't know this account's key") <= 2 and sum(len(x) for x in box["home"].fails.values()) <= 2,
+                       "her account: a key the home base doesn't know is said once for each, and not tried again and again: %s %s"
+                       % (box["home"].fails, read_text(herlog)[-900:]))
+                finally:
+                    run.terminate()
+                    run.wait(10)
+                box["home"].fails.clear()
+            for x in (ownoc, heroc):
+                x.shutdown()
             ok(http("POST", hb + "/api/people/invite", G, {"name": "Eve"})[0] == 403, "sharing: only the owner invites")
 
             n_by = len(seen.get("by", []))
@@ -11510,7 +12560,7 @@ ok "installed $ASSIST"
 # AES-GCM, which Python's standard library lacks: Python's `cryptography` package, put in a
 # folder of its own that only local-ai-assist uses. Ready-made builds only (--only-binary).
 has_crypto() { PYTHONPATH="$1" "$PY" -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; }
-if [ "$LAPTOP" != "1" ]; then
+if [ "$LAPTOP" != "1" ] && [ "$ACCOUNT" != "1" ]; then
   if [ ! -d "$PYLIB" ] && has_crypto ""; then
     ok "notifications: Python's cryptography package is installed on this computer"
   elif has_crypto "$PYLIB"; then
@@ -11598,6 +12648,43 @@ if [ "$LAPTOP" = "1" ]; then
   fi
   echo "  $ASSIST schedule add \"weekdays 08:00\" \"Summarise this week's news about home batteries\""
   echo "  $ASSIST schedule list"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+if [ "$ACCOUNT" = "1" ]; then
+  step "3. This account on the home base"
+  BASE_HERE="http://127.0.0.1:$PORT"
+  rc=0; OUT="$("$PY" "$ASSIST" account setup "$BASE_HERE" 2>&1)" || rc=$?
+  if [ "$rc" = "3" ]; then
+    if ! have_tty; then
+      err "the home base doesn't know your key yet. Its owner makes an invite (chat page → Settings → Home Base → People); then run this in Terminal."
+      exit 1
+    fi
+    info "the home base doesn't know your key yet. Its owner makes you an invite code: chat page → Settings → Home Base → People."
+    printf '%s' "${B}Invite code (mti_…): ${C}" > /dev/tty
+    read -r INVITE < /dev/tty || INVITE=""
+    INVITE="$(printf '%s' "$INVITE" | tr -d '[:space:]')"
+    rc=0; OUT="$(LOCAL_AI_INVITE="$INVITE" "$PY" "$ASSIST" account setup "$BASE_HERE" 2>&1)" || rc=$?
+    unset INVITE
+  fi
+  if [ "$rc" != "0" ]; then err "${OUT#local-ai-assist: }"; exit 1; fi
+  ok "$OUT"
+  if [ -z "${LOCAL_AI_NO_LAUNCHD:-}" ]; then ok "it starts by itself whenever you log in to this account"; fi
+
+  step "Done"
+  if [ -x /opt/homebrew/bin/opencode ] || [ -x /usr/local/bin/opencode ] || [ -x "$HOME/.opencode/bin/opencode" ] || command -v opencode >/dev/null 2>&1; then
+    echo "  OpenCode:   your sessions are in your chat list, under OpenCode (your account's only)"
+  else
+    echo "  OpenCode:   not installed in this account yet: run the client installer here; it is found by itself"
+  fi
+  if [ -f "$LOCAL_AI/browser/node_modules/@playwright/mcp/cli.js" ]; then
+    echo "  Browser:    chat page → Settings → Home Base → Browser: turn it on, then sign in to the sites you use"
+    echo "              (from your phone too: Watch or take over). It asks you before anything that books, pays or cancels"
+  fi
+  echo "  After a restart of this Mac, log in to this account once. When you're done here, switch users or lock"
+  echo "  the screen; logging out stops both until you log in again."
+  echo "  Stop it:    $0 --uninstall"
   exit 0
 fi
 

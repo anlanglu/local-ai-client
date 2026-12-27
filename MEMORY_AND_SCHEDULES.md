@@ -674,10 +674,10 @@ connected to your home base. What happens:
 
 One home base can hold two or more people's things, kept apart: for example you and someone you
 live with, each with your own Local AI key. Each of you sees only your own memory, chats, schedules,
-Everything and notification devices. The browser and the owner's OpenCode stay with whoever set the
+Everything and notification devices. The owner's browser and OpenCode stay with whoever set the
 home base up (its owner), because both run as the owner's account on that computer, with the
-owner's sign-ins. The other person can have an OpenCode of their own there: see "Their own
-OpenCode" below.
+owner's sign-ins. The other person can have their own of both there: see "Their own OpenCode and
+browser" below.
 
 1. The owner: chat page → Settings → **Home Base** → **People** → type the person's name → **Make an
    Invite**. Send them the code it shows. It works once, within 24 hours. On the home base itself,
@@ -710,27 +710,46 @@ What this does and doesn't protect:
   account (its owner) could, with effort, dig out a key and open that person's files. Share a home
   base only with someone who trusts its owner with that.
 
-**Their own OpenCode.** It runs in an account of their own on the home base computer, so its commands
-can touch their files and not the owner's. (Never share the owner's: whoever drives it can do
-whatever the owner's account can.)
+### Their own OpenCode and browser
 
-1. The owner adds a **standard** account for them in System Settings → Users & Groups, and makes their
-   own home folder private: `chmod 700 ~`. (A new account can otherwise look into parts of it.)
-2. In the new account: run the client installer with **their** key, then `local-ai-assist opencode link`.
-   It gives their OpenCode a port of its own, starts it, keeps it running, and tells the home base
-   how to reach it. They join the home base first (above).
+Both run in an account of their own on the home base's Mac, so commands touch their files and not the
+owner's, and the browser holds their sign-ins and not the owner's. (Never share the owner's: whoever
+drives them can do whatever the owner's account can.) They need to sit at that Mac once; after that
+they use both from their phone or any browser.
+
+1. The owner adds a **standard** account for them in System Settings → Users & Groups (they choose the
+   name and password), and makes their own home folder private: `chmod 700 ~`. (A new account can
+   otherwise look into parts of it.)
+2. In the new account, they run the client installer with **their** key, then the home base installer.
+   It notices that another account has the home base and sets up this account to use it: it asks for an
+   invite code if they haven't joined yet (step 1 above), installs the browser (it needs Node.js and
+   Google Chrome on that Mac; `--no-browser` skips it) and starts `local-ai-assist account run`, which
+   launchd then starts whenever they log in.
 3. The **OpenCode** group shows up in their chat list, with their sessions and folders only. Settings →
-   Home Base → OpenCode turns it off and on for them.
+   Home Base has their own **OpenCode** and **Browser** switches. The browser starts off, like the owner's:
+   its own list of sites, its own sign-ins (Watch or Take Over, even from a phone), and a booking waits
+   for *their* OK, on their page and their devices.
 
-The home base takes this only from a program on the same computer that has their key, and keeps the
-address and password sealed with the rest of their files. OpenCode's background service always uses
-the same port, so without step 2 a second account's OpenCode waits for the first one's for ever, in
-its own Terminal too. `local-ai-assist opencode link` has to keep running (it stops the OpenCode it
-started when it stops).
+After a restart of the Mac they log in there once; the browser needs a real login, because it is a real
+Chrome window. When they're done at the Mac they switch users or lock the screen: logging out stops both
+until they log in again, and Settings says so.
+
+How it is kept apart: the home base takes their OpenCode's address, and lets a program run their browser,
+only from the same computer with their key, never through Tailscale. Nothing in their account listens for
+the browser: the program there calls the home base and asks what to do. The settings and passwords are
+sealed with the rest of their files, and the owner's log says that their browser did something, not
+what. As with the rest of a shared home base, the owner's account could with effort get at them (see
+above). OpenCode's background service always uses the same port, so a second account's would wait for
+the first one's for ever, in its own Terminal too; `account run` gives it a port of its own.
+
+To take it off again: the home base installer with `--uninstall` in that account. Memory, chats and
+schedules stay on the home base.
 
 **Replacing a key** works for everyone the usual way (Settings → Key → Replace my key): the home base
 re-wraps that person's data key for the new key, clears the old key's Everything key, sign-ins
-and notification devices, and turns their OpenCode control off until they turn it on again.
+and notification devices, and turns their OpenCode control and their browser off until they turn them on
+again. If they have an account on the home base's Mac, they also run the client installer there with the new
+key.
 
 **Removing someone:** the owner presses **Remove** next to their name (or runs `local-ai-assist home
 remove <id>`; `home people` lists the ids). Their place and every file of theirs are deleted for good.
