@@ -3340,7 +3340,9 @@ def health_save(body: dict) -> dict:
     return {"ok": True, "date": latest["date"], "at": latest["at"]}
 
 
-# Is a schedule about health? Its chat's title says so, or its own words do. Left out on purpose, because other
+# Where the health snapshot goes (owner, 2026-12-27: "add an interface to choose where health data goes"): a schedule's
+# own choice, `health` true or false; else its chat's, the same field in the chat (the app sets both, and sends today's
+# numbers only to those chats); else whether it is about health: its chat's title says so, or its own words do. Left out on purpose, because other
 # schedules use them: "exercise" (options), "weight" (a portfolio's), "steps" (of a task), "health" alone in a task
 # ("portfolio health").
 HEALTH_TITLE = re.compile(r"\bhealth\b(?!\s*(?:insurance|care|plan))|\bfitness\b|\bnutrition\b|\bdiet\b|\bmeals?\b"
@@ -3350,9 +3352,18 @@ HEALTH_TASK = re.compile(r"\bapple health\b|\bhealthkit\b|\bmy health\b(?!\s*(?:
                          r"|我的健康(?!保险)|健康数据|卡路里|步数|体重|锻炼", re.I)
 
 
-def health_schedule(s: dict, title: str) -> bool:
+def health_choice(v) -> Optional[bool]:
+    if v is None or isinstance(v, bool):
+        return v
+    raise Fail("health is true, false or null (decided by what it is about)")
+
+
+def health_schedule(s: dict, title: str, chat_health=None) -> bool:
     """Whether this schedule gets the health snapshot. `title`: the chat its results go to ("": a new one each run,
-    so its own name stands in for it)."""
+    so its own name stands in for it); `chat_health`: what was chosen for that chat."""
+    for chosen in (s.get("health"), chat_health):
+        if isinstance(chosen, bool):
+            return chosen
     name = str(s.get("name") or "")
     return bool(HEALTH_TITLE.search(title or name) or HEALTH_TASK.search(name + "\n" + str(s.get("task") or "")))
 
@@ -3416,7 +3427,7 @@ def run_schedule(sid: str) -> dict:
         use_memory = home or state().get("memory") is True
         mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
-        health = health_context() if health_schedule(s, chat["title"]) else ""
+        health = health_context() if health_schedule(s, chat["title"], chat["health"]) else ""
         if health:
             # Both run_text and run_agent receive this system context, with or without memory.
             system = "\n\n".join(x for x in (system, health) if x)
@@ -3588,6 +3599,8 @@ def chat_list() -> dict:
             row = {"id": c.get("id"), "title": c.get("title", ""), "updated": c.get("updated", 0),
                    "created": c.get("created", 0), "live": c.get("live") or None,
                    "scheduled": c.get("scheduled") or None}
+            if isinstance(c.get("health"), bool):
+                row["health"] = c["health"]
             CHAT_ROWS[str(f)] = (mark, row)
             out.append(dict(row))
     here = str(me().chats) + os.sep
@@ -4535,10 +4548,12 @@ def default_model(ids: list) -> str:
 
 
 def chat_choice(cid: str) -> dict:
-    """A chat's own model and effort, and its title: "" where it has none or there is no such chat."""
+    """A chat's own model and effort, and its title ("" where it has none or there is no such chat), and whether health
+    data goes there (None: not chosen)."""
     c = pread_json(chat_path(cid), None) if cid and CHAT_ID.match(cid) else None
     c = c if isinstance(c, dict) else {}
-    return {"model": str(c.get("model") or ""), "effort": str(c.get("effort") or ""), "title": str(c.get("title") or "")}
+    return {"model": str(c.get("model") or ""), "effort": str(c.get("effort") or ""), "title": str(c.get("title") or ""),
+            "health": c.get("health")}
 
 
 def everything_key_person(tok: str) -> Optional[Person]:
@@ -7132,7 +7147,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health"]
+                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick"]
                 if mine.owner:
                     feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -7854,18 +7869,26 @@ def make_handler(home: Home):
         def schedules(self, method: str, p: list) -> None:
             if p == [] and method == "GET":
                 items = load_schedules()
+                chats = {c["id"]: c for c in chat_list()["chats"]}
                 for s in items:
                     try:
                         s["next"] = due_at(s, now())
                     except (Fail, KeyError):
                         s["next"] = 0
+                    c = chats.get(s.get("chat")) or {}
+                    s["health_on"] = health_schedule(s, str(c.get("title") or ""), c.get("health"))
                 return self.send(200, {"schedules": items})
             if p == [] and method == "POST":
                 b = self.body()
-                s = add_schedule(new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
-                                              b.get("model", ""), b.get("name", ""), b.get("chat", ""),
-                                              b.get("quiet") is True, b.get("effort") or ""))
-                return self.send(200, s)
+                s = new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
+                                 b.get("model", ""), b.get("name", ""), b.get("chat", ""),
+                                 b.get("quiet") is True, b.get("effort") or "")
+                # a changed schedule is a new one of the same name, and the old one goes after: what was chosen stays
+                same = next((x for x in load_schedules() if str(x.get("name") or "").lower() == s["name"].lower()), {})
+                health = health_choice(b.get("health", same.get("health")))
+                if health is not None:
+                    s["health"] = health
+                return self.send(200, add_schedule(s))
             if len(p) == 1 and method == "PUT":
                 # where the results go, {"chat": "<chat id>"} ("" = a new chat each run), whether it is a quiet
                 # check, {"quiet": true}, and its model, {"model": "<id>"}; only what is given changes (older
@@ -7886,6 +7909,9 @@ def make_handler(home: Home):
                 if "effort" in b:
                     # how hard it thinks (owner, 2026-12-26); "" = its chat's, else the default (pick_effort)
                     change["effort"] = effort_word(b["effort"])
+                if "health" in b:
+                    # whether it gets the health snapshot; null = its chat's choice, else what it is about
+                    change["health"] = health_choice(b["health"])
                 s = update_schedule(p[0], **change)
                 return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
@@ -10013,7 +10039,7 @@ def selftest() -> int:
         b_, k_ = credentials()
         ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and pick_model(b_, k_, "", "not-allowed") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
-           and chat_choice("conv-recipe001")["model"] == "other" and chat_choice("../x") == {"model": "", "effort": "", "title": ""},
+           and chat_choice("conv-recipe001")["model"] == "other" and chat_choice("../x") == {"model": "", "effort": "", "title": "", "health": None},
            "prefs: a schedule without a model uses its chat's model, else the default")
         # the effort goes the same way: the chat's own, else the person's default, else none is sent
         ok("effort" in http("GET", hb + "/api/info", H)[1]["features"] and "reasoning_effort" not in seen["jobs"][-1][0],
@@ -11110,6 +11136,47 @@ def selftest() -> int:
                 ok(r["status"] == "done" and len(seen[kind]) > n and ("Health secret workout" in sent) is want,
                    "health: %s run into the chat %r %s the snapshot" % ("an agent" if tools else "a plain", title, "gets" if want else "doesn't get"))
                 remove_schedule(one["id"])
+
+        # chosen by the person, for a chat and for a schedule
+        def in_schedule(one: dict) -> bool:
+            n = len(seen["jobs"])
+            run_schedule(one["id"])
+            return "Health secret workout" in json.dumps(seen["jobs"][n:], default=str)
+
+        def listed(one: dict) -> dict:
+            return next(x for x in http("GET", hb + "/api/schedules", H)[1]["schedules"] if x["id"] == one["id"])
+
+        def pick_chat(cid: str, v) -> None:
+            c = http("GET", hb + "/api/chats/" + cid, H)[1]
+            c = {k: x for k, x in c.items() if k != "health"}
+            http("PUT", hb + "/api/chats/" + cid, H, dict(c, updated=int(now() * 1000) + 5000, **({} if v is None else {"health": v})))
+        st, one = http("POST", hb + "/api/schedules", H, {"when": "daily 08:00", "task": "Look at how things went", "name": "Look", "chat": "conv-trade001"})
+        ok(st == 200 and "health" not in one and listed(one)["health_on"] is False, "health: listed as not going to a trading schedule")
+        pick_chat("conv-trade001", True)
+        ok(listed(one)["health_on"] is True and in_schedule(one), "health: chosen for the chat, its schedules get it too")
+        ok(next(c for c in http("GET", hb + "/api/chats", H)[1]["chats"] if c["id"] == "conv-trade001")["health"] is True
+           and all("health" not in c for c in http("GET", hb + "/api/chats", H)[1]["chats"] if c["id"] != "conv-trade001"),
+           "health: the list of chats says where it was chosen")
+        st, v = http("PUT", hb + "/api/schedules/" + one["id"], H, {"health": False})
+        ok(st == 200 and v["health"] is False and v["chat"] == "conv-trade001" and listed(one)["health_on"] is False and not in_schedule(one),
+           "health: a schedule's own choice comes before its chat's")
+        st, two = http("POST", hb + "/api/schedules", H, {"when": "daily 09:00", "task": "Look again", "name": "look", "chat": "conv-trade001"})
+        ok(two.get("health") is False and listed(two)["health_on"] is False, "health: a changed schedule (a new one of the same name) keeps it")
+        remove_schedule(two["id"])
+        http("PUT", hb + "/api/schedules/" + one["id"], H, {"health": None})
+        ok(listed(one)["health_on"] is True, "health: back to its chat's choice")
+        ok(http("PUT", hb + "/api/schedules/" + one["id"], H, {"health": "yes"})[0] == 400
+           and http("POST", hb + "/api/schedules", H, {"when": "daily 08:00", "task": "x", "health": 1})[0] == 400,
+           "health: anything but true, false or null is refused")
+        http("PUT", hb + "/api/schedules/" + one["id"], H, {"chat": "conv-hlth0001"})
+        ok(listed(one)["health_on"] is True, "health: a schedule moved to the health chat gets it")
+        pick_chat("conv-hlth0001", False)
+        ok(listed(one)["health_on"] is False and not in_schedule(one), "health: turned off for the health chat, off for its schedules")
+        stamp = int(now() * 1000) + 9000
+        http("PUT", hb + "/api/chats/conv-hlth0001", H, {"id": "conv-hlth0001", "title": "health", "named": True, "stub": True, "updated": stamp, "active": stamp})
+        ok(http("GET", hb + "/api/chats/conv-hlth0001", H)[1].get("health") is False, "health: a device that knows a chat by name only doesn't undo it")
+        ok("health-pick" in http("GET", hb + "/api/info", H)[1]["features"], "health: devices can tell it can be chosen")
+        remove_schedule(one["id"])
         for c in http("GET", hb + "/api/chats", H)[1]["chats"]:
             if c["id"] not in before_chats:
                 http("DELETE", hb + "/api/chats/" + c["id"], H)
