@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-26-1900"
+HOMEBASE_INSTALLER_VERSION="2026-12-26-2030"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -2350,8 +2350,27 @@ def sched_model(model) -> str:
     return model
 
 
+def effort_word(effort) -> str:
+    """How hard the model thinks: a level's name (low, high, max...), "" = not chosen here. Which levels a
+    model has is the host's to know: it takes the nearest (nearest_effort in the router)."""
+    if effort is None:
+        return ""
+    if not isinstance(effort, str) or (effort and not re.match(r"^[a-z]{2,10}$", effort)):
+        raise Fail("effort is a level such as low, high or max")
+    return effort
+
+
+def pick_effort(wanted, chat="") -> str:
+    """The effort for a run or a request: its own, else its chat's, else this person's default, else "" (the
+    model's own default). The same order as pick_model."""
+    for e in (wanted, chat, prefs().get("default_effort")):
+        if isinstance(e, str) and re.match(r"^[a-z]{2,10}$", e):
+            return e
+    return ""
+
+
 def new_schedule(when: str, task: str, tools: bool = False, model: str = "", name: str = "",
-                 chat: str = "", quiet: bool = False) -> dict:
+                 chat: str = "", quiet: bool = False, effort: str = "") -> dict:
     task = str(task or "").strip()
     if not task:
         raise Fail("give the task to run")
@@ -2361,7 +2380,7 @@ def new_schedule(when: str, task: str, tools: bool = False, model: str = "", nam
     return {"id": uuid.uuid4().hex[:10], "name": (name or task.split("\n")[0])[:60].strip(),
             "when": describe_when(w), "spec": w, "task": task, "tools": bool(tools),
             "model": sched_model(model or ""), "chat": sched_chat_id(chat), "quiet": bool(quiet), "created": now(),
-            "last_run": 0, "last_status": "", "enabled": True}
+            "effort": effort_word(effort), "last_run": 0, "last_status": "", "enabled": True}
 
 
 def launchd_plist(s: dict, script: Optional[str] = None) -> bytes:
@@ -2538,11 +2557,12 @@ def pick_model(base: str, key: str, wanted: str, chat: str = "") -> str:
 
 
 def chat_job(base: str, key: str, model: str, messages: list, session: str, deadline: float,
-             max_tokens: int = 8000, on_id=None) -> dict:
+             max_tokens: int = 8000, on_id=None, effort: str = "") -> dict:
     """One plain reply as a background chat job on the host (it waits behind live chats)."""
     started = now()
     st, v = http("POST", base + "/v1/chat/jobs", key,
-                 {"model": model, "messages": messages, "max_tokens": max_tokens},
+                 dict({"model": model, "messages": messages, "max_tokens": max_tokens},
+                      **({"reasoning_effort": effort} if effort else {})),
                  headers={"x-local-ai-session-id": session})
     if st != 202:
         raise Fail("the host did not take the job (%d: %s)" % (st, err_text(v)))
@@ -2593,7 +2613,7 @@ def live_job_id(base: str, key: str, resume: str) -> str:
 
 
 def live_chat(base: str, key: str, model: str, messages: list, session: str, deadline: float,
-              max_tokens: int = 8000, on_id=None) -> dict:
+              max_tokens: int = 8000, on_id=None, effort: str = "") -> dict:
     """One plain reply someone is waiting for (an Everything request), sent as the chat page sends
     one: a streamed chat with x-local-ai-resume, which the host runs as a job with its reader attached.
     So the host counts it as a chat, not background work: media jobs wait while it is queued or
@@ -2603,7 +2623,8 @@ def live_chat(base: str, key: str, model: str, messages: list, session: str, dea
     is sent again with the same resume key; the host reattaches it to the same reply, from the start."""
     resume = "hb-" + uuid.uuid4().hex
     data = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True,
-                       "stream_options": {"include_usage": True}}).encode("utf-8")
+                       "stream_options": {"include_usage": True},
+                       **({"reasoning_effort": effort} if effort else {})}).encode("utf-8")
     h = {"User-Agent": "local-ai-assist/" + VERSION, "x-local-ai-client": "local-ai-assist",
          "Authorization": "Bearer " + key, "Content-Type": "application/json",
          "Accept": "text/event-stream", "x-local-ai-resume": resume, "x-local-ai-session-id": session}
@@ -2684,7 +2705,7 @@ def http_error_body(e) -> dict:
 def run_text(base: str, key: str, s: dict, model: str, system: str, deadline: float) -> dict:
     messages = ([{"role": "system", "content": system}] if system else []) + \
                [{"role": "user", "content": s["task"]}]
-    out = chat_job(base, key, model, messages, "sched-" + s["id"], deadline)
+    out = chat_job(base, key, model, messages, "sched-" + s["id"], deadline, effort=s.get("effort") or "")
     return {"answer": out["content"].strip(), "files": [], "tools": [],
             "usage": out["usage"], "kind": "chat", "task_id": ""}
 
@@ -2804,6 +2825,8 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
               out_dir: Path, keep_task: bool) -> dict:
     hist, said = s.get("history") or ([], "")
     body = {"task": s["task"] + said, "model": model, "session": "sched-" + s["id"], "max_minutes": 30}
+    if s.get("effort"):
+        body["effort"] = s["effort"]
     if system:
         body["system"] = system
     inherit, files = carried_files(base, key, s, keep_task)
@@ -3196,7 +3219,10 @@ def run_schedule(sid: str) -> dict:
     quiet = bool(s.get("quiet"))
     try:
         base, key = credentials()
-        model = pick_model(base, key, s.get("model") or "", chat_model(s.get("chat") or ""))
+        chat = chat_choice(s.get("chat") or "")
+        model = pick_model(base, key, s.get("model") or "", chat["model"])
+        # its chat's effort goes with its chat's model: a schedule with a model of its own starts from the default
+        s = dict(s, effort=pick_effort(s.get("effort"), "" if s.get("model") else chat["effort"]))
         use_memory = home or state().get("memory") is True
         mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
@@ -4314,12 +4340,11 @@ def default_model(ids: list) -> str:
     return next((m for m in PREFERRED if m in ids), ids[0] if ids else "")
 
 
-def chat_model(cid: str) -> str:
-    """A chat's own model: "" when it has none or there is no such chat."""
-    if not cid or not CHAT_ID.match(cid):
-        return ""
-    c = pread_json(chat_path(cid), None)
-    return str(c.get("model") or "") if isinstance(c, dict) else ""
+def chat_choice(cid: str) -> dict:
+    """A chat's own model and effort: "" where it has none or there is no such chat."""
+    c = pread_json(chat_path(cid), None) if cid and CHAT_ID.match(cid) else None
+    c = c if isinstance(c, dict) else {}
+    return {"model": str(c.get("model") or ""), "effort": str(c.get("effort") or "")}
 
 
 def everything_key_person(tok: str) -> Optional[Person]:
@@ -4674,6 +4699,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         raise Fail("your key can't use the model %s; it can use: %s" % (a["model"], ", ".join(ids)))
     cm = current_model(conv.get("model"))
     model = a.get("model") or (cm if cm in ids else default)
+    effort = pick_effort("", conv.get("effort"))
     minutes = a.get("minutes") or AGENT_MINUTES
     copy = None if here else mem_renewed(conv, a["text"])
     if copy:
@@ -4707,6 +4733,8 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
                 "session": conv.get("id") or EVERYTHING_ID, "max_minutes": minutes,
                 "schedules": sched_info(EVERYTHING_ID if here else str(conv.get("id") or "")),
                 "inherit": quiet_carry(base, key, str(conv.get("id") or ""), str(prev["agent"]["id"]) if prev else "")}
+        if effort:
+            body["effort"] = effort
         if system:
             body["system"] = system
         if a.get("upload") or hist:
@@ -4733,7 +4761,8 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     else:
         sys_plain = chat_system(conv, summary=True)
     out = live_chat(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
-                    conv.get("id") or EVERYTHING_ID, now() + LIVE_WAIT_S, on_id=lambda j: asks().started_job(a, j))
+                    conv.get("id") or EVERYTHING_ID, now() + LIVE_WAIT_S, on_id=lambda j: asks().started_job(a, j),
+                    effort=effort)
     return {"content": out["content"], "reasoning": out["reasoning"], "kind": "chat", "model": model,
             "usage": out["usage"], "finish": out["finish"], "memory": memory, "copy": copy}
 
@@ -6909,7 +6938,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part"]
+                         "everything", "prefs", "chat-slim", "chat-part", "effort"]
                 if mine.owner:
                     feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -6949,15 +6978,22 @@ def make_handler(home: Home):
             return self.send(404, {"error": "not found"})
 
         def prefs_route(self, method: str) -> None:
-            """The chat page's default model for this person ("" = the usual one)."""
+            """The chat page's default model and effort for this person ("" = the usual one). A PUT changes
+            only what it names."""
+            def answer(v: dict) -> None:
+                self.send(200, {k: v.get(k) or "" for k in ("default_model", "default_effort")})
             if method == "GET":
-                return self.send(200, {"default_model": prefs().get("default_model") or ""})
+                return answer(prefs())
             if method == "PUT":
                 b = self.body()
-                m = b.get("default_model") if isinstance(b, dict) else None
-                if not isinstance(m, str) or (m and not MODEL_ID.match(m)):
+                b = b if isinstance(b, dict) else {}
+                change = {k: b[k] for k in ("default_model", "default_effort") if k in b}
+                m = change.get("default_model", "")
+                if not change or not isinstance(m, str) or (m and not MODEL_ID.match(m)):
                     return self.send(400, {"error": "default_model must be a model id, or empty"})
-                return self.send(200, {"default_model": prefs_save(default_model=m).get("default_model") or ""})
+                if "default_effort" in change:
+                    change["default_effort"] = effort_word(change["default_effort"])
+                return answer(prefs_save(**change))
             return self.send(404, {"error": "not found"})
 
         def people(self, method: str, p: list) -> None:
@@ -7631,7 +7667,7 @@ def make_handler(home: Home):
                 b = self.body()
                 s = add_schedule(new_schedule(b.get("when", ""), b.get("task", ""), bool(b.get("tools")),
                                               b.get("model", ""), b.get("name", ""), b.get("chat", ""),
-                                              b.get("quiet") is True))
+                                              b.get("quiet") is True, b.get("effort") or ""))
                 return self.send(200, s)
             if len(p) == 1 and method == "PUT":
                 # where the results go, {"chat": "<chat id>"} ("" = a new chat each run), whether it is a quiet
@@ -7650,6 +7686,9 @@ def make_handler(home: Home):
                     # the model it runs on (owner, 2026-12-22: "If it has its preferred model I need to be able
                     # to configure it"); "" = its chat's model, else the default (pick_model)
                     change["model"] = sched_model(b["model"])
+                if "effort" in b:
+                    # how hard it thinks (owner, 2026-12-26); "" = its chat's, else the default (pick_effort)
+                    change["effort"] = effort_word(b["effort"])
                 s = update_schedule(p[0], **change)
                 return self.send(200, s) if s else self.send(404, {"error": "no such schedule"})
             if len(p) == 1 and method == "DELETE":
@@ -8174,7 +8213,7 @@ def main(argv: list) -> int:
         sub = rest[0] if rest else "list"
         args = rest[1:]
         if sub == "add":
-            opts = {"tools": False, "model": "", "name": "", "quiet": False}
+            opts = {"tools": False, "model": "", "name": "", "quiet": False, "effort": ""}
             pos = []
             i = 0
             while i < len(args):
@@ -8182,14 +8221,15 @@ def main(argv: list) -> int:
                     opts["tools"] = True
                 elif args[i] == "--quiet":
                     opts["quiet"] = True
-                elif args[i] in ("--model", "--name") and i + 1 < len(args):
+                elif args[i] in ("--model", "--name", "--effort") and i + 1 < len(args):
                     opts[args[i][2:]] = args[i + 1]
                     i += 1
                 else:
                     pos.append(args[i])
                 i += 1
             if len(pos) != 2:
-                raise Fail('usage: schedule add "<when>" "<task>" [--tools] [--quiet] [--model ID] [--name NAME]')
+                raise Fail('usage: schedule add "<when>" "<task>" [--tools] [--quiet] [--model ID] [--effort low|high|max] '
+                           '[--name NAME]')
             if remote_home():
                 s = remote_call("POST", "/api/schedules", {"when": pos[0], "task": pos[1], **opts})
                 print("Added to your home base:")
@@ -9604,6 +9644,19 @@ def selftest() -> int:
         st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"model": ""})
         ok(st == 200 and v["model"] == "" and "sched-model" in http("GET", hb + "/api/info", H)[1]["features"],
            "model: back to its chat's model; the page is told it can")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"effort": "low"})
+        ok(st == 200 and v["effort"] == "low" and v["model"] == "" and v["chat"] == "conv-watch0001"
+           and http("PUT", hb + "/api/schedules/" + q["id"], H, {"effort": "../x"})[0] == 400
+           and http("PUT", hb + "/api/schedules/" + q["id"], H, {"effort": 3})[0] == 400
+           and http("POST", hb + "/api/schedules", H, {"when": "daily 08:00", "task": "x", "effort": "a b"})[0] == 400,
+           "effort: a schedule's can be changed alone; a bad one is refused")
+        n_ = len(seen["tasks"])
+        run_schedule(q["id"])
+        ok(len(seen["tasks"]) == n_ + 1 and seen["tasks"][-1].get("effort") == "low",
+           "effort: its run asks for it")
+        st, v = http("PUT", hb + "/api/schedules/" + q["id"], H, {"effort": ""})
+        run_schedule(q["id"])
+        ok(v["effort"] == "" and "effort" not in seen["tasks"][-1], "effort: back to its chat's or the default")
         globals()["push_schedule_done"] = real_push
         for k in ("qtids", "tid_queue", "agent_answer"):
             seen.pop(k, None)
@@ -9734,10 +9787,11 @@ def selftest() -> int:
 
         # each chat keeps its own model; the page's default is for chats that have none (owner, 2026-12-14)
         ok("prefs" in http("GET", hb + "/api/info", H)[1]["features"]
-           and http("GET", hb + "/api/prefs", H)[1] == {"default_model": ""}, "prefs: offered, no default at first")
+           and http("GET", hb + "/api/prefs", H)[1] == {"default_model": "", "default_effort": ""},
+           "prefs: offered, no default at first")
         ok(http("PUT", hb + "/api/prefs", H, {"default_model": "bad id!"})[0] == 400
            and http("PUT", hb + "/api/prefs", H, {"default_model": 5})[0] == 400, "prefs: a bad model id refused")
-        ok(http("PUT", hb + "/api/prefs", H, {"default_model": "other"})[1] == {"default_model": "other"}
+        ok(http("PUT", hb + "/api/prefs", H, {"default_model": "other"})[1]["default_model"] == "other"
            and http("GET", hb + "/api/prefs", H)[1]["default_model"] == "other", "prefs: the default is kept")
         ok(read_json(HB_CONF, {}).get("prefs", {}).get("default_model") == "other", "prefs: in homebase.json for the owner")
         t1 = int(now() * 1000)
@@ -9761,8 +9815,31 @@ def selftest() -> int:
         b_, k_ = credentials()
         ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and pick_model(b_, k_, "", "not-allowed") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
-           and chat_model("conv-recipe001") == "other" and chat_model("../x") == "",
+           and chat_choice("conv-recipe001")["model"] == "other" and chat_choice("../x") == {"model": "", "effort": ""},
            "prefs: a schedule without a model uses its chat's model, else the default")
+        # the effort goes the same way: the chat's own, else the person's default, else none is sent
+        ok("effort" in http("GET", hb + "/api/info", H)[1]["features"] and "reasoning_effort" not in seen["jobs"][-1][0],
+           "effort: offered; none is sent when nothing was chosen")
+        st, v = http("PUT", hb + "/api/prefs", H, {"default_effort": "high"})
+        ok(st == 200 and v == {"default_model": "", "default_effort": "high"}
+           and http("PUT", hb + "/api/prefs", H, {"default_effort": "Very!"})[0] == 400
+           and http("PUT", hb + "/api/prefs", H, {})[0] == 400
+           and http("PUT", hb + "/api/prefs", H, {"default_model": ""})[1]["default_effort"] == "high",
+           "effort: a default is kept, and changing the model leaves it")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And for ten?", "chat": "Recipes", "tools": False})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and seen["jobs"][-1][0].get("reasoning_effort") == "high",
+           "effort: a request in a chat without one uses the default")
+        c_ = http("GET", hb + "/api/chats/conv-recipe001", H)[1]
+        http("PUT", hb + "/api/chats/conv-recipe001", H, dict(c_, effort="low", updated=int(now() * 1000) + 5))
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "And for two?", "chat": "Recipes", "tools": False})
+        v = ask_done(a["id"])
+        ok(v["status"] == "done" and seen["jobs"][-1][0].get("reasoning_effort") == "low",
+           "effort: a request in a chat with its own uses that")
+        ok([pick_effort("max", "low"), pick_effort("", "low"), pick_effort("", ""), pick_effort("", 5), pick_effort("<b>")]
+           == ["max", "low", "high", "high", "high"], "effort: a schedule's own, its chat's, the default")
+        http("PUT", hb + "/api/prefs", H, {"default_effort": ""})
+        ok(pick_effort("") == "", "effort: nothing chosen, nothing sent")
         prefs_save(default_model="other")
         ok(pick_model(b_, k_, "", "") == "other", "prefs: a schedule with no chat and no model uses the default")
         prefs_save(default_model="")

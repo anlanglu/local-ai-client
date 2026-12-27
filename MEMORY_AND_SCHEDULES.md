@@ -255,6 +255,17 @@ the schedule ran them rather than you.
 - A home base installed with version 2026-12-10-1010 or older needs the installer run
   again for this. Until then, every result is a new chat and Settings shows no picker.
 
+### How hard it thinks
+
+Each model has its own levels (Mistral: Low, High, Max). A schedule uses its chat's level, else your default
+(Settings → Chat → Default Thinking Effort), else the one recommended for its model. To give it its own:
+Settings → Home Base → Schedules → **Effort** (in the iPhone app: the schedule's **⋯** menu), or
+`schedule add … --effort low`.
+
+- **Low** is quick, and fine for look-ups and simple check-ins ("is lunch logged yet?").
+- **High or Max** when it acts for you or a close call matters, such as trading. In our tests with Mistral, Low
+  sold a made-up position it should have kept in 9 of 20 close calls; High in none of 20, Max in one of 20.
+
 ### Quiet checks: only tell me when something happens
 
 A check that runs often (every 15 minutes, say) would add a result to its chat at every run. Make
