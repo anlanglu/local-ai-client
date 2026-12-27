@@ -2987,8 +2987,11 @@ def health_snapshot(body: dict) -> dict:
     if out["steps"] is not None and int(out["steps"]) != out["steps"]:
         raise Fail("steps must be a whole number")
     workouts = body["workouts"]
+    # Null is the app's explicit "no workout samples" value, just like a null quantity.
+    if workouts is None:
+        workouts = []
     if not isinstance(workouts, list) or any(not isinstance(x, str) for x in workouts):
-        raise Fail("workouts must be an array of strings")
+        raise Fail("workouts must be an array of strings or null")
     out["workouts"] = list(workouts)
     if "error" in body:
         error = body["error"]
@@ -10672,6 +10675,10 @@ def selftest() -> int:
         ok(http("POST", hb + "/api/health/snapshots", H, unavailable)[0] == 200
            and "HealthKit unavailable" in health_context() and "not recorded" in health_context(),
            "health: an unavailable snapshot can carry null measurements and an error")
+        null_workouts = dict(health, at=2000000000.75, workouts=None)
+        ok(http("POST", hb + "/api/health/snapshots", H, null_workouts)[0] == 200
+           and "Workouts: none recorded" in health_context(),
+           "health: an explicit null workouts field is accepted as no recorded workouts")
         newer = dict(health, at=2000000100, steps=5000, workouts=["Newest"])
         older = dict(health, date="2026-12-25", at=2000000000, steps=1, workouts=["Older"])
         http("POST", hb + "/api/health/snapshots", H, newer)
