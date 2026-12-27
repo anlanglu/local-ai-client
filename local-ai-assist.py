@@ -66,6 +66,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import math
 import os
 import plistlib
 import re
@@ -116,6 +117,7 @@ CHATS = HOME / "chats"
 GZIP_MIN = 2000            # answers longer than this are compressed for clients that take gzip
 SCHEDULES = HOME / "schedules.json"
 RESULTS = HOME / "schedules" / "results"
+HEALTH_FILE = HOME / "health" / "snapshots.json"
 STATE = HOME / "client-state.json"
 HB_CONF = HOME / "homebase.json"
 HB_KEY = HOME / "homebase.key"
@@ -126,6 +128,9 @@ PYLIB = Path(os.environ.get("LOCAL_AI_PYLIB") or (HOME / "pylib"))    # `cryptog
 PROFILE_MAX, NOTE_MAX = 1600, 4000
 FACT_MAX = NOTE_MAX          # no limit of its own (owner, 2026-12-15): a fact only has to fit where it goes
 CHAT_MAX = 25 * 1024 * 1024
+HEALTH_STATUSES = {"ok", "unauthorized", "unavailable", "error"}
+HEALTH_HISTORY_DAYS = 31             # daily uploads: keep about a month of snapshots
+HEALTH_HISTORY_MAX = 31              # also bound retries and other multiple uploads
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
@@ -393,6 +398,7 @@ class Person:
     chats = property(lambda self: self._at(CHATS, "chats"))
     schedules = property(lambda self: self._at(SCHEDULES, "schedules.json"))
     results = property(lambda self: self._at(RESULTS, "schedules/results"))
+    health = property(lambda self: self._at(HEALTH_FILE, "health/snapshots.json"))
     asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
     push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
     keyreq_seen = property(lambda self: self._at(KEYREQ_SEEN, "key-requests-seen.json"))
@@ -638,6 +644,8 @@ def seal_all(p: Person) -> int:
                     n += reseal(f)
         with Locked(p.schedules):
             n += reseal(p.schedules)
+        with Locked(p.health):
+            n += reseal(p.health)
         with Locked(p.push):
             n += reseal(p.push)
         with asks().lock:               # Asks.save writes under it (review A2)
@@ -2928,6 +2936,147 @@ def prune_quiet(sid: str, keep: Path) -> None:
             shutil.rmtree(f.parent, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------- Apple Health snapshots
+#
+# A phone or another local app uploads one snapshot a day at midnight. The home base keeps a
+# bounded history for each person, but scheduled tasks only get the newest upload as context.
+# `at` is the upload time, so a delayed upload for an older day cannot displace a newer one.
+
+
+def health_number(body: dict, name: str, nullable: bool = False):
+    value = body[name]
+    if value is None:
+        if nullable:
+            return None
+        raise Fail("%s must be a number" % name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Fail("%s must be a number" % name)
+    try:
+        finite = math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        finite = False
+    if not finite or value < 0:
+        raise Fail("%s must be a finite, non-negative number" % name)
+    return value
+
+
+def health_snapshot(body: dict) -> dict:
+    """Validate and normalize one upload. Non-ok statuses may use null measurements: there was
+    no HealthKit reading to report. Weight is nullable even for a successful snapshot."""
+    if not isinstance(body, dict):
+        raise Fail("the body must be a JSON object")
+    required = ("date", "status", "at", "steps", "active_kcal", "eaten_kcal", "weight_kg", "workouts")
+    missing = [k for k in required if k not in body]
+    if missing:
+        raise Fail("health snapshot is missing %s" % missing[0])
+    date = body["date"]
+    if not isinstance(date, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        raise Fail("date must be YYYY-MM-DD")
+    try:
+        dt.date.fromisoformat(date)
+    except ValueError:
+        raise Fail("date must be a real calendar date")
+    status = body["status"]
+    if not isinstance(status, str) or status not in HEALTH_STATUSES:
+        raise Fail("status must be ok, unauthorized, unavailable or error")
+    # A non-ok upload often has no measurements at all; an ok upload must have the three
+    # daily totals. Weight remains nullable in either case.
+    nullable = status != "ok"
+    out = {"date": date, "status": status, "at": health_number(body, "at"),
+           "steps": health_number(body, "steps", nullable=nullable),
+           "active_kcal": health_number(body, "active_kcal", nullable=nullable),
+           "eaten_kcal": health_number(body, "eaten_kcal", nullable=nullable),
+           "weight_kg": health_number(body, "weight_kg", nullable=True)}
+    if out["steps"] is not None and int(out["steps"]) != out["steps"]:
+        raise Fail("steps must be a whole number")
+    workouts = body["workouts"]
+    if not isinstance(workouts, list) or any(not isinstance(x, str) for x in workouts):
+        raise Fail("workouts must be an array of strings")
+    out["workouts"] = list(workouts)
+    if "error" in body:
+        error = body["error"]
+        if error is not None and not isinstance(error, str):
+            raise Fail("error must be a string")
+        if isinstance(error, str):
+            out["error"] = error
+    return out
+
+
+def health_items(raw) -> list:
+    """The valid snapshots in a stored object; a damaged old entry is left out, not allowed to
+    make every scheduled run fail."""
+    if isinstance(raw, dict):
+        raw = raw.get("snapshots") or []
+    if not isinstance(raw, list):
+        return []
+    items = []
+    for item in raw:
+        try:
+            items.append(health_snapshot(item))
+        except Fail:
+            continue
+    return items
+
+
+def health_latest(items: list):
+    """The newest upload, by its Unix timestamp; date breaks a same-second tie."""
+    return max(items, key=lambda x: (x["at"], x["date"])) if items else None
+
+
+def health_save(body: dict) -> dict:
+    """Store one person's snapshot under their lock, keeping about 31 days (and at most 31
+    records, so retries cannot grow the file without bound). The answer names the snapshot now
+    in force, which also makes a late, older upload harmless to its caller."""
+    snap = health_snapshot(body)
+    path = me().health
+    with Locked(path):
+        items = health_items(pread_json(path, {}))
+        items = [x for x in items if (x["date"], x["at"]) != (snap["date"], snap["at"])]
+        items.append(snap)
+        newest = max(dt.date.fromisoformat(x["date"]) for x in items)
+        cutoff = newest - dt.timedelta(days=HEALTH_HISTORY_DAYS - 1)
+        items = [x for x in items if dt.date.fromisoformat(x["date"]) >= cutoff]
+        # Keep the newest uploads when retries outnumber the daily history.
+        items.sort(key=lambda x: (x["at"], x["date"]))
+        items = items[-HEALTH_HISTORY_MAX:]
+        pwrite(path, json.dumps({"snapshots": items}, ensure_ascii=False, indent=2) + "\n")
+    latest = health_latest(items)
+    return {"ok": True, "date": latest["date"], "at": latest["at"]}
+
+
+def health_context() -> str:
+    """The newest snapshot as a labelled block for a scheduled task's system message, or an
+    empty string when there is no readable snapshot."""
+    try:
+        latest = health_latest(health_items(pread_json(me().health, {})))
+    except (Fail, OSError, TypeError, ValueError) as e:
+        log("health: could not read snapshots: %s" % log_why(e))
+        return ""
+    if not latest:
+        return ""
+
+    def metric(label: str, key: str, unit: str = "") -> str:
+        value = latest.get(key)
+        return "%s: %s" % (label, "not recorded" if value is None else str(value) + unit)
+
+    workouts = ", ".join(latest["workouts"]) or "none recorded"
+    lines = [
+        "Apple Health snapshot context (newest stored daily upload; not a live reading):",
+        "Date: %s" % latest["date"],
+        "Status: %s" % latest["status"],
+        "Uploaded at (Unix seconds): %s" % latest["at"],
+        metric("Steps", "steps"),
+        metric("Active calories", "active_kcal", " kcal"),
+        metric("Eaten calories", "eaten_kcal", " kcal"),
+        metric("Weight", "weight_kg", " kg"),
+        "Workouts: %s" % workouts[:1000],
+    ]
+    if latest.get("error"):
+        lines.append("Error: %s" % latest["error"][:500])
+    lines.append("Use this when relevant; do not treat it as a new measurement or claim a newer upload exists.")
+    return "\n".join(lines)
+
+
 def run_schedule(sid: str) -> dict:
     s = next((x for x in load_schedules() if x["id"] == sid), None)
     if not s:
@@ -2947,6 +3096,10 @@ def run_schedule(sid: str) -> dict:
         use_memory = home or state().get("memory") is True
         mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
+        health = health_context()
+        if health:
+            # Both run_text and run_agent receive this system context, with or without memory.
+            system = "\n\n".join(x for x in (system, health) if x)
         s = dict(s, history=history_files([n["slug"] for n in mem_notes]) if use_memory else ([], ""))
         job = dict(s, task=s["task"] + QUIET_RULE % s["when"]) if quiet else s    # the chat still shows the task as written
         deadline = started + 3 * 3600       # an agent run: 30 minutes of work and up to HOST_WAIT_S in line
@@ -6671,6 +6824,9 @@ def make_handler(home: Home):
                 return self.send(403, {"error": "only the home base's owner can use that", "owner_only": True})
             if p[:1] == ["people"]:
                 return self.people(method, p[1:])
+            if p == ["health", "snapshots"] and method == "POST":
+                # The route is already authenticated and `as_person` selects this person's files.
+                return self.send(200, health_save(self.body()))
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
             if p[:1] == ["chats"]:
@@ -8207,7 +8363,7 @@ for line in sys.stdin:
 
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.local_ai and the real home base server on a spare port."""
-    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, STATE, HB_CONF, HB_KEY, LOGS
+    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
     global OC_SERVICE
     tmp = Path(tempfile.mkdtemp(prefix="local-ai-assist-test-"))
@@ -8217,6 +8373,7 @@ def selftest() -> int:
     HOME, MEM = tmp, tmp / "memory"
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
     SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
+    HEALTH_FILE = tmp / "health" / "snapshots.json"
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
     BROWSER_DIR = tmp / "browser"
@@ -10491,6 +10648,74 @@ def selftest() -> int:
         finally:
             globals()["push_list"], globals()["push_to"] = real
 
+        # --- Apple Health snapshots: authenticated per-person storage and schedule context
+        health = {"date": "2026-12-26", "status": "ok", "at": 2000000000, "steps": 4321,
+                  "active_kcal": 456.5, "eaten_kcal": 1800, "weight_kg": 72.4,
+                  "workouts": ["Morning walk"], "error": ""}
+        st, v = http("POST", hb + "/api/health/snapshots", H, health)
+        ok(st == 200 and v == {"ok": True, "date": health["date"], "at": health["at"]},
+           "health: an authenticated snapshot is accepted: %s" % v)
+        ok(HEALTH_FILE.exists() and "Apple Health snapshot context" in health_context()
+           and "4321" in health_context() and "Morning walk" in health_context(),
+           "health: the newest snapshot is a labelled context block")
+        ok(http("POST", hb + "/api/health/snapshots", "", health)[0] == 401,
+           "health: the endpoint needs a home-base key")
+        for bad in ([1, 2], dict(health, date="2026-02-30"), dict(health, status="unknown"),
+                    dict(health, at="yesterday"), dict(health, steps=-1), dict(health, steps=1.5),
+                    dict(health, workouts=["walk", 2]), {k: x for k, x in health.items() if k != "steps"}):
+            ok(http("POST", hb + "/api/health/snapshots", H, bad)[0] == 400,
+               "health: an invalid body is refused: %s" % bad)
+        unavailable = dict(health, status="unavailable", at=2000000001, steps=None,
+                           active_kcal=None, eaten_kcal=None, weight_kg=None, workouts=[],
+                           error="HealthKit unavailable")
+        ok(http("POST", hb + "/api/health/snapshots", H, unavailable)[0] == 200
+           and "HealthKit unavailable" in health_context() and "not recorded" in health_context(),
+           "health: an unavailable snapshot can carry null measurements and an error")
+        newer = dict(health, at=2000000100, steps=5000, workouts=["Newest"])
+        older = dict(health, date="2026-12-25", at=2000000000, steps=1, workouts=["Older"])
+        http("POST", hb + "/api/health/snapshots", H, newer)
+        st, v = http("POST", hb + "/api/health/snapshots", H, older)
+        ctx = health_context()
+        ok(st == 200 and v["date"] == "2026-12-26" and v["at"] == 2000000100
+           and "2026-12-26" in ctx and "2026-12-25" not in ctx and "5000" in ctx,
+           "health: a delayed older upload stays in history without replacing the newest: %s" % v)
+        with Locked(OWNER.health):
+            pwrite(OWNER.health, json.dumps({"snapshots": []}))
+        for i in range(HEALTH_HISTORY_MAX + 1):
+            day = dt.date(2026, 11, 1) + dt.timedelta(days=i)
+            http("POST", hb + "/api/health/snapshots", H,
+                 dict(health, date=day.isoformat(), at=2100000000 + i * 86400, steps=i, workouts=[]))
+        stored = health_items(pread_json(HEALTH_FILE, {}))
+        ok(len(stored) == HEALTH_HISTORY_MAX and stored[-1]["date"] == "2026-12-02"
+           and all(x["date"] >= "2026-11-02" for x in stored),
+           "health: history is bounded to about 31 days")
+        # Leave one known snapshot for the schedule and sharing checks below.
+        with Locked(OWNER.health):
+            pwrite(OWNER.health, json.dumps({"snapshots": []}))
+        final_health = dict(health, at=2200000000, workouts=["Health secret workout"])
+        ok(http("POST", hb + "/api/health/snapshots", H, final_health)[0] == 200,
+           "health: a fresh snapshot can be stored after pruning")
+        before_chats = {c["id"] for c in http("GET", hb + "/api/chats", H)[1]["chats"]}
+        plain = add_schedule(new_schedule("daily 08:00", "Health plain check"))
+        n = len(seen["jobs"])
+        r = run_schedule(plain["id"])
+        ok(r["status"] == "done" and len(seen["jobs"]) == n + 1
+           and "Apple Health snapshot context" in seen["jobs"][-1][0]["messages"][0]["content"]
+           and "Health secret workout" in seen["jobs"][-1][0]["messages"][0]["content"],
+           "health: a plain scheduled run gets the snapshot in its system context")
+        remove_schedule(plain["id"])
+        agent = add_schedule(new_schedule("daily 08:00", "Health agent check", tools=True))
+        n = len(seen["tasks"])
+        r = run_schedule(agent["id"])
+        ok(r["status"] == "done" and len(seen["tasks"]) == n + 1
+           and "Apple Health snapshot context" in seen["tasks"][-1].get("system", "")
+           and "Health secret workout" in seen["tasks"][-1].get("system", ""),
+           "health: an agent scheduled run gets the snapshot in its system context")
+        remove_schedule(agent["id"])
+        for c in http("GET", hb + "/api/chats", H)[1]["chats"]:
+            if c["id"] not in before_chats:
+                http("DELETE", hb + "/api/chats/" + c["id"], H)
+
         # --- sharing: someone the owner invited has their own things, sealed with their own key
         try:
             seal_lib()
@@ -10543,9 +10768,22 @@ def selftest() -> int:
             ok(PERSON_ID.match(gid) and ps["sealed"] and ps["invites"] == [] and GR.root.is_dir()
                and read_text(GR.keyfile).strip() == GK and (WINDOWS or GR.keyfile.stat().st_mode & 0o077 == 0),
                "sharing: her place, with her key (readable by this account only)")
+            her_health = dict(final_health, date="2026-12-27", at=2300000000, steps=999,
+                              workouts=["Robin health workout"])
+            ok(http("POST", hb + "/api/health/snapshots", G, her_health)[0] == 200,
+               "sharing: her key can upload her own health snapshot")
+            with as_person(GR):
+                her_context = health_context()
+            owner_context = health_context()
+            ok("Robin health workout" in her_context and "Health secret workout" not in her_context
+               and "Health secret workout" in owner_context and "Robin health workout" not in owner_context
+               and read_bytes(GR.health).startswith(SEAL_MAGIC),
+               "sharing: each person gets only their own sealed health snapshots")
             ok(OWNER.dekfile.exists() and not everywhere(b"zebra") and not everywhere(b"walrus")
                and not everywhere(b"narwhal") and PROFILE.read_bytes().startswith(SEAL_MAGIC),
                "sharing: once shared, the owner's memory and chats are sealed on disk")
+            ok(read_bytes(HEALTH_FILE).startswith(SEAL_MAGIC) and not everywhere(b"Health secret workout"),
+               "sharing: health snapshots are sealed too")
             ok(not (NOTES / "garden-secret.md").exists() and any(SEALED_NOTE.match(f.name) for f in NOTES.glob("*.md")),
                "sharing: a note's name is sealed too")
             ok(read_json(STATE, {}).get("homeBase") == "http://127.0.0.1:%d" % box["port"],

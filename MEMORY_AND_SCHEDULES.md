@@ -112,6 +112,20 @@ runs when it wakes), and macOS shows a notification when the result is ready. A 
 can notify your phone and other devices instead (see "Notifications when a schedule
 finishes" below).
 
+### Apple Health snapshots from a phone
+
+The iOS app can upload one Apple Health snapshot per day at midnight. It reads the previous
+calendar day's steps, active energy, eaten energy, newest weight and recent workouts, then
+sends them to the home base with `POST /api/health/snapshots`. No paid Apple Developer team
+or APNs push is needed for this daily upload.
+
+The home base keeps about a month of snapshots for each person and includes the newest one
+in scheduled tasks as labelled context. It is a stored daily snapshot, not a live HealthKit
+reading. If the phone is offline or iOS defers background work, the app catches up on its
+next launch or foreground; until then the schedule uses the newest snapshot it already has.
+HealthKit unavailable, unauthorized and error states are uploaded explicitly rather than
+being presented as a day of zero measurements.
+
 ## Home base (an always-on Mac, Linux computer or Windows PC)
 
 You need one computer that stays on, logged in to Tailscale on your own tailnet. Your other
