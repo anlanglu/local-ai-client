@@ -2833,6 +2833,10 @@ QUIET_RULE = (
     "If nothing needs their attention and you did nothing for them, reply with only one short line: "
     "\"NOTHING TO REPORT: \" and what you checked, for example \"NOTHING TO REPORT: NVDA at 182.40, still under "
     "the 185 alert\". Keep those exact English words at the start, whatever language you use after them. "
+    # A task that says "stop ... return with nothing": Mistral tried to answer with an empty message, which
+    # it can't, and called one more tool instead, again and again (2026-12-26: 1 of 30 stopped, 30 of 30 with this)
+    "That line is also the reply when the task says to stop, stay quiet or return nothing: every run ends "
+    "with a written reply, never an empty one, and once you have decided to stop, no more tool calls. "
     "Otherwise reply as usual with what you found or did: that reply is posted to them and notifies them. "
     "Never answer NOTHING TO REPORT after you took an action for them (an order, a booking, a message "
     "sent) or when you found what they asked to hear about.]")
