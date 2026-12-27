@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-26-2030"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-27-0300"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -3357,8 +3357,8 @@ def health_number(body: dict, name: str, nullable: bool = False):
 
 
 def health_snapshot(body: dict) -> dict:
-    """Validate and normalize one upload. Non-ok statuses may use null measurements: there was
-    no HealthKit reading to report. Weight is nullable even for a successful snapshot."""
+    """Validate and normalize one upload. Every number may be null: Health has no value for a day without
+    samples of its kind (most people log no food), which is not zero, and none at all when the status isn't ok."""
     if not isinstance(body, dict):
         raise Fail("the body must be a JSON object")
     required = ("date", "status", "at", "steps", "active_kcal", "eaten_kcal", "weight_kg", "workouts")
@@ -3375,13 +3375,10 @@ def health_snapshot(body: dict) -> dict:
     status = body["status"]
     if not isinstance(status, str) or status not in HEALTH_STATUSES:
         raise Fail("status must be ok, unauthorized, unavailable or error")
-    # A non-ok upload often has no measurements at all; an ok upload must have the three
-    # daily totals. Weight remains nullable in either case.
-    nullable = status != "ok"
     out = {"date": date, "status": status, "at": health_number(body, "at"),
-           "steps": health_number(body, "steps", nullable=nullable),
-           "active_kcal": health_number(body, "active_kcal", nullable=nullable),
-           "eaten_kcal": health_number(body, "eaten_kcal", nullable=nullable),
+           "steps": health_number(body, "steps", nullable=True),
+           "active_kcal": health_number(body, "active_kcal", nullable=True),
+           "eaten_kcal": health_number(body, "eaten_kcal", nullable=True),
            "weight_kg": health_number(body, "weight_kg", nullable=True)}
     if out["steps"] is not None and int(out["steps"]) != out["steps"]:
         raise Fail("steps must be a whole number")
@@ -7208,7 +7205,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part", "effort"]
+                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health"]
                 if mine.owner:
                     feats += ["opencode", "opencode-model", "people"] + (["browser"] if browser_installed() else [])
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
@@ -11061,6 +11058,9 @@ def selftest() -> int:
                     dict(health, workouts=["walk", 2]), {k: x for k, x in health.items() if k != "steps"}):
             ok(http("POST", hb + "/api/health/snapshots", H, bad)[0] == 400,
                "health: an invalid body is refused: %s" % bad)
+        no_food = dict(health, at=2000000000.5, eaten_kcal=None)
+        ok(http("POST", hb + "/api/health/snapshots", H, no_food)[0] == 200 and "Eaten calories: not recorded" in health_context()
+           and "health" in http("GET", hb + "/api/info", H)[1]["features"], "health: a day without food logged is a day, not a refusal")
         unavailable = dict(health, status="unavailable", at=2000000001, steps=None,
                            active_kcal=None, eaten_kcal=None, weight_kg=None, workouts=[],
                            error="HealthKit unavailable")
