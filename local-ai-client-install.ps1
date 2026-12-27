@@ -221,7 +221,7 @@ if ($Update -and ((-not $Base) -or (-not $Key))) {
                 if ($chunk -match '"baseURL"\s*:\s*"([^"]+)"') { $b = $Matches[1] }
                 if ($chunk -match '"apiKey"\s*:\s*"([^"]+)"')  { $k = $Matches[1] }
                 if ($b -and $k -and $b -match ('/' + [regex]::Escape($pid0) + '(/v1)?/?$')) {
-                    # baseURL looks like https://host.ts.net/local-ai-qwen48/v1 -
+                    # baseURL looks like https://host.ts.net/local-ai-mistral5u/v1 -
                     # strip the provider suffix to recover the base origin.
                     # only what was not given: -Update -Key NEW keeps NEW (audit 2026-12-11, I5)
                     if (-not $Base) { $Base = $b -replace ('/' + [regex]::Escape($pid0) + '(/v1)?/?$'), '' }
@@ -704,7 +704,7 @@ if ($true) {
     @"
 const localAiProviderID = (input) =>
   input?.model?.providerID || input?.provider?.id;
-const localAiProviderIDs = new Set(["local-ai-qwen4ou8", "local-ai-qwen48", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"]);
+const localAiProviderIDs = new Set(["local-ai-mistral5u", "local-ai-qwen4ou8", "local-ai-glimmerou"]);
 
 const localAiInjectedOutputCap = 32000;
 const localAiRequestedOutputHeader = "x-local-ai-max-response-tokens";
@@ -779,7 +779,7 @@ export default LocalAiSessionHeaders;
 // No prompt, tool-schema or generation-option rewriting belongs here.
 import { LocalAiSessionHeaders } from "./index.js";
 import { setupResumable } from "./resumable.js";
-const providerIDs = ["local-ai-qwen4ou8", "local-ai-qwen48", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"];
+const providerIDs = ["local-ai-mistral5u", "local-ai-qwen4ou8", "local-ai-glimmerou"];
 export default {
   id: "local-ai.session-headers",
   server: LocalAiSessionHeaders,
@@ -912,9 +912,19 @@ const say = (text) => {
 // The rename (2026-12-23): the providers mtplx-* became local-ai-*. A session whose model was
 // picked by hand still names the old provider, and OpenCode answers "Model unavailable" for it
 // (it never reaches the host, so the router's old-name handling can't help). When OpenCode
-// starts, move each such session to the same model under its new name. Sessions on the default
-// model, or on another provider, are left alone; once moved, a session is never touched again.
-export async function moveRenamedSessions(ctx, providerIDs) {
+// starts, move each such session to the same model under its new name. The same happens to one on a
+// model the host has retired, once --update has taken it out of the config: it moves to the model
+// that answers for it on the host (RETIRED_TO in the router). Sessions on the default model, or on
+// another provider, are left alone; once moved, a session is never touched again.
+const MISTRAL = { providerID: "local-ai-mistral5u", id: "local-ai-mistral-5-nano-95b-a7b-openuncensored" };
+const QWEN = { providerID: "local-ai-qwen4ou8", id: "local-ai-qwen4-35b-a3b-openuncensored-8bit" };
+const GLIMMER = { providerID: "local-ai-glimmerou", id: "local-ai-muse-glimmer-1.5-30b-openuncensored" };
+const RETIRED = {
+  "local-ai-qwen48": MISTRAL, "local-ai-glimmer": GLIMMER,          // 2026-12-26
+  "local-ai-qwen4": MISTRAL, "local-ai-qwen4ou": QWEN,
+  "local-ai-inkling": MISTRAL, "local-ai-gemma4": MISTRAL, "local-ai-gemma4u": QWEN,
+};
+export async function moveOldSessions(ctx, providerIDs) {
   const s = ctx && ctx.session;
   if (!s || typeof s.list !== "function" || typeof s.switchModel !== "function") return 0;
   const known = new Set(providerIDs);
@@ -926,10 +936,13 @@ export async function moveRenamedSessions(ctx, providerIDs) {
     const list = (res && res.data) || [];
     for (const info of list) {
       const m = info && info.model;
-      if (!m || typeof m.providerID !== "string" || !m.providerID.startsWith("mtplx-")) continue;
-      const model = { id: renamed(m.id), providerID: renamed(m.providerID) };
+      if (!m || typeof m.providerID !== "string") continue;
+      const now = renamed(m.providerID);
+      const next = Object.prototype.hasOwnProperty.call(RETIRED, now) ? RETIRED[now] : null;
+      if (now === m.providerID && !next) continue;
+      const model = next ? { ...next } : { id: renamed(m.id), providerID: now };
       if (!known.has(model.providerID)) continue;
-      if (m.variant) model.variant = m.variant;
+      if (m.variant && !next) model.variant = m.variant;
       try {
         await s.switchModel({ sessionID: info.id, model });
         moved++;
@@ -942,8 +955,8 @@ export async function moveRenamedSessions(ctx, providerIDs) {
 }
 
 export async function setupResumable(ctx, providerIDs) {
-  // 0. Sessions still on an old provider name (see moveRenamedSessions); in the background.
-  moveRenamedSessions(ctx, providerIDs).catch(() => {});
+  // 0. Sessions still on an old or retired provider (see moveOldSessions); in the background.
+  moveOldSessions(ctx, providerIDs).catch(() => {});
 
   // 1. Ask the host for a resumable job on every primary chat request.
   const header = (event) => {
@@ -2753,8 +2766,6 @@ def load():
 provs = {}
 for prefix, name, display_key in [
     ("local-ai-qwen4ou8",  "Local AI (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("local-ai-qwen48",    "Local AI (Qwen4 35B-A3B 8-bit)","Qwen4-35B-A3B-oQ8e-mtp"),
-    ("local-ai-glimmer",   "Local AI (Muse Glimmer 1.5 30B)",     "Muse-Glimmer-1.5-30B"),
     ("local-ai-glimmerou", "Local AI (Muse Glimmer 1.5 30B OpenUncensored)","Muse-Glimmer-1.5-30B-Uncensored"),
     ("local-ai-mistral5u", "Local AI (Mistral 5 Nano 95B-A7B OpenUncensored)","NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
 ]:
@@ -2796,8 +2807,6 @@ if not provs:
 # model-config/*.conf (sized from the 2026-12-02 memory/quality benchmark).
 CONTEXT = {
     "local-ai-qwen4ou8": 458752,
-    "local-ai-qwen48": 458752,
-    "local-ai-glimmer": 131072,
     "local-ai-glimmerou": 131072,
     "local-ai-mistral5u": 458752,
 }
@@ -2806,7 +2815,8 @@ CONTEXT = {
 # --update deletes them from an old config (see the clean-up loop below).
 RETIRED_PROVIDERS = set(["local-ai", "local-ai-27b", "local-ai-35b", "local-ai-flashnext", "local-ai-sushi", "local-ai-qwen4u", "local-ai-qwen35u",
                          "local-ai-qwen4", "local-ai-qwen4ou",    # the 6-bit Qwen4 packs, retired 2026-12-14
-                         "local-ai-inkling", "local-ai-gemma4u", "local-ai-gemma4"])   # retired 2026-12-22
+                         "local-ai-inkling", "local-ai-gemma4u", "local-ai-gemma4",   # retired 2026-12-22
+                         "local-ai-qwen48", "local-ai-glimmer"])          # retired 2026-12-26
 # Until the rename (2026-12-22) every provider began with mtplx: --update replaces those with the
 # new names, so an old config does not list each model twice.
 RETIRED_PROVIDERS |= set("mtplx" + p[len("local-ai"):] for p in RETIRED_PROVIDERS | set(CONTEXT))
@@ -2852,11 +2862,11 @@ for pid in [p for p in providers if (p in CONTEXT or p in RETIRED_PROVIDERS) and
 cfg["providers"] = providers
 
 cfg.setdefault("$schema", "https://opencode.ai/config.json")
-# Default model: Qwen4 35B-A3B 8-bit (unrestricted: every key; owner, 2026-12-14: "make
-# qwen48 default"), else the first model the key may use.
+# Default model: Mistral 5 Nano (owner, 2026-12-26: "i want everyone to start using mistral"),
+# else the first model the key may use.
 # Subagents use the same model as the main agent, so they share the loaded weights
 # instead of loading a second model.
-PREFERRED = ["local-ai-qwen48", "local-ai-qwen4ou8", "local-ai-glimmer", "local-ai-glimmerou", "local-ai-mistral5u"]   # qwen48 is the default (2026-12-14)
+PREFERRED = ["local-ai-mistral5u", "local-ai-qwen4ou8", "local-ai-glimmerou"]   # mistral5u is the default (2026-12-26)
 _default = next((p for p in PREFERRED if p in provs), None) or next(iter(provs), None)
 # Only our own defaults: a default model, agents or compaction the person set for another
 # provider are left alone (audit I8; this used to replace them on every run).
@@ -3201,7 +3211,7 @@ if ($NoVerify) {
     Write-Output "All done. Next:"
     Write-Output "  1. Open a new terminal (so OpenCode is on PATH), then in any project:"
     Write-Output "         opencode"
-    Write-Output "  2. It starts on Qwen4 35B-A3B 8-bit; switch with /models."
+    Write-Output "  2. It starts on Mistral 5 Nano; switch with /models."
     Write-Output "  3. Ask it for a picture (the ComfyUI tools, about a minute) or a"
     Write-Output "     5-second clip (generate_video, ~2.5 h on the host — confirm"
     Write-Output "     before firing one; the tool waits and saves the MP4 locally)."

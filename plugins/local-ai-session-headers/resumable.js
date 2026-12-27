@@ -106,9 +106,19 @@ const say = (text) => {
 // The rename (2026-12-23): the providers mtplx-* became local-ai-*. A session whose model was
 // picked by hand still names the old provider, and OpenCode answers "Model unavailable" for it
 // (it never reaches the host, so the router's old-name handling can't help). When OpenCode
-// starts, move each such session to the same model under its new name. Sessions on the default
-// model, or on another provider, are left alone; once moved, a session is never touched again.
-export async function moveRenamedSessions(ctx, providerIDs) {
+// starts, move each such session to the same model under its new name. The same happens to one on a
+// model the host has retired, once --update has taken it out of the config: it moves to the model
+// that answers for it on the host (RETIRED_TO in the router). Sessions on the default model, or on
+// another provider, are left alone; once moved, a session is never touched again.
+const MISTRAL = { providerID: "local-ai-mistral5u", id: "local-ai-mistral-5-nano-95b-a7b-openuncensored" };
+const QWEN = { providerID: "local-ai-qwen4ou8", id: "local-ai-qwen4-35b-a3b-openuncensored-8bit" };
+const GLIMMER = { providerID: "local-ai-glimmerou", id: "local-ai-muse-glimmer-1.5-30b-openuncensored" };
+const RETIRED = {
+  "local-ai-qwen48": MISTRAL, "local-ai-glimmer": GLIMMER,          // 2026-12-26
+  "local-ai-qwen4": MISTRAL, "local-ai-qwen4ou": QWEN,
+  "local-ai-inkling": MISTRAL, "local-ai-gemma4": MISTRAL, "local-ai-gemma4u": QWEN,
+};
+export async function moveOldSessions(ctx, providerIDs) {
   const s = ctx && ctx.session;
   if (!s || typeof s.list !== "function" || typeof s.switchModel !== "function") return 0;
   const known = new Set(providerIDs);
@@ -120,10 +130,13 @@ export async function moveRenamedSessions(ctx, providerIDs) {
     const list = (res && res.data) || [];
     for (const info of list) {
       const m = info && info.model;
-      if (!m || typeof m.providerID !== "string" || !m.providerID.startsWith("mtplx-")) continue;
-      const model = { id: renamed(m.id), providerID: renamed(m.providerID) };
+      if (!m || typeof m.providerID !== "string") continue;
+      const now = renamed(m.providerID);
+      const next = Object.prototype.hasOwnProperty.call(RETIRED, now) ? RETIRED[now] : null;
+      if (now === m.providerID && !next) continue;
+      const model = next ? { ...next } : { id: renamed(m.id), providerID: now };
       if (!known.has(model.providerID)) continue;
-      if (m.variant) model.variant = m.variant;
+      if (m.variant && !next) model.variant = m.variant;
       try {
         await s.switchModel({ sessionID: info.id, model });
         moved++;
@@ -136,8 +149,8 @@ export async function moveRenamedSessions(ctx, providerIDs) {
 }
 
 export async function setupResumable(ctx, providerIDs) {
-  // 0. Sessions still on an old provider name (see moveRenamedSessions); in the background.
-  moveRenamedSessions(ctx, providerIDs).catch(() => {});
+  // 0. Sessions still on an old or retired provider (see moveOldSessions); in the background.
+  moveOldSessions(ctx, providerIDs).catch(() => {});
 
   // 1. Ask the host for a resumable job on every primary chat request.
   const header = (event) => {

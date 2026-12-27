@@ -60,7 +60,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-26-1500"
+HOMEBASE_INSTALLER_VERSION="2026-12-26-1900"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0
 usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -408,20 +408,22 @@ CHAT_MAX = 25 * 1024 * 1024
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
-PREFERRED = ["local-ai-qwen4-35b-a3b-8bit", "local-ai-qwen4-35b-a3b-openuncensored-8bit"]   # as the chat page's PREFERRED
-# The 6-bit Qwen4 packs were retired 2026-12-14; a schedule, request or chat that still names
-# one runs on its 8-bit successor (same base model and access class), as the router does.
-# Inkling and the two Gemmas (retired 2026-12-22) run on the default model of their class.
-# Every model id started with "mtplx-" until the rename (2026-12-22); a stored schedule, chat or
-# setting that names one gets the current name (current_model), and the retired ones only ever had
-# the old name.
+PREFERRED = ["local-ai-mistral-5-nano-95b-a7b-openuncensored",      # as the chat page's PREFERRED
+             "local-ai-qwen4-35b-a3b-openuncensored-8bit", "local-ai-muse-glimmer-1.5-30b-openuncensored"]
+# Retired models: a schedule, request or chat that still names one runs on its successor, as the
+# router does (RETIRED_TO there). The plain Qwen4 8-bit (the default until then) and Meta's own
+# Muse Glimmer were retired 2026-12-26, Inkling and the two Gemmas 2026-12-22, the 6-bit Qwen4s
+# 2026-12-14. Every model id started with "mtplx-" until the rename (2026-12-22); a stored schedule,
+# chat or setting that names one gets the current name (current_model).
 PREFIX, OLD_PREFIX = "local-ai-", "mtplx-"
-SUCCESSOR = {OLD_PREFIX + k: PREFIX + v for k, v in {
-    "qwen4-35b-a3b": "qwen4-35b-a3b-8bit",
+SUCCESSOR = {p + k: PREFIX + v for k, v in {
+    "qwen4-35b-a3b-8bit": "mistral-5-nano-95b-a7b-openuncensored",
+    "muse-glimmer-1.5-30b": "muse-glimmer-1.5-30b-openuncensored",
+    "qwen4-35b-a3b": "mistral-5-nano-95b-a7b-openuncensored",
     "qwen4-35b-a3b-openuncensored": "qwen4-35b-a3b-openuncensored-8bit",
-    "inkling-2-mini-optimized-quality": "qwen4-35b-a3b-8bit",
-    "gemma-4-31b": "qwen4-35b-a3b-8bit",
-    "gemma-4-26b-a4b-uncensored": "qwen4-35b-a3b-openuncensored-8bit"}.items()}
+    "inkling-2-mini-optimized-quality": "mistral-5-nano-95b-a7b-openuncensored",
+    "gemma-4-31b": "mistral-5-nano-95b-a7b-openuncensored",
+    "gemma-4-26b-a4b-uncensored": "qwen4-35b-a3b-openuncensored-8bit"}.items() for p in (PREFIX, OLD_PREFIX)}
 
 
 def current_model(mid: str) -> str:
@@ -8506,7 +8508,7 @@ def selftest() -> int:
             if p == "/v1/key-requests":
                 return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
-                return self.reply(200, {"data": [{"id": "local-ai-qwen4-35b-a3b-8bit"}, {"id": "other"}]})
+                return self.reply(200, {"data": [{"id": "local-ai-mistral-5-nano-95b-a7b-openuncensored"}, {"id": "other"}]})
             if p == "/v1/chat/jobs":                  # live_chat looks for its job here
                 return self.reply(200, {"object": "list", "data": [{"id": "cj1", "resume": seen.get("resume", "")}]})
             if p == "/v1/chat/jobs/cj1":
@@ -8605,9 +8607,12 @@ def selftest() -> int:
     try:
         # --- format helpers (must match the plugin and the chat page)
         # the rename (2026-12-22): ids, the queue notice and the data folder from before it
-        ok(current_model("mtplx-qwen4-35b-a3b-8bit") == "local-ai-qwen4-35b-a3b-8bit", "an old id gets its new name")
-        ok(current_model("mtplx-gemma-4-31b") == "local-ai-qwen4-35b-a3b-8bit", "a retired old id: its successor")
-        ok(current_model("local-ai-qwen4-35b-a3b-8bit") == "local-ai-qwen4-35b-a3b-8bit"
+        ok(current_model("mtplx-qwen4-35b-a3b-openuncensored-8bit") == "local-ai-qwen4-35b-a3b-openuncensored-8bit", "an old id gets its new name")
+        ok(all(current_model(p + "qwen4-35b-a3b-8bit") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
+               and current_model(p + "muse-glimmer-1.5-30b") == "local-ai-muse-glimmer-1.5-30b-openuncensored"
+               for p in ("local-ai-", "mtplx-")), "the models retired 2026-12-26: their successors, under either name")
+        ok(current_model("mtplx-gemma-4-31b") == "local-ai-mistral-5-nano-95b-a7b-openuncensored", "a retired old id: its successor")
+        ok(current_model("local-ai-mistral-5-nano-95b-a7b-openuncensored") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and current_model("other") == "other" and current_model(None) is None, "current ids stay")
         ok(clean_reply("[mtplx] Queued for m (position 2 in queue). x once it is admitted.\n\nHi") == "Hi"
            and clean_reply("[local-ai] Queued for m (position 2 in queue). x once it is admitted. Hi") == "Hi",
@@ -8845,13 +8850,13 @@ def selftest() -> int:
         note_write("trades", note_file({"title": "Trades", "text": old_text}))
         seen["job_answer"] = "Here you go:\n- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\nThat's all."
         n_jobs = len(seen["jobs"])
-        r = memory_save("Open: MU 700p", "Trades", "", True, "local-ai-qwen4-35b-a3b-8bit")
+        r = memory_save("Open: MU 700p", "Trades", "", True, "local-ai-mistral-5-nano-95b-a7b-openuncensored")
         t = find_note(list_notes(), "Trades")["text"]
         ask = seen["jobs"][-1][0] if len(seen["jobs"]) > n_jobs else {}
         ok(r["ok"] and r["tidied"]["before"] == old_text and r["tidied"]["size"] == len(old_text)
            and t == "- Exit rule: TP 1.5x\n- Open list (newest): NVDA, GME\n- Open: MU 700p" and r["tidied"]["to"] == len(t),
            "a full note is tidied (only its '- ' lines kept), then the fact is added; the old text comes back for Undo")
-        ok(ask.get("model") == "local-ai-qwen4-35b-a3b-8bit" and ask["messages"][0]["content"].startswith("You tidy one of")
+        ok(ask.get("model") == "local-ai-mistral-5-nano-95b-a7b-openuncensored" and ask["messages"][0]["content"].startswith("You tidy one of")
            and 'The note "Trades" (oldest lines first)' in ask["messages"][1]["content"]
            and "- Open: MU 700p" in ask["messages"][1]["content"], "the tidy request: the rules, the note, the new fact, the model asked")
         note_write("trades", note_file({"title": "Trades", "text": old_text}))
@@ -8871,7 +8876,7 @@ def selftest() -> int:
         seen["job_answer"] = "- key: mtr_abcdefghijklmnop"
         ok("secret" in memory_save("Open: MU 700p", "Trades").get("tidy_error", ""), "a tidied note with a secret is refused")
         seen["job_answer"] = "- Exit rule: TP 1.5x"
-        ops = mem_apply('<remember note="Trades">Open: MU 700p</remember>', "local-ai-qwen4-35b-a3b-8bit")
+        ops = mem_apply('<remember note="Trades">Open: MU 700p</remember>', "local-ai-mistral-5-nano-95b-a7b-openuncensored")
         ok(ops[0]["done"] and ops[0]["tidied"]["size"] == len(old_text)
            and "after tidying it to make room (%d to " % len(old_text) in mem_note({"memOps": ops}),
            "tags: a tidied save says so, in the op and in the transcript")
@@ -8914,14 +8919,14 @@ def selftest() -> int:
             "- Dec %d (Mon) lunch: %s" % (i, "w" * 300) for i in range(1, 9))}))
         seen["job_answer"] = "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short"
         n_jobs = len(seen["jobs"])
-        r = memory_save("Dec 9 (Tue) lunch: salad", "Trades", "", True, "local-ai-qwen4-35b-a3b-8bit")
+        r = memory_save("Dec 9 (Tue) lunch: salad", "Trades", "", True, "local-ai-mistral-5-nano-95b-a7b-openuncensored")
         ok(r["ok"] and r.get("tidying") is True and "tidied" not in r, "a save that leaves a note long answers at once, tidying")
         TIDY_THREADS[(me().id, "trades")].join(30)
         t = find_note(list_notes(), "Trades")["text"]
         ask = seen["jobs"][-1][0]
         ok(t == "- Exit rule: TP 1.5x\n- Dec 8 (Mon) lunch: short\n- Dec 9 (Tue) lunch: salad",
            "the background tidy shortened it and the new fact stayed last, word for word: " + t[:80])
-        ok(len(seen["jobs"]) == n_jobs + 1 and ask.get("model") == "local-ai-qwen4-35b-a3b-8bit"
+        ok(len(seen["jobs"]) == n_jobs + 1 and ask.get("model") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and "Day-by-day entries" in ask["messages"][0]["content"] and "kept word for word in the note's history" in ask["messages"][0]["content"]
            and "- Dec 9 (Tue) lunch: salad" in ask["messages"][1]["content"] and "Dec 9" not in ask["messages"][1]["content"].split("The new fact")[0],
            "the tidy request: day-by-day rule, history promise, the fact apart from the lines")
@@ -9044,7 +9049,7 @@ def selftest() -> int:
         body, session = seen["jobs"][-1]
         ok(body["messages"][0]["role"] == "system" and "Prefers short answers" in body["messages"][0]["content"]
            and "raised beds" in body["messages"][0]["content"], "profile and matching note in the system message")
-        ok(session == "sched-" + s["id"] and body["model"] == "local-ai-qwen4-35b-a3b-8bit", "session id and model")
+        ok(session == "sched-" + s["id"] and body["model"] == "local-ai-mistral-5-nano-95b-a7b-openuncensored", "session id and model")
         ok("the answer" in Path(r["result"]).read_text(), "result saved")
         ok("/v1/chat/jobs/cj1" in seen["deleted"], "job deleted after reading")
         ok(load_schedules()[0]["last_status"] == "done", "last status recorded")
@@ -9564,7 +9569,7 @@ def selftest() -> int:
         cl = v.get("checks") or []
         ok(st == 200 and [c["status"] for c in cl] == ["quiet", "error-again", "error", "posted", "quiet", "quiet", "quiet"]
            and cl[0]["at"] >= cl[1]["at"], "quiet: its log lists every run, newest first, with how each went")
-        ok(cl[0]["note"] == "NVDA at 183.10" and cl[0]["model"] == "local-ai-qwen4-35b-a3b-8bit" and cl[0]["steps"] == 2
+        ok(cl[0]["note"] == "NVDA at 183.10" and cl[0]["model"] == "local-ai-mistral-5-nano-95b-a7b-openuncensored" and cl[0]["steps"] == 2
            and cl[0]["tools"] == [{"tool": "websearch", "input": "x", "status": "done"}] and cl[0]["ended"] >= cl[0]["at"]
            and "may not use the agent" in cl[1]["error"] and cl[3]["answer"].startswith("NVDA crossed 185"),
            "quiet: each run's log has its line, model, steps, tool calls, and any error or posted answer")
@@ -9610,7 +9615,7 @@ def selftest() -> int:
                     break
             return v
         t0 = int(now() * 1000)
-        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "local-ai-qwen4-35b-a3b-8bit", "updated": t0,
+        garden = {"id": "conv-garden01", "title": "Garden plan", "model": "local-ai-mistral-5-nano-95b-a7b-openuncensored", "updated": t0,
                   "active": t0, "memory": {"text": "MEMORY-FROM-LONG-AGO", "save": True, "notes": [{"slug": "old", "title": "Old"}]},
                   "messages": [{"id": "g1", "role": "user", "content": "What should I plant in bed 2?"},
                                {"id": "g2", "role": "assistant", "content": "Tomatoes.", "status": "done",
@@ -9646,7 +9651,7 @@ def selftest() -> int:
         ok(task["inherit"] == ["agent_chat0001", "agent_qgarden1"] and "What should I plant in bed 2?" in task["task"]
            and task["task"].endswith("Reply to this new message from the person:\nAdd basil next to the tomatoes")
            and "Bed 2 gets the most sun" in task["system"] and "LONG-AGO" not in task["system"] and task["session"] == "conv-garden01"
-           and task["model"] == "local-ai-qwen4-35b-a3b-8bit",
+           and task["model"] == "local-ai-mistral-5-nano-95b-a7b-openuncensored",
            "everything: it runs as that chat would: tools, history, files (with a quiet check's newer ones), memory, model")
         g = http("GET", hb + "/api/chats/conv-garden01", H)[1]
         ok(len(g["messages"]) == 4 and g["messages"][2]["desk"]["from"] == EVERYTHING_ID
@@ -9747,11 +9752,11 @@ def selftest() -> int:
         v = ask_done(a["id"])
         ok(v["status"] == "done" and seen["jobs"][-1][0]["model"] == "other",
            "prefs: a new default doesn't change a chat that has its model")
-        ok(http("GET", hb + "/api/chats/conv-taxes001", H)[1].get("model") == "local-ai-qwen4-35b-a3b-8bit",
+        ok(http("GET", hb + "/api/chats/conv-taxes001", H)[1].get("model") == "local-ai-mistral-5-nano-95b-a7b-openuncensored",
            "prefs: a chat Everything answered first keeps the model it was answered with")
         b_, k_ = credentials()
-        ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-qwen4-35b-a3b-8bit"
-           and pick_model(b_, k_, "", "not-allowed") == "local-ai-qwen4-35b-a3b-8bit"
+        ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
+           and pick_model(b_, k_, "", "not-allowed") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and chat_model("conv-recipe001") == "other" and chat_model("../x") == "",
            "prefs: a schedule without a model uses its chat's model, else the default")
         prefs_save(default_model="other")
@@ -10104,8 +10109,8 @@ def selftest() -> int:
         ocs = {"prompts": [], "interrupts": [], "replies": [], "busy": False, "perm": True, "form": True, "long": False,
                "answers": [], "cancelled": [], "created": [], "new_prompts": [], "deleted": [], "list_q": [], "renamed": [],
                "model": None, "set_model": []}
-        ocq48 = {"provider": "local-ai-qwen48", "id": "local-ai-qwen4-35b-a3b-8bit"}
-        ocglim = {"provider": "local-ai-glimmer", "id": "local-ai-muse-glimmer-1.5-30b"}
+        ocq48 = {"provider": "local-ai-mistral5u", "id": "local-ai-mistral-5-nano-95b-a7b-openuncensored"}
+        ocglim = {"provider": "local-ai-glimmerou", "id": "local-ai-muse-glimmer-1.5-30b-openuncensored"}
         ocproj = tmp / "oc-project"
         ocproj.mkdir()
         ocpng = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=")
@@ -10136,14 +10141,14 @@ def selftest() -> int:
                 if ocs["model"]:
                     sess["model"] = ocs["model"]
                 if u == "/api/model":           # what OpenCode lists: its own models too, and each provider's settings
-                    keys = {"settings": {"apiKey": "mtr_secretinsettings00", "baseURL": "https://host/local-ai-qwen48/v1"}}
+                    keys = {"settings": {"apiKey": "mtr_secretinsettings00", "baseURL": "https://host/local-ai-mistral5u/v1"}}
                     return self.out(200, {"data": [
                         dict(keys, id=ocq48["id"], providerID=ocq48["provider"], type="chat", name="Qwen4 35B-A3B 8-bit",
                              limit={"context": 458752, "output": 32768}),
                         dict(keys, id=ocglim["id"], providerID=ocglim["provider"], type="chat", name="Muse Glimmer 1.5",
                              limit={"context": 131072}),
                         {"id": "deepseek-free", "providerID": "opencode", "type": "chat", "name": "DeepSeek Free"},
-                        {"id": "embedder", "providerID": "local-ai-qwen48", "type": "embedding", "name": "Embedder"},
+                        {"id": "embedder", "providerID": "local-ai-mistral5u", "type": "embedding", "name": "Embedder"},
                         {"id": "off-model", "providerID": "local-ai-off", "type": "chat", "enabled": False, "name": "Off"},
                         dict(keys, id="mtplx-qwen4-35b-a3b-oq8e", providerID="mtplx-qwen4ou8", type="chat", name="Old Name Qwen")]})
                 if u == "/api/model/default":
@@ -10344,7 +10349,7 @@ def selftest() -> int:
            and after["model"] == ocglim and after["stamp"] != before["stamp"],
            "opencode: a session's model changed (none before: OpenCode's default), and the session shows it")
         ok(http("PUT", mpath, H, {"provider": "opencode", "id": "deepseek-free"})[0] == 400
-           and http("PUT", mpath, H, {"provider": "local-ai-qwen48", "id": "embedder"})[0] == 400
+           and http("PUT", mpath, H, {"provider": "local-ai-mistral5u", "id": "embedder"})[0] == 400
            and http("PUT", mpath, H, {"provider": "local-ai-off", "id": "off-model"})[0] == 400
            and http("PUT", mpath, H, {"id": ocq48["id"]})[0] == 400
            and http("PUT", hb + "/api/opencode/sessions/ses_gone00001/model", H, ocq48)[0] == 400

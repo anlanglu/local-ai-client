@@ -22,7 +22,7 @@ installer stops without changing anything if it meets a host from before the ren
 
 ## What you get
 
-Five local chat models run on the host via a FIFO RAM queue/router
+Three local chat models run on the host via a FIFO RAM queue/router
 (port 8100), exposed over Tailscale. You run your own OpenCode locally, so
 only prompts and token streams cross the wire (~1.2 MB/s upload).
 
@@ -30,18 +30,17 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 
 | Provider ID | Model | Access |
 |---|---|---|
-| `local-ai-qwen48` | Qwen4 35B-A3B 8-bit (the default) | every key |
+| `local-ai-mistral5u` | Mistral 5 Nano 95B-A7B OpenUncensored (the default; MoE, experts in their native MXFP4) | restricted |
 | `local-ai-qwen4ou8` | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
-| `local-ai-glimmer` | Muse Glimmer 1.5 30B (Meta, dense, full precision) | unrestricted |
 | `local-ai-glimmerou` | Muse Glimmer 1.5 30B OpenUncensored (full precision) | restricted |
-| `local-ai-mistral5u` | Mistral 5 Nano 95B-A7B OpenUncensored (MoE, experts in their native MXFP4) | restricted |
 
-The 6-bit `local-ai-qwen4` and `local-ai-qwen4ou` were retired on 2026-12-14. Re-run the
-installer with `--update` to drop them from OpenCode; until then the host answers them with
-their 8-bit successors (`local-ai-qwen48` and `local-ai-qwen4ou8`). Inkling 2 Mini and both Gemma 4
-models were retired on 2026-12-22 the same way: `--update` drops them, and until then the host
-answers `local-ai-inkling` and `local-ai-gemma4` with `local-ai-qwen48`, and `local-ai-gemma4u` with
-`local-ai-qwen4ou8`.
+The plain Qwen4 8-bit (`local-ai-qwen48`, the default until then) and Meta's own Muse Glimmer
+(`local-ai-glimmer`) were retired on 2026-12-26, when Mistral 5 Nano became the default. Re-run the
+installer with `--update`: it drops them from OpenCode, sets the default to Mistral, and OpenCode
+sessions still on a retired model move to its successor. Until then the host answers
+`local-ai-qwen48` with Mistral and `local-ai-glimmer` with `local-ai-glimmerou`. Models retired
+earlier are answered the same way: Inkling, Gemma 4 31B and the 6-bit Qwen4 by Mistral, Gemma 4 26B
+Uncensored and the 6-bit OpenUncensored Qwen4 by `local-ai-qwen4ou8`.
 
 The installer only writes the models your key may use (the host's `/v1/models`
 answers with exactly those). A *restricted* model needs your key to be granted
@@ -240,8 +239,7 @@ After installation, open a new terminal and run:
 opencode
 ```
 
-- Starts on **Qwen4 35B-A3B OpenUncensored** when your key may use it, else
-  **Qwen4 35B-A3B**
+- Starts on **Mistral 5 Nano** (the installer's default)
 - Switch models with `/models`
 - Subagents use the same model as the main agent (it is already loaded)
 - Ask for an image (e.g. "draw me a…") or a short clip (e.g. "animate
@@ -258,7 +256,7 @@ Your API key and the host URL live in `~/.config/opencode/opencode.jsonc`
 
 All providers share these settings:
 
-- **context**: per model, set by the installer to match the host (Qwen4 family and Mistral 5 Nano 458752, Muse Glimmer 131072)
+- **context**: per model, set by the installer to match the host (Mistral 5 Nano and Qwen4 458752, Muse Glimmer 131072)
 - **KV cache**: q8
 - **output**: 16384
 - **compaction**: `{ "auto": true, "buffer": "25%" }`
