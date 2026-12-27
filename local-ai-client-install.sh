@@ -94,7 +94,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-26-1900"
+INSTALLER_VERSION="2026-12-26-2230"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2615,12 +2615,13 @@ def load():
               file=sys.stderr)
         sys.exit(3)
 
-# Build provs from discovered model IDs.
+# Build provs from discovered model IDs. The last name is what OpenCode's model list shows: the host's
+# short one (DISPLAY_NAME in its model-config).
 provs = {}
 for prefix, name, mid_key, display_key in [
-    ("local-ai-qwen4ou8",  "Local AI (Qwen4 35B-A3B OpenUncensored 8-bit)","id",  "Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("local-ai-glimmerou", "Local AI (Muse Glimmer 1.5 30B OpenUncensored)","id",  "Muse-Glimmer-1.5-30B-Uncensored"),
-    ("local-ai-mistral5u", "Local AI (Mistral 5 Nano 95B-A7B OpenUncensored)","id",  "NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
+    ("local-ai-qwen4ou8",  "Local AI (Qwen4 8-bit OU)","id",  "Qwen4 8-bit OU"),
+    ("local-ai-glimmerou", "Local AI (Glimmer 16-bit OU)","id",  "Glimmer 16-bit OU"),
+    ("local-ai-mistral5u", "Local AI (Mistral 5 4-bit OU)","id",  "Mistral 5 4-bit OU"),
 ]:
     p = model_map.get(prefix)
     if p is None:

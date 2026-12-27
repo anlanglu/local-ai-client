@@ -2763,11 +2763,12 @@ def load():
 
 
 # Build provs from discovered model IDs.
+# the last name is what OpenCode's model list shows: the host's short one (DISPLAY_NAME in its model-config)
 provs = {}
 for prefix, name, display_key in [
-    ("local-ai-qwen4ou8",  "Local AI (Qwen4 35B-A3B OpenUncensored 8-bit)","Qwen4-35B-A3B-Uncensored-oQ8e-mtp"),
-    ("local-ai-glimmerou", "Local AI (Muse Glimmer 1.5 30B OpenUncensored)","Muse-Glimmer-1.5-30B-Uncensored"),
-    ("local-ai-mistral5u", "Local AI (Mistral 5 Nano 95B-A7B OpenUncensored)","NemoChonk-Nano-95B-A7B-Uncensored-oQ4e-mtp"),
+    ("local-ai-qwen4ou8",  "Local AI (Qwen4 8-bit OU)","Qwen4 8-bit OU"),
+    ("local-ai-glimmerou", "Local AI (Glimmer 16-bit OU)","Glimmer 16-bit OU"),
+    ("local-ai-mistral5u", "Local AI (Mistral 5 4-bit OU)","Mistral 5 4-bit OU"),
 ]:
     p = model_map.get(prefix)
     if p is None:
@@ -3220,7 +3221,7 @@ if ($NoVerify) {
     Info "Re-run this script any time to re-verify or repair the setup."
     Write-Output ""
     Info "If you see a 503 on the first request after a model was idle, that's normal"
-    Info "(it is loading, about 54 GB for Qwen4 OpenUncensored). Later requests are fast."
+    Info "(it is loading, about 60 GB for Mistral). Later requests are fast."
     Write-Output ""
 }
 if ($script:VerifyFail) {
