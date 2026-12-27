@@ -119,12 +119,18 @@ calendar day's steps, active energy, eaten energy, newest weight and recent work
 sends them to the home base with `POST /api/health/snapshots`. No paid Apple Developer team
 or APNs push is needed for this daily upload.
 
-The home base keeps about a month of snapshots for each person and includes the newest one
-in scheduled tasks as labelled context. It is a stored daily snapshot, not a live HealthKit
-reading. If the phone is offline or iOS defers background work, the app catches up on its
+The home base keeps about a month of snapshots for each person, one a day, and gives the newest
+to the schedules that are about health, as labelled context; the others never see it. A schedule
+is about health when the chat its results go to is (a chat named "health", "fitness", "meals" and
+the like), or when its own text says so: "Apple Health", "my health", "calories", "workouts", "my
+steps", "my weight". It is a stored daily snapshot, not a live HealthKit reading. If the phone is offline or iOS defers background work, the app catches up on its
 next launch or foreground; until then the schedule uses the newest snapshot it already has.
 HealthKit unavailable, unauthorized and error states are uploaded explicitly rather than
 being presented as a day of zero measurements.
+
+With two devices on one key, the upload with the most in it counts for each day, so an iPad that
+may not read Health doesn't replace what the phone sent. When the newest day has no measurements
+at all, schedules get the last day that has, with its date, and are told why the newer one is empty.
 
 ## Home base (an always-on Mac, Linux computer or Windows PC)
 

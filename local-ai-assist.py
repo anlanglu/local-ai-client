@@ -2939,7 +2939,8 @@ def prune_quiet(sid: str, keep: Path) -> None:
 # ---------------------------------------------------------------------- Apple Health snapshots
 #
 # A phone or another local app uploads one snapshot a day at midnight. The home base keeps a
-# bounded history for each person, but scheduled tasks only get the newest upload as context.
+# bounded history for each person, one entry a day, and gives the newest day to the scheduled
+# tasks that are about health (health_schedule), to no others: a trading check has no use for it.
 # `at` is the upload time, so a delayed upload for an older day cannot displace a newer one.
 
 
@@ -3018,43 +3019,78 @@ def health_items(raw) -> list:
     return items
 
 
+def health_measured(snap: dict) -> int:
+    """How many kinds of that day's own measurements an upload has. Weight is left out: it can be months old."""
+    if snap["status"] != "ok":
+        return 0
+    return sum(snap[k] is not None for k in ("steps", "active_kcal", "eaten_kcal")) + bool(snap["workouts"])
+
+
+def health_rank(snap: dict) -> tuple:
+    """Which upload counts: the newest day; for one day, the one with the most in it, then the last. A person can have
+    two devices, and an iPad that may not read Health, or has nothing in it, must not replace what the phone sent."""
+    return snap["date"], snap["status"] == "ok", health_measured(snap), snap["at"]
+
+
 def health_latest(items: list):
-    """The newest day; of several uploads for it, the last. (An older day can come later: one the phone couldn't read
-    or wasn't allowed to is sent again, and must not pass for the latest.)"""
-    return max(items, key=lambda x: (x["date"], x["at"])) if items else None
+    """The upload for the newest day. (An older day can come later: one the phone couldn't read or wasn't allowed to
+    is sent again, and must not pass for the latest.)"""
+    return max(items, key=health_rank) if items else None
 
 
 def health_save(body: dict) -> dict:
-    """Store one person's snapshot under their lock, keeping about 31 days (and at most 31
-    records, so retries cannot grow the file without bound). The answer names the snapshot now
-    in force, which also makes a late, older upload harmless to its caller."""
+    """Store one person's snapshot under their lock, keeping one for each day (health_rank) and
+    about 31 days, so retries and a second device cannot push days out. The answer names the
+    snapshot now in force, which also makes a late, older upload harmless to its caller."""
     snap = health_snapshot(body)
     path = me().health
     with Locked(path):
         items = health_items(pread_json(path, {}))
-        items = [x for x in items if (x["date"], x["at"]) != (snap["date"], snap["at"])]
-        items.append(snap)
+        days = {}
+        for x in items + [snap]:            # the same upload sent again replaces itself
+            if x["date"] not in days or health_rank(x) >= health_rank(days[x["date"]]):
+                days[x["date"]] = x
+        items = list(days.values())
         newest = max(dt.date.fromisoformat(x["date"]) for x in items)
         cutoff = newest - dt.timedelta(days=HEALTH_HISTORY_DAYS - 1)
         items = [x for x in items if dt.date.fromisoformat(x["date"]) >= cutoff]
-        # Keep the newest uploads when retries outnumber the daily history.
-        items.sort(key=lambda x: (x["date"], x["at"]))
+        items.sort(key=lambda x: x["date"])
         items = items[-HEALTH_HISTORY_MAX:]
         pwrite(path, json.dumps({"snapshots": items}, ensure_ascii=False, indent=2) + "\n")
     latest = health_latest(items)
     return {"ok": True, "date": latest["date"], "at": latest["at"]}
 
 
+# Is a schedule about health? Its chat's title says so, or its own words do. Left out on purpose, because other
+# schedules use them: "exercise" (options), "weight" (a portfolio's), "steps" (of a task), "health" alone in a task
+# ("portfolio health").
+HEALTH_TITLE = re.compile(r"\bhealth\b(?!\s*(?:insurance|care|plan))|\bfitness\b|\bnutrition\b|\bdiet\b|\bmeals?\b"
+                          r"|\bworkouts?\b|健康(?!保险)|健身|饮食|营养|锻炼", re.I)
+HEALTH_TASK = re.compile(r"\bapple health\b|\bhealthkit\b|\bmy health\b(?!\s*(?:insurance|care|plan))|\bcalories?\b|\bkcal\b"
+                         r"|\bworkouts?\b|\bmy (?:body ?)?weight\b|\bbody ?weight\b|\bmy steps\b|\bsteps? count\b"
+                         r"|我的健康(?!保险)|健康数据|卡路里|步数|体重|锻炼", re.I)
+
+
+def health_schedule(s: dict, title: str) -> bool:
+    """Whether this schedule gets the health snapshot. `title`: the chat its results go to ("": a new one each run,
+    so its own name stands in for it)."""
+    name = str(s.get("name") or "")
+    return bool(HEALTH_TITLE.search(title or name) or HEALTH_TASK.search(name + "\n" + str(s.get("task") or "")))
+
+
 def health_context() -> str:
     """The newest snapshot as a labelled block for a scheduled task's system message, or an
-    empty string when there is no readable snapshot."""
+    empty string when there is no readable snapshot. When the newest day has no measurements
+    (not allowed, or nothing recorded), the last day that has some, and a line on the newer one."""
     try:
-        latest = health_latest(health_items(pread_json(me().health, {})))
+        items = health_items(pread_json(me().health, {}))
     except (Fail, OSError, TypeError, ValueError) as e:
         log("health: could not read snapshots: %s" % log_why(e))
         return ""
-    if not latest:
+    newest = health_latest(items)
+    if not newest:
         return ""
+    latest = newest if health_measured(newest) else health_latest([x for x in items if health_measured(x)]) or newest
 
     def metric(label: str, key: str, unit: str = "") -> str:
         value = latest.get(key)
@@ -3074,6 +3110,10 @@ def health_context() -> str:
     ]
     if latest.get("error"):
         lines.append("Error: %s" % latest["error"][:500])
+    if latest is not newest:
+        lines.append("There is no newer day with measurements: the upload for %s says %s." % (newest["date"], (
+            "nothing was recorded" if newest["status"] == "ok" else
+            newest["status"] + (" (%s)" % newest["error"][:200] if newest.get("error") else ""))))
     lines.append("Use this when relevant; do not treat it as a new measurement or claim a newer upload exists.")
     return "\n".join(lines)
 
@@ -3097,7 +3137,7 @@ def run_schedule(sid: str) -> dict:
         use_memory = home or state().get("memory") is True
         mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
-        health = health_context()
+        health = health_context() if health_schedule(s, chat["title"]) else ""
         if health:
             # Both run_text and run_agent receive this system context, with or without memory.
             system = "\n\n".join(x for x in (system, health) if x)
@@ -4216,10 +4256,10 @@ def default_model(ids: list) -> str:
 
 
 def chat_choice(cid: str) -> dict:
-    """A chat's own model and effort: "" where it has none or there is no such chat."""
+    """A chat's own model and effort, and its title: "" where it has none or there is no such chat."""
     c = pread_json(chat_path(cid), None) if cid and CHAT_ID.match(cid) else None
     c = c if isinstance(c, dict) else {}
-    return {"model": str(c.get("model") or ""), "effort": str(c.get("effort") or "")}
+    return {"model": str(c.get("model") or ""), "effort": str(c.get("effort") or ""), "title": str(c.get("title") or "")}
 
 
 def everything_key_person(tok: str) -> Optional[Person]:
@@ -9694,7 +9734,7 @@ def selftest() -> int:
         b_, k_ = credentials()
         ok(pick_model(b_, k_, "", "other") == "other" and pick_model(b_, k_, "", "") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
            and pick_model(b_, k_, "", "not-allowed") == "local-ai-mistral-5-nano-95b-a7b-openuncensored"
-           and chat_choice("conv-recipe001")["model"] == "other" and chat_choice("../x") == {"model": "", "effort": ""},
+           and chat_choice("conv-recipe001")["model"] == "other" and chat_choice("../x") == {"model": "", "effort": "", "title": ""},
            "prefs: a schedule without a model uses its chat's model, else the default")
         # the effort goes the same way: the chat's own, else the person's default, else none is sent
         ok("effort" in http("GET", hb + "/api/info", H)[1]["features"] and "reasoning_effort" not in seen["jobs"][-1][0],
@@ -10666,15 +10706,22 @@ def selftest() -> int:
                     dict(health, workouts=["walk", 2]), {k: x for k, x in health.items() if k != "steps"}):
             ok(http("POST", hb + "/api/health/snapshots", H, bad)[0] == 400,
                "health: an invalid body is refused: %s" % bad)
+
+        def no_health_yet():
+            with Locked(OWNER.health):
+                pwrite(OWNER.health, json.dumps({"snapshots": []}))
+        no_health_yet()
         no_food = dict(health, at=2000000000.5, eaten_kcal=None)
         ok(http("POST", hb + "/api/health/snapshots", H, no_food)[0] == 200 and "Eaten calories: not recorded" in health_context()
            and "health" in http("GET", hb + "/api/info", H)[1]["features"], "health: a day without food logged is a day, not a refusal")
+        no_health_yet()
         unavailable = dict(health, status="unavailable", at=2000000001, steps=None,
                            active_kcal=None, eaten_kcal=None, weight_kg=None, workouts=[],
                            error="HealthKit unavailable")
         ok(http("POST", hb + "/api/health/snapshots", H, unavailable)[0] == 200
            and "HealthKit unavailable" in health_context() and "not recorded" in health_context(),
            "health: an unavailable snapshot can carry null measurements and an error")
+        no_health_yet()
         null_workouts = dict(health, at=2000000000.75, workouts=None)
         ok(http("POST", hb + "/api/health/snapshots", H, null_workouts)[0] == 200
            and "Workouts: none recorded" in health_context(),
@@ -10690,8 +10737,52 @@ def selftest() -> int:
         st, v = http("POST", hb + "/api/health/snapshots", H, dict(older, at=2000000200))
         ok(st == 200 and v["date"] == "2026-12-26" and "5000" in health_context(),
            "health: an older day sent after the newest one doesn't pass for it: %s" % v)
-        with Locked(OWNER.health):
-            pwrite(OWNER.health, json.dumps({"snapshots": []}))
+
+        # one person, two devices: an iPad that may not read Health, or has nothing in it
+        def send_health(x: dict) -> dict:
+            st, v = http("POST", hb + "/api/health/snapshots", H, x)
+            return v if st == 200 else {"refused": v}
+        none = dict(steps=None, active_kcal=None, eaten_kcal=None, workouts=[])
+        ipad = dict(health, status="unauthorized", at=2000000900, weight_kg=None, error="access not granted", **none)
+        no_health_yet()
+        send_health(health)
+        v = send_health(ipad)
+        ok("Steps: 4321" in health_context() and "not granted" not in health_context() and v.get("at") == health["at"],
+           "health: a device that may not read Health doesn't replace the phone's day: %s" % v)
+        send_health(dict(health, at=2000000901, **none))
+        ok("Steps: 4321" in health_context(), "health: nor does one that has only a weight for that day")
+        send_health(dict(health, at=2000000902, steps=4400))
+        ok("Steps: 4400" in health_context(), "health: the same day sent again with as much in it counts")
+        no_health_yet()
+        send_health(ipad)
+        ok("Status: unauthorized" in health_context() and "access not granted" in health_context(),
+           "health: a refusal is told when there is nothing else")
+        send_health(dict(health, at=2000001000))
+        ok("Steps: 4321" in health_context() and "unauthorized" not in health_context(),
+           "health: the phone's day replaces an earlier refusal")
+        send_health(dict(ipad, date="2026-12-27", at=2000002000))
+        ctx = health_context()
+        ok("Date: 2026-12-26" in ctx and "Steps: 4321" in ctx and "the upload for 2026-12-27 says unauthorized (access not granted)" in ctx,
+           "health: with only a refusal for the newest day, the last day with measurements, and why: %s" % ctx)
+        send_health(dict(health, date="2026-12-27", at=2000003000, steps=77))
+        ctx = health_context()
+        ok("Date: 2026-12-27" in ctx and "Steps: 77" in ctx and "no newer day" not in ctx, "health: until the phone sends that day")
+
+        # which schedules get it: the chat the results go to, or the schedule's own words
+        for title, name, task, want in (
+                ("health", "Lunch check-in", "Ask what I had for lunch", True),
+                ("健康", "午餐", "问我午饭吃了什么", True),
+                ("day-trading", "Quiet trading check", "Step 1: check portfolio health and position weight, exercise options; follow the steps", False),
+                ("finances", "Card statements", "Read the statements", False),
+                ("", "Daily health summary", "Write the day up", True),
+                ("", "Morning note", "Use my Apple Health numbers", True),
+                ("", "Morning note", "Tell me the weather", False),
+                ("day-trading", "Portfolio health check", "How are my positions?", False),
+                ("Health insurance", "Premium", "Remind me to pay", False),
+                ("day-trading", "Walk", "Compare my steps and calories with the market", True)):
+            ok(health_schedule({"name": name, "task": task}, title) is want,
+               "health: %r in %r %s the snapshot" % (name, title, "gets" if want else "doesn't get"))
+        no_health_yet()
         for i in range(HEALTH_HISTORY_MAX + 1):
             day = dt.date(2026, 11, 1) + dt.timedelta(days=i)
             http("POST", hb + "/api/health/snapshots", H,
@@ -10700,9 +10791,13 @@ def selftest() -> int:
         ok(len(stored) == HEALTH_HISTORY_MAX and stored[-1]["date"] == "2026-12-02"
            and all(x["date"] >= "2026-11-02" for x in stored),
            "health: history is bounded to about 31 days")
+        for i in range(HEALTH_HISTORY_MAX):        # a second device, refused every day
+            send_health(dict(ipad, date=(dt.date(2026, 11, 2) + dt.timedelta(days=i)).isoformat(), at=2200000000 + i))
+        stored = health_items(pread_json(HEALTH_FILE, {}))
+        ok(len(stored) == HEALTH_HISTORY_MAX and all(x["status"] == "ok" for x in stored),
+           "health: a second device's uploads don't push days out")
         # Leave one known snapshot for the schedule and sharing checks below.
-        with Locked(OWNER.health):
-            pwrite(OWNER.health, json.dumps({"snapshots": []}))
+        no_health_yet()
         final_health = dict(health, at=2200000000, workouts=["Health secret workout"])
         ok(http("POST", hb + "/api/health/snapshots", H, final_health)[0] == 200,
            "health: a fresh snapshot can be stored after pruning")
@@ -10723,6 +10818,19 @@ def selftest() -> int:
            and "Health secret workout" in seen["tasks"][-1].get("system", ""),
            "health: an agent scheduled run gets the snapshot in its system context")
         remove_schedule(agent["id"])
+        for cid, title, want in (("conv-hlth0001", "health", True), ("conv-trade001", "day-trading", False)):
+            stamp = int(now() * 1000)
+            http("PUT", hb + "/api/chats/" + cid, H, {"id": cid, "title": title, "named": True, "created": stamp, "updated": stamp,
+                                                      "messages": [{"id": "m1", "role": "user", "content": "hi", "at": stamp}]})
+            for tools in (False, True):
+                one = add_schedule(new_schedule("daily 08:00", "Look at how things went", chat=cid, tools=tools))
+                kind = "tasks" if tools else "jobs"
+                n = len(seen[kind])
+                r = run_schedule(one["id"])
+                sent = json.dumps(seen[kind][n:], default=str)
+                ok(r["status"] == "done" and len(seen[kind]) > n and ("Health secret workout" in sent) is want,
+                   "health: %s run into the chat %r %s the snapshot" % ("an agent" if tools else "a plain", title, "gets" if want else "doesn't get"))
+                remove_schedule(one["id"])
         for c in http("GET", hb + "/api/chats", H)[1]["chats"]:
             if c["id"] not in before_chats:
                 http("DELETE", hb + "/api/chats/" + c["id"], H)
