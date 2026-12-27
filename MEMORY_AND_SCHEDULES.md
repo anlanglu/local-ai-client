@@ -117,10 +117,13 @@ finishes" below).
 The iOS app can upload one Apple Health snapshot per day at midnight. It reads the previous
 calendar day's steps, active energy, eaten energy, newest weight and recent workouts, then
 sends them to the home base with `POST /api/health/snapshots`. No paid Apple Developer team
-or APNs push is needed for this daily upload.
+or APNs push is needed for this daily upload. The app also uploads a current-day snapshot when
+it opens and before an Everything request; **Upload Health Data Now** in Settings → Health →
+Where It Goes runs the same path manually.
 
 The home base keeps about a month of snapshots for each person, one a day, and gives the newest
-to some schedules as labelled context; the others never see it. You choose which in the app
+to the chosen schedules and health-related chat/Everything requests as labelled context; the
+others never see it. You choose which in the app
 (Settings, Health, Where It Goes, or on the schedule's own page). Until you do, a schedule follows
 the chat its results go to, if you chose there (Use Health Data, in the menu under a chat's title),
 and else gets it when it is about health: a chat named "health", "fitness", "meals" and the like,
@@ -128,9 +131,11 @@ or a task that says "Apple Health", "my health", "calories", "workouts", "my ste
 Other devices set it with `PUT /api/schedules/<id>` `{"health": true | false | null}` (`null`: not
 chosen); the list says what it comes to in `health_on`.
 
-It is a stored daily snapshot, not a live HealthKit reading. If the phone is offline or iOS defers
-background work, the app catches up on its next launch or foreground; until then the schedule uses
-the newest snapshot it already has.
+It is a stored snapshot, not a live HealthKit reading. A current-day upload is partial until the
+next daily upload; its upload time and that fact are included in the context. If the phone is offline
+or iOS defers background work, the app catches up on its next launch or foreground; until then the
+schedule or request uses the newest snapshot it already has. A home-base-initiated refresh while the
+app is closed therefore still waits for that next app opening without APNs.
 HealthKit unavailable, unauthorized and error states are uploaded explicitly rather than
 being presented as a day of zero measurements.
 

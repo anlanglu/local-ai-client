@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-27-0945"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-27-1535"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -3334,9 +3334,10 @@ def prune_quiet(sid: str, keep: Path) -> None:
 
 # ---------------------------------------------------------------------- Apple Health snapshots
 #
-# A phone or another local app uploads one snapshot a day at midnight. The home base keeps a
-# bounded history for each person, one entry a day, and gives the newest day to the scheduled
-# tasks that are about health (health_schedule), to no others: a trading check has no use for it.
+# A phone or another local app uploads one snapshot a day at midnight, and can upload a
+# current-day snapshot on demand. The home base keeps a bounded history for each person, one
+# entry a day, and gives the newest day to the scheduled tasks and home-base requests that are
+# about health (health_schedule / health_request), to no others: a trading check has no use for it.
 # `at` is the upload time, so a delayed upload for an older day cannot displace a newer one.
 
 
@@ -3485,8 +3486,24 @@ def health_schedule(s: dict, title: str, chat_health=None) -> bool:
     return bool(HEALTH_TITLE.search(title or name) or HEALTH_TASK.search(name + "\n" + str(s.get("task") or "")))
 
 
+def health_request(conv: dict, text: str) -> bool:
+    """Whether one home-base chat or Everything request should get the snapshot.
+
+    Scheduled runs use health_schedule above. This is the equivalent choice for a
+    person's own request: an explicit chat choice wins, otherwise the chat's name
+    or the request's words decide. The extra weight-trend/history forms cover a
+    request such as "regenerate weight-trend.png" without making every portfolio
+    weight check a Health request.
+    """
+    if isinstance(conv.get("health"), bool):
+        return conv["health"]
+    title = chat_title(conv)
+    return bool(HEALTH_TITLE.search(title or "") or HEALTH_TASK.search(text)
+                or re.search(r"\bweight[- ](?:trend|history)\b", text, re.I))
+
+
 def health_context() -> str:
-    """The newest snapshot as a labelled block for a scheduled task's system message, or an
+    """The newest snapshot as a labelled block for a scheduled task or home-base request, or an
     empty string when there is no readable snapshot. When the newest day has no measurements
     (not allowed, or nothing recorded), the last day that has some, and a line on the newer one."""
     try:
@@ -3505,10 +3522,11 @@ def health_context() -> str:
 
     workouts = ", ".join(latest["workouts"]) or "none recorded"
     lines = [
-        "Apple Health snapshot context (newest stored daily upload; not a live reading):",
+        "Apple Health snapshot context (newest snapshot uploaded by the iPhone; not a live HealthKit query):",
         "Date: %s" % latest["date"],
         "Status: %s" % latest["status"],
         "Uploaded at (Unix seconds): %s" % latest["at"],
+        "The date is the day covered; a current-day snapshot is partial until the next daily upload.",
         metric("Steps", "steps"),
         metric("Active calories", "active_kcal", " kcal"),
         metric("Eaten calories", "eaten_kcal", " kcal"),
@@ -5030,6 +5048,10 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     copy = None if here else mem_renewed(conv, a["text"])
     if copy:
         conv = dict(conv, memory=copy)
+    # HealthKit lives on the phone. The app uploads a current snapshot before an
+    # Everything request (and on foreground); scheduled runs use health_context
+    # below exactly as before. A request that is not about health gets no snapshot.
+    health = health_context() if health_request(conv, a["text"]) else ""
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
         notes = notes_about(a["text"])
@@ -5040,7 +5062,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             "You are the person's Everything chat. Requests that belong to one of their other chats are answered "
             "in that chat; this one fit none of them, so answer it here." +
             ("\nTheir other chats, most recently active first:\n" + "\n".join(names) if names else ""),
-            str(conv.get("system") or "").strip()) if x)
+            str(conv.get("system") or "").strip(), health) if x)
         memory = True
         # its history keeps the requests filed elsewhere, so a follow-up here has them, marked as such
         view = dict(conv, messages=[
@@ -5048,7 +5070,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             if m.get("role") == "assistant" and isinstance(dict_or_empty(m.get("desk")).get("chat"), dict) else m
             for m in msgs])
     else:
-        system = chat_system(conv, summary=not tools, sched=bool(tools))
+        system = "\n\n".join(x for x in (chat_system(conv, summary=not tools, sched=bool(tools)), health) if x)
         memory = bool(dict_or_empty(conv.get("memory")).get("save"))
         view = conv
     if tools:
@@ -5085,7 +5107,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     if here:
         sys_plain = system
     else:
-        sys_plain = chat_system(conv, summary=True)
+        sys_plain = "\n\n".join(x for x in (chat_system(conv, summary=True), health) if x)
     out = live_chat(base, key, model, plain_messages(view, sys_plain, a["text"], a["via"]),
                     conv.get("id") or EVERYTHING_ID, now() + LIVE_WAIT_S, on_id=lambda j: asks().started_job(a, j),
                     effort=effort)
@@ -11121,6 +11143,11 @@ def selftest() -> int:
         ok(HEALTH_FILE.exists() and "Apple Health snapshot context" in health_context()
            and "4321" in health_context() and "Morning walk" in health_context(),
            "health: the newest snapshot is a labelled context block")
+        ok(health_request({"title": "Health"}, "regenerate the trend")
+           and health_request({"title": "Everything"}, "regenerate weight-trend.png")
+           and not health_request({"title": "Trading desk"}, "How are my positions?")
+           and not health_request({"title": "Health", "health": False}, "my weight"),
+           "health: a specific home-base request gets the snapshot only when it belongs to health")
         ok(http("POST", hb + "/api/health/snapshots", "", health)[0] == 401,
            "health: the endpoint needs a home-base key")
         for bad in ([1, 2], dict(health, date="2026-02-30"), dict(health, status="unknown"),
@@ -11223,6 +11250,15 @@ def selftest() -> int:
         final_health = dict(health, at=2200000000, workouts=["Health secret workout"])
         ok(http("POST", hb + "/api/health/snapshots", H, final_health)[0] == 200,
            "health: a fresh snapshot can be stored after pruning")
+        request_chat = {"id": "conv-health-request", "title": "Health", "messages": [], "health": True}
+        request = {"id": "ask-health-request", "text": "How many steps did I take?", "tools": False, "agent": False,
+                   "model": "", "minutes": 20, "via": "", "upload": []}
+        n = len(seen["jobs"])
+        answer_in(os.environ["LOCAL_AI_BASE"], KEY, request_chat, request,
+                  ["local-ai-mistral-5-nano-95b-a7b-openuncensored"],
+                  "local-ai-mistral-5-nano-95b-a7b-openuncensored", None)
+        ok(len(seen["jobs"]) == n + 1 and "Health secret workout" in seen["jobs"][-1][0]["messages"][0]["content"],
+           "health: a specific home-base chat request gets the snapshot in its model context")
         before_chats = {c["id"] for c in http("GET", hb + "/api/chats", H)[1]["chats"]}
         plain = add_schedule(new_schedule("daily 08:00", "Health plain check"))
         n = len(seen["jobs"])
