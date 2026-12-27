@@ -3412,8 +3412,9 @@ def health_items(raw) -> list:
 
 
 def health_latest(items: list):
-    """The newest upload, by its Unix timestamp; date breaks a same-second tie."""
-    return max(items, key=lambda x: (x["at"], x["date"])) if items else None
+    """The newest day; of several uploads for it, the last. (An older day can come later: one the phone couldn't read
+    or wasn't allowed to is sent again, and must not pass for the latest.)"""
+    return max(items, key=lambda x: (x["date"], x["at"])) if items else None
 
 
 def health_save(body: dict) -> dict:
@@ -3430,7 +3431,7 @@ def health_save(body: dict) -> dict:
         cutoff = newest - dt.timedelta(days=HEALTH_HISTORY_DAYS - 1)
         items = [x for x in items if dt.date.fromisoformat(x["date"]) >= cutoff]
         # Keep the newest uploads when retries outnumber the daily history.
-        items.sort(key=lambda x: (x["at"], x["date"]))
+        items.sort(key=lambda x: (x["date"], x["at"]))
         items = items[-HEALTH_HISTORY_MAX:]
         pwrite(path, json.dumps({"snapshots": items}, ensure_ascii=False, indent=2) + "\n")
     latest = health_latest(items)
@@ -11075,6 +11076,9 @@ def selftest() -> int:
         ok(st == 200 and v["date"] == "2026-12-26" and v["at"] == 2000000100
            and "2026-12-26" in ctx and "2026-12-25" not in ctx and "5000" in ctx,
            "health: a delayed older upload stays in history without replacing the newest: %s" % v)
+        st, v = http("POST", hb + "/api/health/snapshots", H, dict(older, at=2000000200))
+        ok(st == 200 and v["date"] == "2026-12-26" and "5000" in health_context(),
+           "health: an older day sent after the newest one doesn't pass for it: %s" % v)
         with Locked(OWNER.health):
             pwrite(OWNER.health, json.dumps({"snapshots": []}))
         for i in range(HEALTH_HISTORY_MAX + 1):
