@@ -4423,12 +4423,18 @@ class Asks:
             self.loaded = True
             with as_person(self.person):
                 stored = pread_json(self.person.asks, []) or []
+            removed = False
             for a in stored:
                 if isinstance(a, dict) and ASK_ID.match(str(a.get("id") or "")):
                     # A range is needed only while its request is running. Older
                     # versions may have left it in this 48-hour history file.
+                    removed = removed or "health_context" in a
                     a.pop("health_context", None)
                     self.items[a["id"]] = a
+            if removed:
+                # Rewrite the file too: removing a key only from this dictionary
+                # would leave the old range on disk until some later save.
+                self.save()
 
     def save(self) -> None:
         """Called with self.lock held."""
@@ -12345,8 +12351,9 @@ def selftest() -> int:
         ASKS.write_text(json.dumps([{"id": "ask_fedcba9876543210", "started": now(), "health_context": "old range"}]))
         legacy = Asks()
         legacy.load()
-        ok("health_context" not in legacy.items.get("ask_fedcba9876543210", {}),
-           "health: an older history file does not bring the range back")
+        ok("health_context" not in legacy.items.get("ask_fedcba9876543210", {})
+           and all("health_context" not in a for a in (pread_json(ASKS, []) or [])),
+           "health: an older history file does not bring the range back or leave it on disk")
         print("selftest: %d checks passed" % passed[0])
         return 0
     finally:
