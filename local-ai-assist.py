@@ -12572,6 +12572,9 @@ def selftest() -> int:
             ok(http("GET", hb + "/api/friends", G)[1]["key"] is None and http("PUT", hb + "/api/friends/key", G, {"secrets": ["44" * 32]})[0] == 200
                and friend_secrets()[-1] == "22" * 32 and not everywhere(b"44" * 32) and http("GET", hb + "/api/friends/screen", G)[0] == 403,
                "sharing: her secret is hers, and sealed; only the owner's terminal answers for this computer")
+            aid = http("POST", hb + "/api/friends/devices", H, {"commit": "0" * 64})[1]["id"]
+            ok(http("GET", hb + "/api/friends/devices/" + aid, H)[0] == 200 and http("GET", hb + "/api/friends/devices/" + aid, G)[0] == 400
+               and http("POST", hb + "/api/friends/devices/%s/refuse" % aid, G, {})[0] == 400, "sharing: a new device of one person is nothing to the other")
             with as_person(GR), Locked(GR.profile):
                 history_add("garden", "Garden", ["- weasel moved to bed 4"], "2026-12-18 10:00:00")
             hf = list((GR.mem / "history").glob("*.md"))
