@@ -61,6 +61,7 @@
 #                   up to opencode.jsonc.bak-<timestamp> first, so nothing is
 #                   lost either way.)
 #   --skip-tailscale   / --skip-opencode   re-run a single part without redownloading
+#                   (Tailscale is left alone by itself on a Mac where another account uses it)
 #   --skip-image       do not install the media plugin (video, 3D, ComfyUI/Studio files)
 #   --no-verify         skip the network verification at the end
 #   --update          re-read base + key from your existing config and re-apply
@@ -94,7 +95,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2026-12-26-2230"
+INSTALLER_VERSION="2026-12-27-1700"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -328,6 +329,26 @@ for tool in curl python3; do
   fi
 done
 ok "$OSNAME + curl + python3 present"
+
+# A Mac has one Tailscale for all its accounts. Where another account uses it (for a home base, say),
+# opening it and logging in from this one could take that account's computer off its address
+# (2026-12-27). The host answers without it, so it is left alone here.
+OTHERS_HOME_BASE=0
+if [ "$OS" = "Darwin" ]; then
+  # someone else's home base: one answers, this account has none, and lsof (which shows an account only its
+  # own programs) shows nothing on that port
+  if [ ! -f "$HOME/.local_ai/homebase.json" ] \
+     && curl -fsS --max-time 3 "http://127.0.0.1:${LOCAL_AI_HOME_BASE_PORT:-8765}/api/ping" 2>/dev/null | grep -q '"mtplx-home"' \
+     && [ -z "$(lsof -nP -a -iTCP:"${LOCAL_AI_HOME_BASE_PORT:-8765}" -sTCP:LISTEN -t 2>/dev/null)" ]; then
+    OTHERS_HOME_BASE=1
+  fi
+  OTHERS_TAILSCALE="$(ps -axo uid=,command= 2>/dev/null | awk -v me="$(id -u)" \
+    '$1 != 0 && $1 != me && /\/Tailscale\.app\/Contents\/MacOS\/Tailscale( |$)/ {f = 1} END {if (f) print "yes"}')"
+  if [ "$SKIP_TS" = "0" ] && { [ "$OTHERS_HOME_BASE" = "1" ] || [ "$OTHERS_TAILSCALE" = "yes" ]; }; then
+    SKIP_TS=1
+    info "another account on this Mac uses Tailscale: it is left alone, and isn't needed for this."
+  fi
+fi
 
 # The data folder was ~/.mtplx until the rename (2026-12-22). Move it to ~/.local_ai and leave
 # ~/.mtplx as a link to it, so anything that still uses the old path (a running home base, a
@@ -2990,6 +3011,11 @@ say "  3. You can also ask it for a picture (the ComfyUI tools, about a minute) 
 say "     a 5-second clip (generate_video, ~2.5 h on the host — confirm before"
 say "     firing one; the tool waits and saves the MP4 locally)."
 say ""
+if [ "$OTHERS_HOME_BASE" = "1" ]; then
+  say "  4. Another account on this Mac runs a home base. To use this OpenCode, and a browser of your"
+  say "     own, from your phone: run local-ai-homebase-install.sh in this account next."
+  say ""
+fi
 info "Your API key and the host URL live in $CONFIG"
 info "Re-run this script any time to re-verify or repair the setup."
 if [ "${VERIFY_FAIL:-0}" = "1" ]; then

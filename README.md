@@ -166,7 +166,8 @@ against the host failed.
 
 **What it does** (in order):
 
-1. Installs Tailscale (via Homebrew cask) and logs in if needed
+1. Installs Tailscale (via Homebrew cask) and logs in if needed (skipped on a Mac where another
+   account already uses Tailscale: there is one for the whole Mac, and the host answers without it)
 2. Installs OpenCode (latest release)
 3. Installs the `local-ai-session-headers` plugin (byte-identical to host
    version) and the `local-ai-image-generation` plugin (an HTTP client for the

@@ -720,16 +720,21 @@ What this does and doesn't protect:
 Both run in an account of their own on the home base's Mac, so commands touch their files and not the
 owner's, and the browser holds their sign-ins and not the owner's. (Never share the owner's: whoever
 drives them can do whatever the owner's account can.) They need to sit at that Mac once; after that
-they use both from their phone or any browser.
+they use both from their phone or any browser. This works on a Mac only, so far.
 
 1. The owner adds a **standard** account for them in System Settings → Users & Groups (they choose the
    name and password), and makes their own home folder private: `chmod 700 ~`. (A new account can
    otherwise look into parts of it.)
-2. In the new account, they run the client installer with **their** key, then the home base installer.
-   It notices that another account has the home base and sets up this account to use it: it asks for an
-   invite code if they haven't joined yet (step 1 above), installs the browser (it needs Node.js and
-   Google Chrome on that Mac; `--no-browser` skips it) and starts `local-ai-assist account run`, which
-   launchd then starts whenever they log in.
+2. In the new account, while the owner stays logged in to theirs (switch users, don't log out), they run
+   the client installer with **their** key, then the home base installer. Both notice that another account
+   on the Mac has the home base:
+   - the client installer (2026-12-27-1700 or later) leaves Tailscale alone. A Mac has one Tailscale for
+     all its accounts, and logging it in from a second one could take the home base off its address. With
+     an older client installer, add `--skip-tailscale`.
+   - the home base installer sets this account up to use that home base. It asks for an invite code if they
+     haven't joined yet (step 1 above), installs the browser (it needs Node.js and Google Chrome on that
+     Mac; `--no-browser` skips it) and starts `local-ai-assist account run`, which launchd then starts
+     whenever they log in.
 3. The **OpenCode** group shows up in their chat list, with their sessions and folders only. Settings →
    Home Base has their own **OpenCode** and **Browser** switches. The browser starts off, like the owner's:
    its own list of sites, its own sign-ins (Watch or Take Over, even from a phone), and a booking waits
@@ -754,7 +759,7 @@ schedules stay on the home base.
 re-wraps that person's data key for the new key, clears the old key's Everything key, sign-ins
 and notification devices, and turns their OpenCode control and their browser off until they turn them on
 again. If they have an account on the home base's Mac, they also run the client installer there with the new
-key.
+key (it leaves Tailscale alone there too).
 
 **Removing someone:** the owner presses **Remove** next to their name (or runs `local-ai-assist home
 remove <id>`; `home people` lists the ids). Their place and every file of theirs are deleted for good.
