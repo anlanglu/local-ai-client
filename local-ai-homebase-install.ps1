@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-27-1546"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-28-0912"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -4821,6 +4821,9 @@ class Asks:
                 stored = pread_json(self.person.asks, []) or []
             for a in stored:
                 if isinstance(a, dict) and ASK_ID.match(str(a.get("id") or "")):
+                    # A range is needed only while its request is running. Older
+                    # versions may have left it in this 48-hour history file.
+                    a.pop("health_context", None)
                     self.items[a["id"]] = a
 
     def save(self) -> None:
@@ -4832,7 +4835,11 @@ class Asks:
         try:
             # the messages themselves are in the chats; the file keeps what check_ask answers
             with as_person(self.person):
-                pwrite(self.person.asks, json.dumps([{k: v for k, v in a.items() if k not in ("ask_msg", "reply", "upload")}
+                # health_context is request-specific HealthKit data, not a
+                # permanent Everything history entry. It stays in memory for
+                # this run and is never written into the 48-hour ask history.
+                pwrite(self.person.asks, json.dumps([{k: v for k, v in a.items()
+                                                      if k not in ("ask_msg", "reply", "upload", "health_context")}
                                                      for a in keep], ensure_ascii=False))
         except (OSError, Fail) as e:
             log("everything: could not save the requests: %s" % log_why(e))
@@ -4976,6 +4983,7 @@ class Asks:
                         raise Fail("the chat “%s” was deleted just now" % chat_title(target))
                     self.stopped(a)
                     r = answer_in(base, key, conv, a, ids, default, chats if not target else None)
+                    a.pop("health_context", None)       # the model has what it needs; don't retain the range
                     self.stopped(a)
                     # filed before the chat's next request reads it (review A1: a second request
                     # in the same chat was answered without the first one's exchange)
@@ -4993,6 +5001,7 @@ class Asks:
                 except Exception as e2:  # noqa: BLE001 — e.g. the person was removed meanwhile (review Q29)
                     log("everything: %s: could not record the failure: %s" % (aid, log_why(e2)))
                 finally:
+                    a.pop("health_context", None)
                     self.set(aid, status="error", error=err, ended=now(), upload=[])
 
     def stopped(self, a: dict) -> None:
@@ -12027,7 +12036,8 @@ def selftest() -> int:
                   "local-ai-mistral-5-nano-95b-a7b-openuncensored", None)
         ok(len(seen["jobs"]) == n + 1 and "Health secret workout" in seen["jobs"][-1][0]["messages"][0]["content"],
            "health: a specific home-base chat request gets the snapshot in its model context")
-        ranged_request = dict(request, text="What exercise did I do on Dec 25?",
+        # The destination chat, not the words alone, makes this a Health request.
+        ranged_request = dict(request, text="What did I do on Dec 25?",
                               health_context="Apple Health data for 2026-12-25 through 2026-12-25\nRunning 30 min")
         n = len(seen["jobs"])
         answer_in(os.environ["LOCAL_AI_BASE"], KEY, request_chat, ranged_request,
@@ -12720,6 +12730,19 @@ def selftest() -> int:
         except Fail:
             ok(True, "rekey: refused when the owner's key is not on this computer")
         os.environ["LOCAL_AI_KEY"] = KEY
+        # A request-specific range is used by the running request, not kept in the
+        # 48-hour Everything history (including records written by an older version).
+        privacy = Asks()
+        privacy.items = {"ask_0123456789abcdef": {"id": "ask_0123456789abcdef", "started": now(),
+                                         "health_context": "private range", "ask_msg": {}, "reply": {}, "upload": []}}
+        privacy.save()
+        ok(all("health_context" not in a for a in (pread_json(ASKS, []) or [])),
+           "health: a range is not retained in the Everything ask history")
+        ASKS.write_text(json.dumps([{"id": "ask_fedcba9876543210", "started": now(), "health_context": "old range"}]))
+        legacy = Asks()
+        legacy.load()
+        ok("health_context" not in legacy.items.get("ask_fedcba9876543210", {}),
+           "health: an older history file does not bring the range back")
         print("selftest: %d checks passed" % passed[0])
         return 0
     finally:
