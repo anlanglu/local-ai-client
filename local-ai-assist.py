@@ -136,6 +136,7 @@ CHAT_MAX = 25 * 1024 * 1024
 HEALTH_STATUSES = {"ok", "unauthorized", "unavailable", "error"}
 HEALTH_HISTORY_DAYS = 31             # daily uploads: keep about a month of snapshots
 HEALTH_HISTORY_MAX = 31              # also bound retries and other multiple uploads
+HEALTH_CONTEXT_MAX = 40000           # one request-specific range, not the daily history
 DEFAULT_PORT = 8765
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
@@ -3020,6 +3021,19 @@ def health_snapshot(body: dict) -> dict:
     return out
 
 
+def health_context_arg(value) -> Optional[str]:
+    """An optional, already formatted range for one Everything request. None means the
+    caller did not send one (and keeps the daily snapshot); an empty string is explicit:
+    the app read a range and there is no context to add."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Fail("health_context must be a string")
+    if len(value) > HEALTH_CONTEXT_MAX:
+        raise Fail("health_context is longer than %d characters" % HEALTH_CONTEXT_MAX)
+    return value
+
+
 def health_items(raw) -> list:
     """The valid snapshots in a stored object; a damaged old entry is left out, not allowed to
     make every scheduled run fail."""
@@ -3088,6 +3102,17 @@ HEALTH_TITLE = re.compile(r"\bhealth\b(?!\s*(?:insurance|care|plan))|\bfitness\b
 HEALTH_TASK = re.compile(r"\bapple health\b|\bhealthkit\b|\bmy health\b(?!\s*(?:insurance|care|plan))|\bcalories?\b|\bkcal\b"
                          r"|\bworkouts?\b|\bmy (?:body ?)?weight\b|\bbody ?weight\b|\bmy steps\b|\bsteps? count\b"
                          r"|我的健康(?!保险)|健康数据|卡路里|步数|体重|锻炼", re.I)
+# A date range by itself is not a reason to put Health in a trading chat. The app sends
+# a request-specific context only for a Health request; these two expressions keep the
+# home base's older keyword rule from rejecting forms such as "exercise on Dec 25".
+HEALTH_RANGE = re.compile(
+    r"(?:\b(?:last|past|previous)\s+[0-9]{1,4}\s+days?\b"
+    r"|[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[0-9]{1,2}"
+    r"|(?:最近|过去|近)\s*[0-9]{1,4}\s*天"
+    r"|(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}日?)", re.I)
+HEALTH_RANGE_METRIC = re.compile(
+    r"\b(?:weight|exercises?|workouts?|steps?|calories?|kcal)\b|体重|锻炼|运动|步数|卡路里", re.I)
 
 
 def health_choice(v) -> Optional[bool]:
@@ -3119,7 +3144,8 @@ def health_request(conv: dict, text: str) -> bool:
         return conv["health"]
     title = chat_title(conv)
     return bool(HEALTH_TITLE.search(title or "") or HEALTH_TASK.search(text)
-                or re.search(r"\bweight[- ](?:trend|history)\b", text, re.I))
+                or re.search(r"\bweight[- ](?:trend|history)\b", text, re.I)
+                or (HEALTH_RANGE.search(text) and HEALTH_RANGE_METRIC.search(text)))
 
 
 def health_context() -> str:
@@ -4466,8 +4492,9 @@ class Asks:
             return self.chat_locks.setdefault(cid, threading.Lock())
 
     def start(self, text: str, chat: str = "", tools=None, via: str = "", model: str = "", minutes=None,
-              files=None, context: str = "", agent: bool = False) -> dict:
+              files=None, context: str = "", agent: bool = False, health_context=None) -> dict:
         self.load()
+        health_context = health_context_arg(health_context)
         text = str(text or "").strip()
         if not text:
             raise Fail("the request is empty")
@@ -4498,6 +4525,8 @@ class Asks:
              "chat": None, "started": t,
              "model": one_line(model, 100), "minutes": minutes, "upload": upload, "job": "",
              "ask_msg": ask, "reply": reply}
+        if health_context is not None:
+            a["health_context"] = health_context
         with self.changed:
             self.items[aid] = a
             self.save()
@@ -4669,9 +4698,15 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
     if copy:
         conv = dict(conv, memory=copy)
     # HealthKit lives on the phone. The app uploads a current snapshot before an
-    # Everything request (and on foreground); scheduled runs use health_context
-    # below exactly as before. A request that is not about health gets no snapshot.
-    health = health_context() if health_request(conv, a["text"]) else ""
+    # Everything request (and on foreground); a newer app can instead send the exact
+    # historical range it just read as health_context. Scheduled runs and older callers
+    # keep using health_context() below exactly as before. A request that is not about
+    # health gets no snapshot, even if a caller included one.
+    wants_health = health_request(conv, a["text"])
+    if wants_health and "health_context" in a:
+        health = a["health_context"] if isinstance(a["health_context"], str) else ""
+    else:
+        health = health_context() if wants_health else ""
     if here:
         # Everything's own answers: the memory that fits this request, and what chats there are
         notes = notes_about(a["text"])
@@ -7530,7 +7565,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick"]
+                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range"]
                 if opencode_here():
                     feats += ["opencode", "opencode-model"]
                 if browser_here():
@@ -7773,7 +7808,8 @@ def make_handler(home: Home):
                 b = self.body()
                 tools = b.get("tools")
                 a = asks().start(str(b.get("message") or ""), str(b.get("chat") or ""),
-                                 tools if isinstance(tools, bool) else None)
+                                 tools if isinstance(tools, bool) else None,
+                                 health_context=b.get("health_context"))
                 c, since = chat_get(EVERYTHING_ID), b.get("since")
                 if c and isinstance(since, (int, float)) and not isinstance(since, bool):
                     c = part_chat(c, since)     # a page that keeps the last days only
@@ -11467,9 +11503,23 @@ def selftest() -> int:
            "health: the newest snapshot is a labelled context block")
         ok(health_request({"title": "Health"}, "regenerate the trend")
            and health_request({"title": "Everything"}, "regenerate weight-trend.png")
+           and health_request({"title": "Everything"}, "What was my weight over the last 20 days?")
+           and health_request({"title": "Everything"}, "What exercise did I do on Dec 25?")
+           and health_request({"title": "Everything"}, "最近20天的体重")
+           and health_request({"title": "Everything"}, "12月25日的运动")
            and not health_request({"title": "Trading desk"}, "How are my positions?")
            and not health_request({"title": "Health", "health": False}, "my weight"),
            "health: a specific home-base request gets the snapshot only when it belongs to health")
+        ok(health_context_arg(None) is None and health_context_arg("") == ""
+           and health_context_arg("range context") == "range context",
+           "health: a request can carry its own range, including an explicit empty one")
+        for bad in (1, [], "x" * (HEALTH_CONTEXT_MAX + 1)):
+            try:
+                health_context_arg(bad)
+            except Fail:
+                ok(True, "health: an invalid request context is refused")
+            else:
+                ok(False, "health: an invalid request context is refused: %r" % (bad,))
         ok(http("POST", hb + "/api/health/snapshots", "", health)[0] == 401,
            "health: the endpoint needs a home-base key")
         for bad in ([1, 2], dict(health, date="2026-02-30"), dict(health, status="unknown"),
@@ -11581,6 +11631,23 @@ def selftest() -> int:
                   "local-ai-mistral-5-nano-95b-a7b-openuncensored", None)
         ok(len(seen["jobs"]) == n + 1 and "Health secret workout" in seen["jobs"][-1][0]["messages"][0]["content"],
            "health: a specific home-base chat request gets the snapshot in its model context")
+        ranged_request = dict(request, text="What exercise did I do on Dec 25?",
+                              health_context="Apple Health data for 2026-12-25 through 2026-12-25\nRunning 30 min")
+        n = len(seen["jobs"])
+        answer_in(os.environ["LOCAL_AI_BASE"], KEY, request_chat, ranged_request,
+                  ["local-ai-mistral-5-nano-95b-a7b-openuncensored"],
+                  "local-ai-mistral-5-nano-95b-a7b-openuncensored", None)
+        ranged_sent = seen["jobs"][-1][0]["messages"][0]["content"]
+        ok(len(seen["jobs"]) == n + 1 and "2026-12-25" in ranged_sent and "Running 30 min" in ranged_sent
+           and "Health secret workout" not in ranged_sent,
+           "health: a request-specific range replaces the newest daily snapshot for that request")
+        empty_request = dict(request, health_context="")
+        n = len(seen["jobs"])
+        answer_in(os.environ["LOCAL_AI_BASE"], KEY, request_chat, empty_request,
+                  ["local-ai-mistral-5-nano-95b-a7b-openuncensored"],
+                  "local-ai-mistral-5-nano-95b-a7b-openuncensored", None)
+        ok(len(seen["jobs"]) == n + 1 and "Health secret workout" not in seen["jobs"][-1][0]["messages"][0]["content"],
+           "health: an explicitly empty range does not fall back to an unrelated day")
         before_chats = {c["id"] for c in http("GET", hb + "/api/chats", H)[1]["chats"]}
         plain = add_schedule(new_schedule("daily 08:00", "Health plain check"))
         n = len(seen["jobs"])
