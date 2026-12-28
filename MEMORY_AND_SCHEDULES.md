@@ -675,6 +675,36 @@ connected to your home base. What happens:
   (when notifications are on), and the chat page shows a dot and the requests under Settings →
   Key.
 
+## Messages between friends
+
+You can write to other people who use the host, and share things from your chats with them: a meal you
+logged, a plan, a picture. It works for anyone with a key, with or without a home base.
+
+1. In the chat list, press **Add a Friend** → **Make a Friend Link** and send the link to one person. It
+   works once, for 7 days. They open it, sign in with their own key and press **Connect**. (Got a link
+   yourself? Open it, or paste it under Add a Friend.)
+2. Under **Friends** in the chat list each friend has a message window. Only the
+   two of you can open what you write there: not the host, and no agent.
+3. To share something from a chat, press **Share** under a reply. Tick what goes along (what you wrote and
+   its pictures, the reply, files it made), add a line if you like, and send. They see only what you ticked.
+4. Got something you want your own agent to use, a shared lunch for example? Tap the message (or **Share**
+   under it) and pick **Everything** or one of your chats. It waits by the message box, marked as your
+   friend's words: add your own ("log this for me too"), then send.
+
+**Messages are locked end to end, and there is no key for you to keep.** Your first device makes one by
+itself. On a new phone or browser, press **Show Your Messages Here**, open Local AI on a device where you
+already see your friends, press **It's Me**, and tap the three pictures the new device shows. No other device
+at hand? Press **I Don't Have Another Device Here**: your home base keeps a copy, and asks for the pictures on its
+own screen (without a screen, in its Terminal: `~/.local_ai/bin/local-ai-assist home device`). Without a home
+base and without any other device the messages are gone: **Start Over** begins anew, and each friend needs a new link
+from you. If a device asks to join and it isn't you, press **Not Me** and replace your key in Settings.
+
+The host passes messages on and deletes its locked copy after 30 days.
+Your home base fetches yours as they come, keeps them for good (locked as they came) and notifies your devices ("who", never
+"what"). Without a home base they stay in the browser or app you read them in, and there are no
+notifications while the page is closed. Deleting a message removes your copy on all your devices, not your
+friend's; removing a friend (swipe or hover over them in the list) ends it for both of you.
+
 ## Sharing your home base with someone
 
 One home base can hold two or more people's things, kept apart: for example you and someone you

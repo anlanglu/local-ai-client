@@ -33,6 +33,8 @@ Commands
   home people | home invite NAME | home remove ID
                                              share this home base: each person sees only their own
                                              things, sealed with their own key (see "people")
+  home device                                a new device waits to show your messages with friends: pick its
+                                             pictures here (a computer with a screen shows the question itself)
   account setup | run | off [http://127.0.0.1:PORT]
                                              in the account of someone a home base is shared with, on the
                                              home base's own computer: their own OpenCode and browser, from
@@ -74,6 +76,7 @@ import math
 import os
 import plistlib
 import re
+import secrets as pysecrets
 import select
 import shutil
 import signal
@@ -123,6 +126,7 @@ GZIP_MIN = 2000            # answers longer than this are compressed for clients
 SCHEDULES = HOME / "schedules.json"
 RESULTS = HOME / "schedules" / "results"
 HEALTH_FILE = HOME / "health" / "snapshots.json"
+FRIENDS = HOME / "friends"         # messages between friends, kept for good (the host only passes them on)
 STATE = HOME / "client-state.json"
 HB_CONF = HOME / "homebase.json"
 HB_KEY = HOME / "homebase.key"
@@ -405,6 +409,7 @@ class Person:
     schedules = property(lambda self: self._at(SCHEDULES, "schedules.json"))
     results = property(lambda self: self._at(RESULTS, "schedules/results"))
     health = property(lambda self: self._at(HEALTH_FILE, "health/snapshots.json"))
+    friends = property(lambda self: self._at(FRIENDS, "friends"))
     asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
     push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
     opencode = property(lambda self: self.root / "opencode.json")  # not the owner's: homebase.json and OC_SERVICE
@@ -656,6 +661,10 @@ def seal_all(p: Person) -> int:
             n += reseal(p.health)
         with Locked(p.push):
             n += reseal(p.push)
+        with Locked(p.friends / "friends"):
+            for f in sorted(p.friends.rglob("*")) if p.friends.is_dir() else []:
+                if f.is_file() and not f.name.startswith(".") and not f.name.endswith(".lock"):
+                    n += reseal(f)
         with asks().lock:               # Asks.save writes under it (review A2)
             n += reseal(p.asks)
         with Locked(p.keyreq_seen):
@@ -2868,6 +2877,407 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
         push_to(subs, build)
     except Exception as e:                  # a notification must never break the run
         log("notifications: %s" % log_why(e))
+
+
+# ---------------------------------------------------------------------- messages between friends
+#
+# People with a key write to each other through the host (local_ai_friends.py there), which passes each
+# message on and deletes it after 30 days. They are locked end to end: only the two people's devices open them,
+# not the host. The home base fetches this person's messages as they come (the host answers a waiting request at
+# once), keeps them for good as they are, locked (the devices open what they get from here the same way), and
+# sends the notification: who wrote, never what. Nothing here shows a message to an agent, the memory or a
+# schedule: only the person does, from the message window, by putting it into a chat's message box.
+#
+# What opens them is a secret of the person's devices (testkit/friends/PROTOCOL.md). A copy is kept here, for the
+# day no other device is left; it is never given to anyone who only has the home base's code, because that code
+# is made from the Local AI key, which the host sees. A new device gets it after someone picked the
+# pictures it shows on this computer's own screen (or in its terminal: `home device`).
+#
+# friends/state.json {cursor, me, friends, removed} (as the host last said), friends/<friend>/<YYYY-MM>.json
+# {msgs: [...]} (a month at a time, so one message never rewrites years), friends/files/<message>.<n>,
+# friends/key.json {secrets: [...]} (the one in use last).
+FRIEND_ID = re.compile(r"^f_[0-9a-f]{16}$")
+FRIEND_MSG = re.compile(r"^m_[0-9a-f]{32}$")
+FRIENDS_WAIT = 25               # one waiting request
+FRIENDS_CALM = 4                # a notification waits this long: a device that shows the message marks it read
+
+
+def friends_state() -> dict:
+    v = pread_json(me().friends / "state.json", {})
+    return v if isinstance(v, dict) else {}
+
+
+def _friend_months(fid: str) -> list:
+    d = me().friends / fid
+    return sorted((f for f in d.glob("[0-9]*.json") if re.fullmatch(r"\d{4}-\d\d\.json", f.name)), reverse=True) \
+        if d.is_dir() else []
+
+
+def _friend_month(path) -> list:
+    v = pread_json(path, {}) if path.exists() else {}
+    return [m for m in (v.get("msgs") if isinstance(v, dict) else None) or [] if isinstance(m, dict) and m.get("id")]
+
+
+def friends_add(m: dict) -> bool:
+    """Keep one message (caller holds the lock). False when it was here already."""
+    fid = m["peer"]
+    path = me().friends / fid / (time.strftime("%Y-%m", time.gmtime(m["at"] / 1000)) + ".json")
+    msgs = _friend_month(path)
+    if any(x["id"] == m["id"] for x in msgs):
+        return False
+    msgs.append({k: m[k] for k in ("id", "from", "at", "bond", "box", "files", "lost") if m.get(k)})
+    msgs.sort(key=lambda x: x["at"])
+    pwrite(path, json.dumps({"msgs": msgs}, ensure_ascii=False) + "\n")
+    return True
+
+
+def friends_drop(mid: str = "", fid: str = "", upto: float = 0) -> int:
+    """Delete one message, or a friend's up to a time (caller holds the lock)."""
+    n, root = 0, me().friends
+    for d in [root / fid] if fid else [x for x in root.glob("f_*") if x.is_dir()]:
+        for path in _friend_months(d.name):
+            msgs = _friend_month(path)
+            out = [x for x in msgs if (x["id"] == mid if mid else x["at"] <= upto)]
+            if not out:
+                continue
+            keep = [x for x in msgs if x not in out]
+            if keep:
+                pwrite(path, json.dumps({"msgs": keep}, ensure_ascii=False) + "\n")
+            else:
+                path.unlink(missing_ok=True)
+            for x in out:
+                n += 1
+                for f in (root / "files").glob(x["id"] + ".*"):
+                    f.unlink(missing_ok=True)
+    return n
+
+
+def friends_page(fid: str, before: float, count: int) -> dict:
+    """`count` messages before a time, oldest first, and whether there are older ones."""
+    out = []
+    with Locked(me().friends / "friends"):
+        for path in _friend_months(fid):
+            out = [m for m in _friend_month(path) if m["at"] < before] + out
+            if len(out) > count:
+                break
+    return {"messages": out[-count:], "more": len(out) > count}
+
+
+class FriendsKeeper:
+    """Fetches one person's messages from the host, in a thread of its own."""
+
+    def __init__(self, person):
+        self.person, self.new = person, []      # new: kept here, not yet told to the devices
+        self.asked: list = []                   # new devices the others were told of
+
+    def ask(self, path: str, timeout: float = 20, raw: bool = False):
+        base, key = credentials()
+        return http("GET", base + "/v1/friends" + path, key, timeout=timeout, raw=raw)
+
+    def once(self, wait: float = 0, calm: float = FRIENDS_CALM) -> float:
+        """One request to the host and what follows from it. Returns the seconds to rest before the next."""
+        st0 = friends_state()
+        cursor, epoch = int(st0.get("cursor") or 0), st0.get("epoch")
+        st, v = self.ask("/messages?after=%d&rev=%d&wait=%d" % (cursor, int(st0.get("rev") or 0), wait), wait + 20)
+        if st in (404, 503):
+            return 300                  # this host has no messages between friends (yet)
+        if st != 200:
+            return 60 if st in (401, 403) else 20
+        got = [m for m in v.get("messages") or [] if isinstance(m, dict) and FRIEND_MSG.match(str(m.get("id")))]
+        if epoch and v.get("epoch") != epoch:       # the host started a new file: its numbers begin again
+            with Locked(me().friends / "friends"):
+                pwrite(me().friends / "state.json", json.dumps(dict(friends_state(), cursor=0, rev=0, epoch=v.get("epoch")),
+                                                               ensure_ascii=False) + "\n")
+            return 1.0
+        for m in got:
+            if m.get("gone"):
+                with Locked(me().friends / "friends"):
+                    friends_drop(mid=m["id"])
+                continue
+            if not FRIEND_ID.match(str(m.get("peer"))) or not isinstance(m.get("at"), int) or not isinstance(m.get("box"), str):
+                continue
+            self.fetch_files(m)
+            with Locked(me().friends / "friends"):
+                if friends_add(m) and m.get("from") == "them":
+                    self.new.append({"peer": m["peer"], "at": m["at"]})
+        if got or v.get("rev") != st0.get("rev"):
+            if self.new and calm:
+                time.sleep(calm)
+            self.listing(int(v["cursor"]))
+        return 0.0 if got or v.get("more") else 1.0
+
+    def fetch_files(self, m: dict) -> None:
+        root = me().friends / "files"
+        for n in range(len(m.get("files") or [])):
+            path = root / ("%s.%d" % (m["id"], n))
+            if path.exists():
+                continue
+            st, data = self.ask("/files/%s/%d" % (m["id"], n), 120, raw=True)
+            if st == 200 and isinstance(data, bytes):
+                pwrite(path, data)
+            elif st == 404:
+                m.setdefault("lost", []).append(n)      # deleted meanwhile, or past the host's 30 days
+            else:
+                raise Fail("the host didn't send a file (%s)" % st)
+
+    def listing(self, cursor: int) -> None:
+        """Take over the list of friends, forget who was removed, move the cursor, tell the devices."""
+        st, v = self.ask("")
+        if st != 200:
+            raise Fail("the host didn't send the list (%s)" % st)
+        friends = [f for f in v.get("friends") or [] if isinstance(f, dict) and FRIEND_ID.match(str(f.get("id")))]
+        with Locked(me().friends / "friends"):
+            old = friends_state()
+            for r in v.get("removed") or []:
+                if FRIEND_ID.match(str(r.get("id"))) and isinstance(r.get("at"), int) and r not in (old.get("removed") or []):
+                    friends_drop(fid=r["id"], upto=r["at"])
+            pwrite(me().friends / "state.json", json.dumps({
+                "cursor": cursor, "epoch": v.get("epoch"), "rev": v.get("rev"), "me": v.get("me"), "removed": v.get("removed") or [],
+                "friends": [{k: f.get(k) for k in ("id", "name", "since", "read", "bonds")} for f in friends]},
+                ensure_ascii=False) + "\n")
+        for a in v.get("adding") or []:
+            if isinstance(a, dict) and a.get("state") == "asked" and a.get("id") not in self.asked:
+                self.asked = (self.asked + [a.get("id")])[-20:]
+                push_device(str(a.get("label") or ""))
+        read = {f["id"]: f.get("read") or 0 for f in friends}
+        names = {f["id"]: str(f.get("name") or "") for f in friends}
+        new, self.new = self.new, []
+        for fid in {m["peer"] for m in new if m["peer"] in names and m["at"] > read[m["peer"]]}:
+            push_friend(fid, names[fid])
+
+    def run(self) -> None:
+        bad = 0
+        while person_by_id(self.person.id):
+            try:
+                rest, bad = self.once(FRIENDS_WAIT), 0
+            except Exception as e:      # noqa: BLE001 — the host is away, a file is locked: try again
+                bad += 1
+                if bad == 3:
+                    log("friends: %s" % log_why(e))
+                rest = min(300, 5 * 2 ** min(bad, 6))
+            time.sleep(rest)
+
+
+def push_friend(fid: str, name: str) -> None:
+    friends_push(lambda zh: {"title": ("💬 " + name)[:80], "body": "给你发来了消息。" if zh else "Sent you a message.",
+                             "tag": "friend-" + fid, "url": "/chat.html#with=" + fid})
+
+
+def push_device(label: str) -> None:
+    friends_push(lambda zh: {"title": "新设备" if zh else "New Device", "tag": "friends-device", "url": "/chat.html",
+                             "body": ("“%s”想显示你和朋友的消息。是你吗？" if zh else "“%s” asks to show your messages with friends. Is it you?") % label[:60]})
+
+
+def friends_push(build) -> None:
+    try:
+        subs = push_list()
+        if subs:
+            push_to(subs, lambda sub: build(sub.get("lang") == "zh"))
+    except Exception as e:              # noqa: BLE001
+        log("notifications: %s" % log_why(e))
+
+
+# --- the copy of the person's secret, and giving it to a new device (PROTOCOL.md "Adding a device")
+FRIEND_SALT = b"local-ai-friends-v1"
+FRIEND_ADD_S, FRIEND_ADDS_HOUR = 600, 6
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# the same 64 pictures, in the same order, in chat.js FR_PICS and the app's FriendSeal.pictures
+FRIEND_PICS = ("🐶 🐱 🐭 🐰 🦊 🐻 🐼 🐸 🐵 🐔 🐧 🦆 🦉 🐴 🦄 🐝 🦋 🐌 🐞 🐢 🐙 🦀 🐠 🐬 🐳 🐘 🦒 🐪 🌵 🌲 🍀 🍁 "
+               "🌻 🌙 ⭐ 🌈 🔥 ⛄ 🍎 🍋 🍌 🍉 🍇 🍓 🍍 🥕 🌽 🍄 🍞 🧀 🍕 🍩 🎂 ☕ ⚽ 🎸 🎁 🎈 🔑 🔔 ✏️ 📷 🚀 🚲").split()
+_FRIEND_ADDS: dict = {}                 # id -> a device being added here (only in memory)
+_FRIEND_ADDED: dict = {}                # person id -> times
+FRIEND_ADD = threading.Condition()
+
+
+def friend_lib() -> dict:
+    """X25519 beside what sealing needs; Fail without Python's `cryptography`."""
+    c = seal_lib()
+    if "X25519PrivateKey" not in c:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+        c.update(X25519PrivateKey=X25519PrivateKey, X25519PublicKey=X25519PublicKey)
+    return c
+
+
+def friend_hk(ikm: bytes, info: str) -> bytes:
+    c = friend_lib()
+    return c["HKDF"](algorithm=c["hashes"].SHA256(), length=32, salt=FRIEND_SALT, info=info.encode("utf-8")).derive(ikm)
+
+
+def friend_pub(secret: bytes) -> str:
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    return friend_lib()["X25519PrivateKey"].from_private_bytes(secret).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+
+def friend_sha(*parts) -> str:
+    return sha_hex("\n".join(parts))
+
+
+def friend_secrets() -> list:
+    v = pread_json(me().friends / "key.json", {})
+    return [x for x in (v.get("secrets") if isinstance(v, dict) else None) or [] if isinstance(x, str) and HEX64.match(x)]
+
+
+def friend_key_put(b: dict) -> dict:
+    """A device leaves a copy of the person's secret here. Whoever only has this home base's code could be the
+    host: once there is one, only someone who has it too may put another in its place."""
+    new = b.get("secrets")
+    if not isinstance(new, list) or not 0 < len(new) <= 8 or not all(isinstance(x, str) and HEX64.match(x) for x in new):
+        raise Fail("secrets: up to 8 of them")
+    friend_lib()
+    with Locked(me().friends / "friends"):
+        had = friend_secrets()
+        if had and not any(hmac.compare_digest(had[-1], x) for x in new):
+            return {"error": "this home base has another one", "other": True}
+        if had != new:
+            pwrite(me().friends / "key.json", json.dumps({"secrets": new, "at": int(now() * 1000)}) + "\n")
+    return {"key": friend_pub(bytes.fromhex(new[-1]))}
+
+
+def friend_add(b: dict) -> dict:
+    """A new device asks this home base for the secret: answered at once, and given only from its screen."""
+    commit, t = b.get("commit"), now()
+    if not isinstance(commit, str) or not HEX64.match(commit):
+        raise Fail("commit is missing")
+    if not friend_secrets():
+        raise Fail("this home base doesn't have your messages' key")
+    label = re.sub(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(b.get("label") or ""))[:60] or "?"
+    priv, nonce, pid = os.urandom(32), os.urandom(16).hex(), me().id
+    with FRIEND_ADD:
+        times = [x for x in _FRIEND_ADDED.get(pid, []) if t - x < 3600]
+        if len(times) >= FRIEND_ADDS_HOUR:
+            raise Fail("that's a lot of new devices: try again in an hour")
+        _FRIEND_ADDED[pid] = times + [t]
+        for k in [k for k, v in _FRIEND_ADDS.items() if v["person"].id == pid or t - v["made"] > FRIEND_ADD_S]:
+            old = _FRIEND_ADDS.pop(k)                       # one at a time: its question goes from the screen too
+            old["state"] = "refused"
+            friend_close(old)
+        aid = "a_" + os.urandom(8).hex()
+        _FRIEND_ADDS[aid] = {"id": aid, "person": me(), "commit": commit, "label": label, "zh": b.get("lang") == "zh", "state": "answered",
+                             "priv": priv, "answer": {"pub": friend_pub(priv), "nonce": nonce}, "made": t}
+        FRIEND_ADD.notify_all()
+    return {"id": aid}
+
+
+def friend_adding(aid: str) -> dict:
+    v = _FRIEND_ADDS.get(aid)
+    if not v or v["person"].id != me().id or now() - v["made"] > FRIEND_ADD_S:
+        raise Fail("this took too long, or was cancelled: start again on the new device")
+    return v
+
+
+def friend_add_get(aid: str, state: str, wait: float) -> dict:
+    end = time.monotonic() + max(0.0, min(wait, 25.0))
+    with FRIEND_ADD:
+        while True:
+            v, left = friend_adding(aid), end - time.monotonic()
+            if v["state"] != state or left <= 0:
+                return {k: v[k] for k in ("id", "state", "answer", "box", "terminal") if k in v}
+            FRIEND_ADD.wait(min(left, 5))
+
+
+def friend_add_show(aid: str, b: dict) -> dict:
+    """The new device shows its key: does it fit what it said first? Then the question goes on the screen."""
+    pub, nonce = str(b.get("pub") or ""), str(b.get("nonce") or "")
+    with FRIEND_ADD:
+        v = friend_adding(aid)
+        if v["state"] != "answered" or not HEX64.match(pub) or not re.fullmatch(r"[0-9a-f]{32}", nonce) \
+                or not hmac.compare_digest(friend_sha("commit", pub, nonce), v["commit"]):
+            v["state"] = "refused"
+            FRIEND_ADD.notify_all()
+            raise Fail("this device doesn't check out: start again on it")
+        v["hash"], v["pub"] = friend_sha("add", pub, nonce, v["answer"]["pub"], v["answer"]["nonce"]), pub
+        three = lambda raw: " ".join(FRIEND_PICS[x % 64] for x in raw[:3])
+        right = three(hashlib.sha256(("pictures\n" + v["hash"]).encode()).digest())
+        rows = [right]
+        while len(rows) < 3:
+            row = three(os.urandom(3))
+            if not any(x in r.split() for r in rows for x in row.split()) and len(set(row.split())) == 3:
+                rows.append(row)
+        v["at"] = pysecrets.randbelow(3)
+        rows[0], rows[v["at"]] = rows[v["at"]], rows[0]
+        v.update(state="shown", rows=rows, terminal=not has_screen())
+        FRIEND_ADD.notify_all()
+    if not v["terminal"]:
+        spawn(friend_ask_here, v)
+    return {"state": "shown", "terminal": v["terminal"]}
+
+
+def friend_pick(v: dict, n: int) -> bool:
+    """Someone at this computer picked a row (-1: none of them). The right one gives the device the secret."""
+    with FRIEND_ADD:
+        if v["state"] != "shown":
+            return False
+        if n == v["at"]:
+            c = friend_lib()
+            shared = c["X25519PrivateKey"].from_private_bytes(v["priv"]).exchange(c["X25519PublicKey"].from_public_bytes(bytes.fromhex(v["pub"])))
+            with as_person(v["person"]):
+                body = json.dumps({"secrets": friend_secrets()}).encode()
+            nonce = os.urandom(12)
+            v["box"] = base64.b64encode(nonce + c["AESGCM"](friend_hk(shared, "give\n" + v["hash"])).encrypt(nonce, body, None)).decode()
+            v["state"] = "given"
+        else:
+            v["state"] = "refused"
+        v.pop("priv", None)
+        FRIEND_ADD.notify_all()
+        log("friends: a new device was %s at this computer" % ("added" if v["state"] == "given" else "refused"))
+        return v["state"] == "given"
+
+
+def has_screen() -> bool:
+    if os.environ.get("LOCAL_AI_NO_LAUNCHD"):
+        return False
+    return MAC or WINDOWS or bool(shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
+
+
+def friend_words(v: dict) -> tuple:
+    """(title, question, none of them, yes)"""
+    who = "" if v["person"].owner else v["person"].name
+    if v["zh"]:
+        return ("新设备", "“%s”想显示%s和朋友的消息。\n选出它屏幕上的图案。如果不是你，就选“都不是”。" % (v["label"], who or "你"), "都不是", "添加")
+    return ("New Device", "“%s” asks to show %s messages with friends.\nPick the pictures it shows. If this isn't you, choose None of These."
+            % (v["label"], who + "’s" if who else "your"), "None of These", "Add")
+
+
+def friend_close(v: dict) -> None:
+    try:
+        v["proc"].kill()
+    except (KeyError, OSError):
+        pass
+
+
+def friend_ask_here(v: dict) -> None:
+    """The question on this computer's screen."""
+    def run(args: list) -> str:
+        v["proc"] = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            return v["proc"].communicate(timeout=left)[0].decode("utf-8", "replace").strip()
+        except subprocess.TimeoutExpired:
+            friend_close(v)
+            return ""
+    title, text, none, yes = friend_words(v)
+    n, left = -1, max(5, FRIEND_ADD_S - (now() - v["made"]))
+    try:
+        if MAC:
+            got = run(["osascript", "-e", "on run a", "-e", "activate", "-e",
+                       "set r to choose from list (items 5 thru -1 of a) with title (item 1 of a) with prompt (item 2 of a) "
+                       "OK button name (item 4 of a) cancel button name (item 3 of a)", "-e",
+                       'if r is false then return ""', "-e", "return item 1 of r", "-e", "end run", title, text, none, yes] + v["rows"])
+        elif WINDOWS:
+            import ctypes
+            # no list there without a toolkit: yes or no, about the pictures this computer worked out
+            ask = ("它显示的是这些图案吗？" if v["zh"] else "Does it show exactly these pictures?") + "\n\n" + v["rows"][v["at"]]
+            first = text.split("\n")[0]
+            got = v["rows"][v["at"]] if ctypes.windll.user32.MessageBoxW(None, first + "\n" + ask, title, 0x4 | 0x100 | 0x20 | 0x40000) == 6 else ""
+        else:
+            got = run(["zenity", "--list", "--title", title, "--text", text, "--column", " ", "--hide-header",
+                       "--ok-label", yes, "--cancel-label", none] + v["rows"])
+        n = v["rows"].index(got) if got in v["rows"] else -1
+    except Exception as e:              # noqa: BLE001 — no screen after all: the terminal is left
+        log("friends: %s" % log_why(e))
+        with FRIEND_ADD:
+            v["terminal"] = True
+        return
+    friend_pick(v, n)
 
 
 # A quiet schedule (owner, 2026-12-19: a check every 15 minutes that should "only print out the result if
@@ -7062,6 +7472,7 @@ class Home:
         self.next_try = 0.0
         self.prev_owners = [x for x in conf.get("prev_owners") or [] if isinstance(x, str)]
         self.approver_at = 0.0
+        self.friend_threads: dict = {}  # person id -> the thread that fetches their friends' messages
 
     def check(self, header: str) -> str:
         """Returns ok, old, replaced or wrong (see who)."""
@@ -7347,6 +7758,10 @@ class Home:
                 log("home base: %s" % log_why(e))
         t = now()
         for p in people_all():
+            th = self.friend_threads.get(p.id)
+            if not th or not th.is_alive():
+                with as_person(p):
+                    self.friend_threads[p.id] = spawn(FriendsKeeper(p).run)
             with as_person(p):
                 try:
                     items = load_schedules()
@@ -7580,7 +7995,13 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range"]
+                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range",
+                         "ask-files"]
+                try:
+                    friend_lib()
+                    feats += ["friends"]
+                except Fail:
+                    pass                # without `cryptography` the devices keep their messages themselves
                 if opencode_here():
                     feats += ["opencode", "opencode-model"]
                 if browser_here():
@@ -7628,6 +8049,8 @@ def make_handler(home: Home):
                 return self.schedules(method, p[1:])
             if p == ["prefs"]:
                 return self.prefs_route(method)
+            if p[:1] == ["friends"]:
+                return self.friends(method, p[1:], q)
             if p[:1] == ["push"]:
                 return self.push(method, p[1:])
             if p[:1] == ["browser"]:
@@ -7799,6 +8222,75 @@ def make_handler(home: Home):
             self.wfile.write(data)
             return None
 
+        def friends(self, method: str, p: list, q: dict) -> None:
+            """This person's messages with friends, older ones than the host keeps (see FriendsKeeper)."""
+            if p == [] and method == "GET":
+                v = friends_state()
+                has = friend_secrets()
+                return self.send(200, dict({k: v.get(k) for k in ("me", "friends", "removed", "cursor")},
+                                           key=friend_pub(bytes.fromhex(has[-1])) if has else None))
+            if p == ["key"] and method == "PUT":
+                v = friend_key_put(self.body())
+                return self.send(409 if v.get("other") else 200, v)
+            if p == ["screen"] or len(p) == 2 and p[0] == "screen":
+                return self.friends_screen(method, p[1:])
+            if p == ["devices"] and method == "POST":
+                return self.send(201, friend_add(self.body()))
+            if len(p) == 2 and p[0] == "devices" and method == "GET":
+                try:
+                    wait = float((q.get("wait") or ["0"])[0])
+                except ValueError:
+                    wait = 0.0
+                return self.send(200, friend_add_get(p[1], (q.get("state") or [""])[0], wait if wait == wait else 0.0))
+            if len(p) == 3 and p[0] == "devices" and p[2] in ("show", "refuse") and method == "POST":
+                b = self.body()
+                if p[2] == "show":
+                    return self.send(200, friend_add_show(p[1], b))
+                with FRIEND_ADD:
+                    v = friend_adding(p[1])
+                    if v["state"] != "given":
+                        v["state"] = "refused"
+                        friend_close(v)
+                    FRIEND_ADD.notify_all()
+                return self.send(200, {"state": v["state"]})
+            if len(p) == 2 and FRIEND_ID.match(p[0]) and p[1] == "messages" and method == "GET":
+                try:
+                    before, n = float((q.get("before") or ["9e15"])[0]), int((q.get("n") or ["40"])[0])
+                except ValueError:
+                    raise Fail("before and n are numbers")
+                return self.send(200, friends_page(p[0], before, max(1, min(n, 200))))
+            if len(p) == 3 and p[0] == "files" and FRIEND_MSG.match(p[1]) and re.fullmatch(r"[0-9]{1,3}", p[2]) and method == "GET":
+                try:
+                    data = pread_bytes(me().friends / "files" / ("%s.%d" % (p[1], int(p[2]))))
+                except OSError:
+                    return self.send(404, {"error": "this file isn't here"})
+                self.send_response(200)
+                self.cors()
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", "attachment")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+            return self.send(404, {"error": "not found"})
+
+        def friends_screen(self, method: str, p: list) -> None:
+            """`local-ai-assist home device`, on this computer: new devices waiting for someone here to pick
+            their pictures. Never from elsewhere: the home base's code alone must not be enough."""
+            b = self.body() if method == "POST" else {}
+            if self.headers.get("X-Forwarded-For") or self.client_address[0] not in ("127.0.0.1", "::1") or not me().owner:
+                return self.send(403, {"error": "only at the home base's own computer"})
+            open_ = [v for v in list(_FRIEND_ADDS.values()) if v["state"] == "shown" and now() - v["made"] < FRIEND_ADD_S]
+            if p == [] and method == "GET":
+                return self.send(200, {"waiting": [dict(id=v["id"], rows=v["rows"], text=friend_words(v)[1]) for v in open_]})
+            v = next((v for v in open_ if p == [v["id"]]), None)
+            if not v or method != "POST":
+                return self.send(404, {"error": "no such device is waiting"})
+            n = b.get("pick")
+            return self.send(200, {"added": friend_pick(v, n if isinstance(n, int) and not isinstance(n, bool) else -1)})
+
         def everything(self, method: str, p: list, q: dict) -> None:
             """The owner's side of Everything: requests from the chat page, and other agents' access."""
             if p == [] and method == "GET":
@@ -7823,7 +8315,7 @@ def make_handler(home: Home):
                 b = self.body()
                 tools = b.get("tools")
                 a = asks().start(str(b.get("message") or ""), str(b.get("chat") or ""),
-                                 tools if isinstance(tools, bool) else None,
+                                 tools if isinstance(tools, bool) else None, files=b.get("files"),
                                  health_context=b.get("health_context"))
                 c, since = chat_get(EVERYTHING_ID), b.get("since")
                 if c and isinstance(since, (int, float)) and not isinstance(since, bool):
@@ -9030,6 +9522,26 @@ def main(argv: list) -> int:
             print("%s" % ("Shared with %d %s; everyone's files are sealed." % (len(ps), "person" if len(ps) == 1 else "people")
                           if ps else "Only you use this home base. `home invite NAME` lets someone else join."))
             return 0
+        if sub == "device":
+            conf = read_json(HB_CONF, None)
+            if not conf:
+                raise Fail("this computer is not a home base")
+            _, key = credentials()
+            url = "http://127.0.0.1:%d/api/friends/screen" % conf["port"]
+            st, v = http("GET", url, home_token(key), timeout=10)
+            if st != 200:
+                raise Fail("the home base answered %d: %s" % (st, err_text(v)))
+            if not v["waiting"]:
+                print("No new device is waiting. Start on the new device, then run this again.")
+                return 0
+            for w in v["waiting"]:
+                print("%s\n" % w["text"])
+                for i, r in enumerate(w["rows"]):
+                    print("  %d   %s" % (i + 1, r))
+                got = input("\n1, 2 or 3 (Enter: none of these): ").strip()
+                st, r = http("POST", url + "/" + w["id"], home_token(key), {"pick": int(got) - 1 if got in ("1", "2", "3") else -1}, timeout=20)
+                print("Added." if st == 200 and r.get("added") else "Not added.")
+            return 0
         if sub == "invite":
             if len(rest) < 2:
                 raise Fail("usage: home invite NAME")
@@ -9064,7 +9576,7 @@ def main(argv: list) -> int:
             print("Home base on 127.0.0.1:%d: %s. Data in %s." % (conf["port"], "running" if up else "NOT running",
                                                                   HOME))
             return 0
-        raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID")
+        raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID | device")
     if cmd == "account":
         if rest[:1] == ["off"] and len(rest) == 1:
             print("Off: this account's OpenCode and browser are no longer on the home base." if account_off()
@@ -9221,7 +9733,7 @@ for line in sys.stdin:
 
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.local_ai and the real home base server on a spare port."""
-    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, STATE, HB_CONF, HB_KEY, LOGS
+    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, FRIENDS, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
     global OC_SERVICE
     tmp = Path(tempfile.mkdtemp(prefix="local-ai-assist-test-"))
@@ -9232,6 +9744,7 @@ def selftest() -> int:
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
     SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
     HEALTH_FILE = tmp / "health" / "snapshots.json"
+    FRIENDS = tmp / "friends"
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
     BROWSER_DIR = tmp / "browser"
@@ -11739,6 +12252,206 @@ def selftest() -> int:
             if c["id"] not in before_chats:
                 http("DELETE", hb + "/api/chats/" + c["id"], H)
 
+        # --- messages between friends: fetched from the host, kept here for good, told to the devices
+        fr = {"seq": 0, "rev": 1, "epoch": "e1", "msgs": [], "files": {}, "friends": [], "removed": [], "keys": set(), "down": False}
+
+        class FakeFriends(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = urllib.parse.urlsplit(self.path)
+                q = dict(urllib.parse.parse_qsl(u.query))
+                fr["keys"].add(self.headers.get("Authorization"))
+                path = u.path[len("/v1/friends"):]
+                code, data = 200, None
+                if fr["down"]:
+                    code, data = 502, b"{}"
+                elif path.startswith("/files/"):
+                    data = fr["files"].get(path[7:])
+                    code, data = (200, data) if data else (404, b'{"error": {"message": "gone"}}')
+                elif path == "/messages":
+                    out = [m for m in fr["msgs"] if m["seq"] > int(q["after"])]
+                    data = json.dumps({"messages": out, "cursor": max([m["seq"] for m in out] + [int(q["after"])]),
+                                       "rev": fr["rev"], "epoch": fr["epoch"], "more": False}).encode()
+                else:
+                    data = json.dumps({"me": {"id": "f_" + "0" * 16, "name": "Me"}, "friends": fr["friends"], "rev": fr["rev"],
+                                       "removed": fr["removed"], "epoch": fr["epoch"], "cursor": fr["seq"], "adding": fr.get("adding") or []}).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        def says(who, text, at, n, **more):
+            fr["seq"] += 1
+            fr["msgs"].append(dict({"id": "m_%032x" % n, "seq": fr["seq"], "peer": who, "from": "them", "at": at, "bond": "0" * 16,
+                                    "box": base64.b64encode(text.encode()).decode(), "files": []}, **more))
+
+        def words(m):
+            return base64.b64decode(m["box"]).decode()
+        fsrv = ThreadingHTTPServer(("127.0.0.1", 0), FakeFriends)
+        threading.Thread(target=fsrv.serve_forever, daemon=True).start()
+        PAL, OLDPAL, DAY = "f_" + "a" * 16, "f_" + "b" * 16, 86400 * 1000
+        T0, told = 1_797_000_000_000, []
+        FPNG = b"\x89PNG\r\n\x1a\n" + b"salad" * 9
+        keep_push, keep_base = (push_list, push_to), os.environ["LOCAL_AI_BASE"]
+        globals().update(push_list=lambda: [{"lang": "en"}, {"lang": "zh"}], push_to=lambda subs, build: told.extend(build(s) for s in subs))
+        os.environ["LOCAL_AI_BASE"] = "http://127.0.0.1:%d" % fsrv.server_address[1]
+        try:
+            try:
+                has_lib = bool(friend_lib())
+            except Fail:
+                has_lib = False
+            ok(("friends" in http("GET", hb + "/api/info", H)[1]["features"]) == has_lib
+               and http("GET", hb + "/api/friends", H)[1]["friends"] is None,
+               "friends: the devices are told it can (without the cryptography package they keep their messages themselves); nothing yet")
+            keeper = FriendsKeeper(OWNER)
+            BONDS = [{"role": "maker", "mine": "0" * 64, "pub": "1" * 64, "name": "Pal", "mac": "2" * 64, "keep": "x"}]
+            fr["friends"] = [{"id": PAL, "name": "Pal", "since": T0, "read": 0, "unread": 1, "bonds": BONDS}]
+            for i in range(50):
+                says(PAL, "old %d" % i, T0 - 60 * DAY + i * DAY, i)
+            says(PAL, "our lunch heron", T0 + 5, 100, files=[37, 30, 30])
+            fr["files"] = {"m_%032x/0" % 100: FPNG, "m_%032x/1" % 100: b"hi"}
+            ok(keeper.once(0, 0) == 0.0 and len(told) == 2 and told[0]["title"].endswith(" Pal") and "heron" not in json.dumps(told)
+               and told[0]["url"].endswith("#with=" + PAL), "friends: the devices are told who wrote, not what")
+            ok(keeper.once(0, 0) == 1.0 and len(told) == 2, "friends: once")
+            v = http("GET", hb + "/api/friends/%s/messages?n=5" % PAL, H)[1]
+            ok([words(m) for m in v["messages"]] == ["old 46", "old 47", "old 48", "old 49", "our lunch heron"] and v["more"]
+               and v["messages"][-1]["bond"] == "0" * 16 and v["messages"][-1]["files"] == [37, 30, 30] and v["messages"][-1]["lost"] == [2],
+               "friends: the newest ones, locked as they came; a file the host no longer had is marked")
+            seen_, before = [], 9e15
+            while True:
+                v = http("GET", hb + "/api/friends/%s/messages?n=20&before=%d" % (PAL, before), H)[1]
+                seen_ = [words(m) for m in v["messages"]] + seen_
+                if not v["more"]:
+                    break
+                before = v["messages"][0]["at"]
+            ok(seen_ == ["old %d" % i for i in range(50)] + ["our lunch heron"] and len(list((FRIENDS / PAL).glob("*.json"))) >= 2,
+               "friends: page by page to the first one, over several months")
+            st, data = http("GET", hb + "/api/friends/files/m_%032x/0" % 100, H, raw=True)
+            ok(st == 200 and data == FPNG and http("GET", hb + "/api/friends/files/m_%032x/1" % 100, H, raw=True)[1] == b"hi"
+               and http("GET", hb + "/api/friends/files/m_%032x/2" % 100, H)[0] == 404
+               and http("GET", hb + "/api/friends/files/..%2Fstate.json/0", H)[0] == 404, "friends: its files")
+            ok(http("GET", hb + "/api/friends", H)[1]["friends"] == [{"id": PAL, "name": "Pal", "since": T0, "read": 0, "bonds": BONDS}],
+               "friends: the list, for when the host can't be reached")
+            fr["friends"][0]["read"], fr["rev"] = T0 + 10, 2
+            says(PAL, "seen already", T0 + 9, 101)
+            keeper.once(0, 0)
+            ok(len(told) == 2, "friends: no notification for what a device has shown already")
+            says(PAL, "while the host is away", T0 + 20, 102)
+            fr["down"] = True
+            ok(keeper.once(0, 0) == 20, "friends: a host that's away is asked again later")
+            fr["down"] = False
+            keeper.once(0, 0)
+            ok(len(told) == 4 and http("GET", hb + "/api/friends/%s/messages?n=1" % PAL, H)[1]["messages"][0]["box"] == base64.b64encode(b"while the host is away").decode(),
+               "friends: then it comes")
+            fr["seq"] += 1
+            fr["msgs"].append({"id": "m_%032x" % 100, "seq": fr["seq"], "peer": PAL, "from": "them", "at": T0 + 5, "gone": True})
+            keeper.once(0, 0)
+            ok(all(words(m) != "our lunch heron" for m in http("GET", hb + "/api/friends/%s/messages" % PAL, H)[1]["messages"])
+               and http("GET", hb + "/api/friends/files/m_%032x/0" % 100, H)[0] == 404, "friends: one deleted on a device goes here too")
+            fr.update(epoch="e2", seq=0, msgs=[], rev=9)
+            says(PAL, "a new host file", T0 + 30, 103)
+            keeper.once(0, 0)
+            keeper.once(0, 0)
+            v = http("GET", hb + "/api/friends/%s/messages?n=200" % PAL, H)[1]["messages"]
+            ok(words(v[-1]) == "a new host file" and len(v) == 53, "friends: a new file on the host starts over, and nothing here is lost")
+            fr["friends"].append({"id": OLDPAL, "name": "Old Pal", "since": T0, "read": 0})
+            says(OLDPAL, "bye magpie", T0 + 40, 104)
+            keeper.once(0, 0)
+            fr.update(friends=fr["friends"][:1], removed=[{"id": OLDPAL, "at": T0 + 50}], rev=10)
+            keeper.once(0, 0)
+            ok(http("GET", hb + "/api/friends/%s/messages" % OLDPAL, H)[1]["messages"] == []
+               and http("GET", hb + "/api/friends/%s/messages" % PAL, H)[1]["messages"], "friends: someone removed goes, with their messages")
+            fr.update(friends=[], removed=[], rev=11)
+            keeper.once(0, 0)
+            ok(http("GET", hb + "/api/friends/%s/messages" % PAL, H)[1]["messages"], "friends: an empty list alone deletes nothing")
+            # --- the copy of the secret that opens them, and a new device that asks for it here
+            says(PAL, "one more", T0 + 60, 105)
+            fr.update(friends=[{"id": PAL, "name": "Pal", "since": T0, "read": T0 + 99}], rev=12, adding=[{"id": "a_1", "label": "iPad · Safari", "state": "asked"}])
+            told.clear()
+            keeper.once(0, 0)
+            says(PAL, "and one more", T0 + 61, 106)
+            keeper.once(0, 0)
+            ok(len(told) == 2 and told[0]["title"] == "New Device" and "iPad · Safari" in told[0]["body"] and "新设备" in told[1]["title"],
+               "friends: the devices hear once that a new one asks to join them")
+            if has_lib:
+                S1, S2, S3 = "11" * 32, "22" * 32, "33" * 32
+                F = hb + "/api/friends"
+                ok(http("GET", F, H)[1]["key"] is None and http("POST", F + "/devices", H, {"commit": "0" * 64})[0] == 400, "friends key: none yet, so none to give")
+                ok(http("PUT", F + "/key", H, {"secrets": ["zz"]})[0] == 400 and http("PUT", F + "/key", H, {"secrets": []})[0] == 400, "friends key: it looks like one")
+                ok(http("PUT", F + "/key", H, {"secrets": [S1]})[0] == 200 and http("GET", F, H)[1]["key"] == friend_pub(bytes.fromhex(S1))
+                   and S1 not in json.dumps(http("GET", F, H)[1]), "friends key: a device leaves a copy; only its public half is ever shown")
+                ok(http("PUT", F + "/key", H, {"secrets": [S2]})[0] == 409 and friend_secrets() == [S1], "friends key: whoever only has this home base's code can't put another in its place")
+                ok(http("PUT", F + "/key", H, {"secrets": [S1, S2]})[0] == 200 and friend_secrets() == [S1, S2], "friends key: someone who has it can")
+                npriv, nn = os.urandom(32), "ab" * 16
+                npub = friend_pub(npriv)
+
+                def new_device(commit="", **show):
+                    st, a = http("POST", F + "/devices", H, {"commit": commit or friend_sha("commit", npub, nn), "label": 'My "new"\\ \u202ephone', "lang": "en"})
+                    if st != 201:
+                        return st, a, {}
+                    ans = http("GET", F + "/devices/%s?state=asked&wait=5" % a["id"], H)[1]
+                    return http("POST", F + "/devices/%s/show" % a["id"], H, dict({"pub": npub, "nonce": nn}, **show)) + (dict(ans, id=a["id"]),)
+                st, v, a = new_device()
+                ok(st == 200 and v["terminal"] and a["state"] == "answered", "friends key: a new device is answered; without a screen the terminal asks")
+                ok(http("GET", F + "/screen", H, headers={"X-Forwarded-For": "100.64.0.9"})[0] == 403
+                   and http("POST", F + "/screen/" + a["id"], H, {"pick": 0}, headers={"X-Forwarded-For": "100.64.0.9"})[0] == 403, "friends key: the question is only answered at this computer")
+                w = http("GET", F + "/screen", H)[1]["waiting"]
+                want = [FRIEND_PICS[x % 64] for x in hashlib.sha256(("pictures\n" + friend_sha("add", npub, nn, a["answer"]["pub"], a["answer"]["nonce"])).encode()).digest()[:3]]
+                ok(len(w) == 1 and len(w[0]["rows"]) == 3 == len(set(w[0]["rows"])) and w[0]["rows"].count(" ".join(want)) == 1 and "at" not in w[0]
+                   and "My \"new\"" in w[0]["text"], "friends key: three rows, one of them what the device shows, and nobody is told which")
+                ok(http("POST", F + "/screen/" + a["id"], H, {"pick": w[0]["rows"].index(" ".join(want))})[1] == {"added": True}, "friends key: the right pictures")
+                sent = base64.b64decode(http("GET", F + "/devices/%s?state=shown" % a["id"], H)[1]["box"])
+                lib = friend_lib()
+                dh = lib["X25519PrivateKey"].from_private_bytes(npriv).exchange(lib["X25519PublicKey"].from_public_bytes(bytes.fromhex(a["answer"]["pub"])))
+                fkey = friend_hk(dh, "give\n" + friend_sha("add", npub, nn, a["answer"]["pub"], a["answer"]["nonce"]))
+                ok(json.loads(lib["AESGCM"](fkey).decrypt(sent[:12], sent[12:], None)) == {"secrets": [S1, S2]}, "friends key: the device can open what it gets")
+                st, v, a = new_device()
+                w = http("GET", F + "/screen", H)[1]["waiting"][0]
+                ok(http("POST", F + "/screen/" + a["id"], H, {"pick": (w["rows"].index(next(r for r in w["rows"] if r == " ".join(FRIEND_PICS[x % 64] for x in hashlib.sha256(
+                    ("pictures\n" + friend_sha("add", npub, nn, a["answer"]["pub"], a["answer"]["nonce"])).encode()).digest()[:3]))) + 1) % 3})[1] == {"added": False}
+                   and "box" not in http("GET", F + "/devices/" + a["id"], H)[1], "friends key: other pictures, no secret")
+                ok(new_device(nonce="cd" * 16)[0] == 400 and http("GET", F + "/screen", H)[1]["waiting"] == [], "friends key: a key that isn't what the device said first: no question at all")
+                seen_ask, keep_screen, keep_popen = [], has_screen, subprocess.Popen
+
+                class Dialog:
+                    def __init__(self, args, **kw):
+                        seen_ask.append(args)
+                        self.args = args
+
+                    def communicate(self, timeout=None):
+                        v = next(v for v in _FRIEND_ADDS.values() if v["state"] == "shown")
+                        return ((v["rows"][v["at"]] + "\n").encode(), None)
+
+                    def kill(self):
+                        seen_ask.append("closed")
+                globals().update(has_screen=lambda: True)
+                subprocess.Popen = Dialog
+                try:
+                    st, v, a = new_device()
+                    got = http("GET", F + "/devices/%s?state=shown&wait=10" % a["id"], H)[1]
+                    ok(got["state"] == "given" and not v["terminal"] and (not MAC or seen_ask[0][0] == "osascript" and 'My "new"\\' in seen_ask[0][-6]
+                       and seen_ask[0][-3:] == list(_FRIEND_ADDS[a["id"]]["rows"])), "friends key: on a computer with a screen the question is there, and what the device calls itself is only text")
+                finally:
+                    subprocess.Popen = keep_popen
+                    globals().update(has_screen=keep_screen)
+                sts = [new_device()[0] for _ in range(FRIEND_ADDS_HOUR)]
+                ok(sts[-1] == 400 and len(http("GET", F + "/screen", H)[1]["waiting"]) == 1, "friends key: nobody is asked all the time, and only about one device at once")
+                _FRIEND_ADDED.clear()
+                # the reference in testkit/friends/seal.py
+                va, vb = bytes(range(32)), bytes(range(100, 132))
+                ok(friend_pub(va) == "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f" and friend_sha("commit", friend_pub(va), "11" * 16) ==
+                   "195eceb1e7c72f6162db9142981e8605784f77c96724ca37f735d12709883851" and friend_sha("add", friend_pub(va), "11" * 16, friend_pub(vb), "22" * 16) ==
+                   "22075dc5581667613fd31ae80d535d011b3d6b329d46dcb4fc95a1120d87607b" and friend_hk(b"mtf_AbCdEfGhIjKlMnOpQrStUvWxYz012345", "look").hex() ==
+                   "8e5ec3784ead1177bed3d65b7000b9dca29f227a46e616d5f1a1d2764be55308", "friends key: the same numbers as the page and the app get")
+            ok(http("GET", hb + "/api/friends", "")[0] == 401 and fr["keys"] == {"Bearer " + KEY}, "friends: only with the person's key")
+            st, v = http("POST", hb + "/api/everything/asks", H, {"message": "log it", "files": [{"path": "../x", "content": ""}]})
+            ok(st == 400 and "path" in v["error"], "everything: files from the page are checked")
+        finally:
+            globals().update(push_list=keep_push[0], push_to=keep_push[1])
+            os.environ["LOCAL_AI_BASE"] = keep_base
+
         # --- sharing: someone the owner invited has their own things, sealed with their own key
         try:
             seal_lib()
@@ -11838,6 +12551,27 @@ def selftest() -> int:
                "sharing: her chats are hers")
             ok(not everywhere(b"otters") and not everywhere(b"badger") and (GR.chats / "robinchat01.json").exists()
                and read_bytes(GR.chats / "robinchat01.json").startswith(SEAL_MAGIC), "sharing: her files are sealed")
+            ok(not everywhere(base64.b64encode(b"a new host file")) and not everywhere(b"11" * 32) and all(read_bytes(f).startswith(SEAL_MAGIC) for f in FRIENDS.rglob("*.json"))
+               and http("GET", hb + "/api/friends/%s/messages?n=1" % PAL, H)[1]["messages"][0]["box"] == base64.b64encode(b"and one more").decode(),
+               "sharing: the owner's messages with friends are sealed, and still open")
+            os.environ["LOCAL_AI_BASE"] = "http://127.0.0.1:%d" % fsrv.server_address[1]
+            try:
+                fr.update(epoch="e3", seq=0, msgs=[], files={"m_%032x/0" % 200: FPNG}, friends=[{"id": PAL, "name": "Pal", "since": T0, "read": 0}])
+                fr["keys"].clear()
+                says(PAL, "for robin: puffin", T0, 200, files=[37])
+                with as_person(GR):
+                    FriendsKeeper(GR).once(0, 0)
+            finally:
+                os.environ["LOCAL_AI_BASE"] = keep_base
+            ok(words(http("GET", hb + "/api/friends/%s/messages" % PAL, G)[1]["messages"][0]) == "for robin: puffin"
+               and all(words(m) != "for robin: puffin" for m in http("GET", hb + "/api/friends/%s/messages" % PAL, H)[1]["messages"])
+               and http("GET", hb + "/api/friends/files/m_%032x/0" % 200, G, raw=True)[1] == FPNG
+               and http("GET", hb + "/api/friends/files/m_%032x/0" % 200, H)[0] == 404
+               and fr["keys"] == {"Bearer " + GK} and not everywhere(base64.b64encode(b"for robin: puffin")) and not everywhere(FPNG),
+               "sharing: her messages are fetched with her key, are hers, and are sealed")
+            ok(http("GET", hb + "/api/friends", G)[1]["key"] is None and http("PUT", hb + "/api/friends/key", G, {"secrets": ["44" * 32]})[0] == 200
+               and friend_secrets()[-1] == "22" * 32 and not everywhere(b"44" * 32) and http("GET", hb + "/api/friends/screen", G)[0] == 403,
+               "sharing: her secret is hers, and sealed; only the owner's terminal answers for this computer")
             with as_person(GR), Locked(GR.profile):
                 history_add("garden", "Garden", ["- weasel moved to bed 4"], "2026-12-18 10:00:00")
             hf = list((GR.mem / "history").glob("*.md"))
