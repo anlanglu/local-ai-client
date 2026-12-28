@@ -3164,7 +3164,7 @@ def push_to(subs: list, build) -> dict:
     return {"sent": sent, "gone": len(gone), "codes": codes}
 
 
-def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
+def push_schedule_done(s: dict, status: str, error: str, chat_id: str, message_id: str = "") -> None:
     subs = push_list()
     if not subs:
         return
@@ -3175,8 +3175,11 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str) -> None:
             body = "已完成，点开查看结果。" if zh else "Done. Tap to read the result."
         else:
             body = ("失败：" if zh else "Failed: ") + (error or "?")[:160]
+        # The chat can have newer messages by the time its notification is tapped. Name the
+        # result itself, so the page can reveal it instead of merely opening at the newest end.
+        url = "/chat.html#chat=" + chat_id + ("&msg=" + message_id if message_id else "")
         return {"title": ("⏰ " + s["name"])[:80], "body": body, "tag": "sched-" + s["id"],
-                "url": "/chat.html#chat=" + chat_id}
+                "url": url}
     try:
         push_to(subs, build)
     except Exception as e:                  # a notification must never break the run
@@ -3966,9 +3969,9 @@ def run_schedule(sid: str) -> dict:
             log("schedule %s failed again (told already): %s" % (sid, error))
         elif home:
             s = next((x for x in load_schedules() if x["id"] == sid), s)     # its chat may have changed meanwhile
-            cid = save_result_chat(s, r, status, error, model, started, ended)
+            cid, mid = save_result_chat(s, r, status, error, model, started, ended)
             posted = True
-            push_schedule_done(s, status, error, cid)
+            push_schedule_done(s, status, error, cid, mid)
         else:
             posted = True
             notify("Local AI: %s" % s["name"], "Ready: " + str(out_dir / "result.md") if status == "done"
@@ -4019,9 +4022,9 @@ def fmt_dur(s: float) -> str:
 SCHED_IDS_MAX = 400
 
 
-def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> str:
+def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, started: float, ended: float) -> tuple:
     """A finished scheduled task goes into the chat the schedule names, or else becomes a new chat,
-    on the home base, so every device sees it. Returns the chat's id."""
+    on the home base, so every device sees it. Returns (chat id, result message id)."""
     ms = lambda t: int(t * 1000)
     reply = {"id": uuid.uuid4().hex, "role": "assistant", "content": r["answer"], "reasoning": "",
              "status": "done" if status == "done" else "error", "kind": r["kind"], "model": model,
@@ -4045,7 +4048,7 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
                 cur["updated"] = max(ms(ended), (cur.get("updated") or 0) + 1)
                 cur["active"] = cur["updated"]
                 pwrite(chat_path(cid), json.dumps(cur, ensure_ascii=False))
-                return cid
+                return cid, reply["id"]
         # that chat was deleted: this run and later ones get a chat of their own again
         log("schedule %s: its chat is gone; the result is a new chat" % s["id"])
         update_schedule(s["id"], chat="")
@@ -4055,7 +4058,7 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
             "scheduled": {"id": s["id"], "name": s["name"], "when": s["when"]},
             "messages": [ask, reply]}
     chat_put(conv["id"], conv)
-    return conv["id"]
+    return conv["id"], reply["id"]
 
 
 # ---------------------------------------------------------------------- chats (home base)
@@ -11126,6 +11129,7 @@ def selftest() -> int:
         ok(len(wc["messages"]) == 6 and wc["messages"][-1]["content"].startswith("NVDA crossed 185")
            and wc["messages"][-2].get("sched") and len(pushed) == 1,
            "quiet: a run that did something is posted to the chat and notifies, as usual")
+        ok(pushed[-1][-1] == wc["messages"][-1]["id"], "quiet: its notification names the posted result message")
         ok(sq["last_status"] == "done" and sq["quiet_runs"] == 0 and sq["last_report"] > 0 and sq["quiet_task"] == ""
            and sq["last_check"]["posted"]
            and "/tasks/v1/agent/tasks/agent_quiet003" in seen["deleted"]
@@ -12290,10 +12294,13 @@ def selftest() -> int:
                     break
                 time.sleep(0.05)
             msg = next(open_push(x["data"]) for x in got[n:] if x["path"] == "/push/ok")
-            cid = msg["url"].split("#chat=")[-1]
+            cid = msg["url"].split("#chat=")[-1].split("&")[0]
+            mid = msg["url"].split("&msg=", 1)[-1] if "&msg=" in msg["url"] else ""
             ok(msg["title"] == "⏰ Morning brief" and msg["body"].startswith("Done") and msg["tag"] == "sched-" + s2["id"],
                "a finished schedule notifies: its name, that it is done")
-            ok(http("GET", hb + "/api/chats/" + cid, H)[0] == 200, "the notification opens the result's chat")
+            st, result_chat = http("GET", hb + "/api/chats/" + cid, H)
+            ok(st == 200 and any(m.get("id") == mid for m in result_chat.get("messages") or []),
+               "the notification opens the result's chat and names its exact message")
             ok("the answer" not in json.dumps(msg), "the result itself is not in the notification")
             ok([d["label"] for d in http("GET", hb + "/api/push", H)[1]["devices"]] == ["iPhone"],
                "a device whose browser dropped it (410) is forgotten")
