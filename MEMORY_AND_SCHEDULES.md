@@ -112,14 +112,29 @@ runs when it wakes), and macOS shows a notification when the result is ready. A 
 can notify your phone and other devices instead (see "Notifications when a schedule
 finishes" below).
 
-### Apple Health snapshots from a phone
+### Apple Health from a phone
 
-The iOS app can upload one Apple Health snapshot per day at midnight. It reads the previous
-calendar day's steps, active energy, eaten energy, newest weight and recent workouts, then
-sends them to the home base with `POST /api/health/snapshots`. No paid Apple Developer team
-or APNs push is needed for this daily upload. The app also uploads a current-day snapshot when
-it opens and before an Everything request; **Upload Health Data Now** in Settings → Health →
-Where It Goes runs the same path manually.
+The iOS app sends each day's Apple Health numbers (steps, energy, exercise, sleep, heart, weight,
+food, workouts) to the home base with `POST /api/health/snapshots`: the finished day after midnight,
+today's when the app opens, when Apple Health has something new, and before an Everything request, and
+once a day the last month at once (`{"snapshots": [...]}`), for what arrived in Health late. **Upload
+Health Data Now** in Settings → Health → Where It Goes does it by hand. A day's other numbers are under
+`more`, by name (`sleep_h`, `resting_bpm`, `protein_g`...).
+
+**Logging to Apple Health.** With Tools on, the agent in a chat about health has tools to log meals, water
+and weights, to correct them and to take them out (the host's `local_ai_health.py`). Only the iPhone can
+write to Apple Health, so what it logs is kept here (`health/log.json`) and the iPhone is woken to fetch
+and write it; without a push it does so the next time it is opened. That works for chats in the app and on
+the chat page, requests through Everything and schedules alike. For the devices:
+
+    GET  /api/health/log?since=<rev>   {rev, write, entries: [{date, name, time, what, values, kg, at, gone, state, why, rev}]}
+    POST /api/health/log               {ops: [{op: "log" | "remove", date, name, ..., at}], chat, msg}
+    POST /api/health/log/done          {id, label, can, items: [{date, name, at, state: "done" | "held" | "failed", why}]}
+    POST /api/health/agent             {title, health, text} -> {health: what an agent task gets, or null}
+
+An entry is known by its day and name, and `at` (milliseconds) says which of two is the later, so sending
+the same thing twice changes nothing. `write` says whether an iPhone has said it may write (`can`); when
+none has, the agent is told it can only read.
 
 The home base keeps about a month of snapshots for each person, one a day, and gives the newest
 to the chosen schedules and health-related chat/Everything requests as labelled context; the
@@ -134,8 +149,7 @@ chosen); the list says what it comes to in `health_on`.
 It is a stored snapshot, not a live HealthKit reading. A current-day upload is partial until the
 next daily upload; its upload time and that fact are included in the context. If the phone is offline
 or iOS defers background work, the app catches up on its next launch or foreground; until then the
-schedule or request uses the newest snapshot it already has. A home-base-initiated refresh while the
-app is closed therefore still waits for that next app opening without APNs.
+schedule or request uses the newest snapshot it already has.
 HealthKit unavailable, unauthorized and error states are uploaded explicitly rather than
 being presented as a day of zero measurements.
 

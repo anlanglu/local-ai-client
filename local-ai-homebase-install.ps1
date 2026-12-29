@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-29-0100"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-29-1000"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -525,6 +525,7 @@ GZIP_MIN = 2000            # answers longer than this are compressed for clients
 SCHEDULES = HOME / "schedules.json"
 RESULTS = HOME / "schedules" / "results"
 HEALTH_FILE = HOME / "health" / "snapshots.json"
+HEALTH_LOG = HOME / "health" / "log.json"
 FRIENDS = HOME / "friends"         # messages between friends, kept for good (the host only passes them on)
 STATE = HOME / "client-state.json"
 HB_CONF = HOME / "homebase.json"
@@ -808,6 +809,7 @@ class Person:
     schedules = property(lambda self: self._at(SCHEDULES, "schedules.json"))
     results = property(lambda self: self._at(RESULTS, "schedules/results"))
     health = property(lambda self: self._at(HEALTH_FILE, "health/snapshots.json"))
+    health_log = property(lambda self: self._at(HEALTH_LOG, "health/log.json"))
     friends = property(lambda self: self._at(FRIENDS, "friends"))
     asks = property(lambda self: self._at(ASKS, "everything/asks.json"))
     push = property(lambda self: self._at(PUSH_SUBS, "push.json"))
@@ -1058,6 +1060,8 @@ def seal_all(p: Person) -> int:
             n += reseal(p.schedules)
         with Locked(p.health):
             n += reseal(p.health)
+        with Locked(p.health_log):
+            n += reseal(p.health_log)
         with Locked(p.push):
             n += reseal(p.push)
         with Locked(p.friends / "friends"):
@@ -2983,6 +2987,8 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
         body["effort"] = s["effort"]
     if system:
         body["system"] = system
+    if s.get("health_tools"):
+        body["health"] = health_for_agent()
     inherit, files = carried_files(base, key, s, keep_task)
     if inherit:
         body["inherit"] = inherit
@@ -3017,7 +3023,7 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
                 "tools": [{"tool": t.get("tool"), "input": t.get("input"), "status": t.get("status")}
                           for t in res.get("tools") or []],
                 "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
-                "kind": "agent", "task_id": tid, "steps": res.get("steps") or 0}
+                "kind": "agent", "task_id": tid, "steps": res.get("steps") or 0, "health": res.get("health")}
     finally:
         # keep a finished task on a home base so the chat page can still show its files
         # (the host deletes it after 48 hours); otherwise clean up now
@@ -3346,17 +3352,28 @@ def apns_post(env: str, device: str, headers: dict, body: str) -> tuple:
 
 def apns_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
     """One notification to the app. As push_send: 200 means Apple took it, 410 that the app is gone from that device."""
-    a, conf = sub["apns"], apns_conf()
-    k = conf["keys"].get(a.get("env"))
-    if not k:
-        raise Fail("no Apple key for the app's notifications (%s) on this home base" % a.get("env"))
     zh = sub.get("lang") == "zh"
     box = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
     body = json.dumps({"aps": {"alert": {"title": "Local AI", "body": APNS_LINE["zh" if zh else "en"]}, "sound": "default",
                                "mutable-content": 1}, "m": base64.b64encode(box).decode("ascii")})
-    head = {"apns-topic": a["bundle"], "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": str(int(now()) + ttl)}
+    head = {"apns-push-type": "alert", "apns-priority": "10", "apns-expiration": str(int(now()) + ttl)}
     if msg.get("tag"):      # a newer one takes the older one's place; Apple gets a hash, not the tag (it can name a chat)
         head["apns-collapse-id"] = hashlib.sha256((sub["keys"]["auth"] + "|" + str(msg["tag"])).encode("utf-8")).hexdigest()[:32]
+    return apns_out(sub["apns"], head, body)
+
+
+def apns_wake(sub: dict) -> int:
+    """Wakes the app for a moment without showing anything: there is something for it to fetch. iOS decides when, and how often."""
+    return apns_out(sub["apns"], {"apns-push-type": "background", "apns-priority": "5", "apns-collapse-id": "wake",
+                                  "apns-expiration": str(int(now()) + 86400)}, '{"aps":{"content-available":1},"wake":1}')
+
+
+def apns_out(a: dict, head: dict, body: str) -> int:
+    conf = apns_conf()
+    k = conf["keys"].get(a.get("env"))
+    if not k:
+        raise Fail("no Apple key for the app's notifications (%s) on this home base" % a.get("env"))
+    head = dict(head, **{"apns-topic": a["bundle"]})
     st, why = 0, ""
     for fresh in (False, True):
         st, why = apns_post(a["env"], a["token"], dict(head, authorization="bearer " + apns_auth(conf["team"], k, fresh)), body)
@@ -4188,6 +4205,11 @@ def health_snapshot(body: dict) -> dict:
     if not isinstance(workouts, list) or any(not isinstance(x, str) for x in workouts):
         raise Fail("workouts must be an array of strings or null")
     out["workouts"] = list(workouts)
+    # what else the app reads (sleep, heart, protein...), each under its own name; one this doesn't know is kept too
+    more = body.get("more")
+    if isinstance(more, dict):
+        out["more"] = {k: v for k, v in list(more.items())[:60] if isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,23}", k)
+                       and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0}
     if "error" in body:
         error = body["error"]
         if error is not None and not isinstance(error, str):
@@ -4230,7 +4252,7 @@ def health_measured(snap: dict) -> int:
     """How many kinds of that day's own measurements an upload has. Weight is left out: it can be months old."""
     if snap["status"] != "ok":
         return 0
-    return sum(snap[k] is not None for k in ("steps", "active_kcal", "eaten_kcal")) + bool(snap["workouts"])
+    return sum(snap[k] is not None for k in ("steps", "active_kcal", "eaten_kcal")) + bool(snap["workouts"]) + len(snap.get("more") or {})
 
 
 def health_rank(snap: dict) -> tuple:
@@ -4248,13 +4270,15 @@ def health_latest(items: list):
 def health_save(body: dict) -> dict:
     """Store one person's snapshot under their lock, keeping one for each day (health_rank) and
     about 31 days, so retries and a second device cannot push days out. The answer names the
-    snapshot now in force, which also makes a late, older upload harmless to its caller."""
-    snap = health_snapshot(body)
+    snapshot now in force, which also makes a late, older upload harmless to its caller. `body` can
+    also be {"snapshots": [...]}: the last month at once, which fills in what arrived in Health late."""
+    many = body.get("snapshots") if isinstance(body, dict) else None
+    snaps = [health_snapshot(x) for x in many[:HEALTH_HISTORY_MAX]] if isinstance(many, list) and many else [health_snapshot(body)]
     path = me().health
     with Locked(path):
         items = health_items(pread_json(path, {}))
         days = {}
-        for x in items + [snap]:            # the same upload sent again replaces itself
+        for x in items + snaps:             # the same upload sent again replaces itself
             if x["date"] not in days or health_rank(x) >= health_rank(days[x["date"]]):
                 days[x["date"]] = x
         items = list(days.values())
@@ -4354,7 +4378,7 @@ def health_context() -> str:
         metric("Eaten calories", "eaten_kcal", " kcal"),
         metric("Weight", "weight_kg", " kg"),
         "Workouts: %s" % workouts[:1000],
-    ]
+    ] + ["%s: %s" % (k, v) for k, v in sorted((latest.get("more") or {}).items())]
     if latest.get("error"):
         lines.append("Error: %s" % latest["error"][:500])
     if latest is not newest:
@@ -4363,6 +4387,166 @@ def health_context() -> str:
             newest["status"] + (" (%s)" % newest["error"][:200] if newest.get("error") else ""))))
     lines.append("Use this when relevant; do not treat it as a new measurement or claim a newer upload exists.")
     return "\n".join(lines)
+
+
+# --- what goes into Apple Health (owner, 2026-12-29: "I don't want any of the csv step ... read and write health data seamlessly")
+#
+# Only the iPhone can write to Apple Health. An agent's health tools (local_ai_health.py on the host) record what to log; the
+# task's result brings it to whoever asked (the app, the chat page, a request here, a schedule), and all of them hand it to this
+# log. The iPhone is woken (apns_wake), takes what is new, writes it and says how it went. One entry is known by its day and
+# its name; `at` (ms, from the tool call) says which of two is the later, so the same thing sent twice changes nothing. `rev`
+# counts changes, for devices that ask what is new. Keep the names in step with the host's AMOUNTS and the app's HealthLog.swift.
+
+HEALTH_AMOUNTS = {"calories": 20000, "protein_g": 2000, "carbs_g": 3000, "fat_g": 2000, "saturated_fat_g": 1000, "fiber_g": 500,
+                  "sugar_g": 2000, "sodium_mg": 50000, "caffeine_mg": 5000, "water_ml": 20000}
+HEALTH_LOG_DAYS, HEALTH_LOG_MAX = 400, 4000     # entries kept here (Apple Health keeps its own for good)
+HEALTH_OPS_MAX = 200                            # as the host: in one reply
+HEALTH_SEEN_DAYS = 62                           # of these, what an agent is shown
+HEALTH_WRITER_S = 60 * 86400                    # an iPhone not heard from for so long no longer counts
+
+
+def health_key(date: str, name: str) -> str:
+    return date + "|" + re.sub(r"\s+", " ", name).strip().lower()
+
+
+def health_op(o) -> dict:
+    """One change, checked: {op, date, name, time, what, values, kg?, at}."""
+    if not isinstance(o, dict) or o.get("op") not in ("log", "remove"):
+        raise Fail("each change is a log or a remove")
+    date, name, at = str(o.get("date") or ""), one_line(o.get("name"), 40), o.get("at")
+    try:
+        dt.date.fromisoformat(date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else "")
+    except ValueError:
+        raise Fail("date must be YYYY-MM-DD")
+    if not name:
+        raise Fail("each change needs a name")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not 1e12 < at < ms(now()) + 86400000:
+        raise Fail("at must be the time of the change, in milliseconds")
+    out = {"op": o["op"], "date": date, "name": name, "at": int(at)}
+    if o["op"] == "remove":
+        return out
+    good = lambda v, most: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= most
+    vals = o.get("values") if isinstance(o.get("values"), dict) else {}
+    out.update(time=o["time"] if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(o.get("time") or "")) else "",
+               what=one_line(o.get("what"), 120), values={k: vals[k] for k, most in HEALTH_AMOUNTS.items() if good(vals.get(k), most)})
+    if good(o.get("kg"), 500) and o["kg"] >= 2:
+        out["kg"] = o["kg"]
+    if not any(out["values"].values()) and "kg" not in out:
+        raise Fail("nothing to log for %s" % name)
+    return out
+
+
+def health_log_read() -> dict:
+    v = dict_or_empty(pread_json(me().health_log, {}))
+    return {"rev": int(v.get("rev") or 0), "writers": [w for w in v.get("writers") or [] if isinstance(w, dict)],
+            "entries": {health_key(e["date"], e["name"]): e for e in v.get("entries") or [] if isinstance(e, dict) and e.get("date") and e.get("name")}}
+
+
+def health_log_change(fn):
+    """Changes the log under its lock: fn(log) returns what the caller wants back."""
+    path = me().health_log
+    with Locked(path):
+        v = health_log_read()
+        before = json.dumps(v, sort_keys=True)
+        out = fn(v)
+        if json.dumps(v, sort_keys=True) != before:
+            oldest = (dt.date.today() - dt.timedelta(days=HEALTH_LOG_DAYS)).isoformat()
+            # one taken out is kept a month after it left Apple Health: an older request must not bring it back
+            gone = ms(now()) - 30 * 86400000
+            keep = [e for e in v["entries"].values() if e["date"] >= oldest and not (e.get("gone") and e.get("state") == "done" and e["at"] < gone)]
+            keep = sorted(keep, key=lambda e: (e["date"], e["at"]))[-HEALTH_LOG_MAX:]
+            pwrite(path, json.dumps({"rev": v["rev"], "writers": v["writers"], "entries": keep}, ensure_ascii=False) + "\n")
+        return out
+
+
+def health_log_apply(ops, chat: str = "", msg: str = "", strict: bool = False) -> list:
+    """What an agent logged goes into the log, and the iPhone is told. Returns the changes as a reply keeps them (healthOps)."""
+    good = []
+    for o in (ops if isinstance(ops, list) else [])[:HEALTH_OPS_MAX]:
+        try:
+            good.append(health_op(o))
+        except Fail as e:
+            if strict:
+                raise
+            log("health: a change was left out: %s" % log_why(e))
+    if not good:
+        return []
+
+    def fn(v):
+        n = 0
+        for o in good:
+            k = health_key(o["date"], o["name"])
+            if o["at"] <= (v["entries"].get(k) or {}).get("at", 0):
+                continue
+            n, v["rev"] = n + 1, v["rev"] + 1
+            v["entries"][k] = dict({x: y for x, y in o.items() if x != "op"}, gone=o["op"] == "remove", state="waiting", why="",
+                                   rev=v["rev"], chat=chat, msg=msg)
+        return n
+    if health_log_change(fn):
+        spawn(health_wake)
+    return good
+
+
+def health_wake() -> None:
+    for sub in push_list():
+        if sub.get("apns"):
+            try:
+                if apns_wake(sub) == 410:
+                    push_remove(sub.get("id"))
+            except Exception as e:      # noqa: BLE001 — the iPhone also looks by itself
+                log("health: the iPhone was not woken (%s)" % log_why(e))
+
+
+def health_log_view(since: int) -> dict:
+    v = health_log_read()
+    return {"rev": v["rev"], "write": health_writes(v), "entries": sorted((e for e in v["entries"].values() if e.get("rev", 0) > since),
+                                                                          key=lambda e: e["rev"])}
+
+
+def health_writes(v: dict) -> bool:
+    """Whether an iPhone of theirs adds things to Apple Health."""
+    return any(w.get("at", 0) > now() - HEALTH_WRITER_S for w in v["writers"])
+
+
+def health_log_done(b: dict) -> dict:
+    """The iPhone says how it went: {id, label, can, items: [{date, name, at, state, why}]}. `can`: it may write at all."""
+    wid, items = one_line(b.get("id"), 64), b.get("items")
+    if not wid or not isinstance(items, list):
+        raise Fail("id and items are needed")
+
+    def fn(v):
+        old = next((w for w in v["writers"] if w.get("id") == wid), None)
+        if b.get("can") is not True:
+            v["writers"] = [w for w in v["writers"] if w is not old]
+        elif not old or old.get("at", 0) < now() - 86400 or old.get("label") != one_line(b.get("label"), 60):
+            v["writers"] = ([w for w in v["writers"] if w is not old] + [{"id": wid, "label": one_line(b.get("label"), 60), "at": int(now())}])[-10:]
+        for x in items[:HEALTH_LOG_MAX]:
+            if not isinstance(x, dict) or x.get("state") not in ("done", "held", "failed"):
+                continue
+            e = v["entries"].get(health_key(str(x.get("date") or ""), str(x.get("name") or "")))
+            why = one_line(x.get("why"), 200)
+            # only about the version it wrote: a newer one is still to come
+            if e and e["at"] == x.get("at") and (e["state"], e.get("why") or "") != (x["state"], why) and not (e["state"] == "done" and x["state"] != "done"):
+                v["rev"] += 1
+                e.update(state=x["state"], why=why, rev=v["rev"])
+        return v["rev"]
+    return {"rev": health_log_change(fn)}
+
+
+def health_for_agent() -> dict:
+    """What an agent task gets for its health tools (the host's local_ai_health.conf)."""
+    v = health_log_read()
+    try:
+        days = [x for x in health_items(pread_json(me().health, {})) if x["status"] == "ok"]
+    except (Fail, OSError, TypeError, ValueError) as e:
+        log("health: could not read snapshots: %s" % log_why(e))
+        days = []
+    first = (dt.date.today() - dt.timedelta(days=HEALTH_SEEN_DAYS)).isoformat()
+    return {"today": dt.date.today().isoformat(), "write": health_writes(v),
+            "days": [dict({k: x[k] for k in ("date", "steps", "active_kcal", "eaten_kcal", "weight_kg", "workouts")}, **(x.get("more") or {}))
+                     for x in sorted(days, key=lambda x: x["date"])],
+            "entries": [{k: e.get(k) for k in ("date", "name", "time", "what", "values", "kg", "state", "why") if e.get(k)}
+                        for e in sorted(v["entries"].values(), key=lambda e: (e["date"], e["at"])) if not e.get("gone") and e["date"] >= first]}
 
 
 def run_schedule(sid: str) -> dict:
@@ -4385,6 +4569,8 @@ def run_schedule(sid: str) -> dict:
         mem_notes = notes_about(s["task"]) if use_memory else []
         system = memory_block(read_profile(), mem_notes) if use_memory else ""
         health = health_context() if health_schedule(s, chat["title"], chat["health"]) else ""
+        # the last month and what is logged, for the agent's health tools; what it logs is for the iPhone
+        s = dict(s, health_tools=is_home_base() and health_schedule(s, chat["title"], chat["health"]))
         if health:
             # Both run_text and run_agent receive this system context, with or without memory.
             system = "\n\n".join(x for x in (system, health) if x)
@@ -4422,6 +4608,7 @@ def run_schedule(sid: str) -> dict:
     try:
         pwrite(out_dir / "result.md", text)
         if note is not None:
+            health_log_apply(r.get("health"))
             pwrite(out_dir / QUIET_FLAG, "")
             prune_quiet(sid, out_dir)
         elif told:
@@ -4490,6 +4677,9 @@ def save_result_chat(s: dict, r: dict, status: str, error: str, model: str, star
              "started": ms(started), "ended": ms(ended), "usage": r.get("usage") or {}}
     if error:
         reply["error"] = error
+    logged = health_log_apply(r.get("health"), s.get("chat") or "", reply["id"])
+    if logged:
+        reply["healthOps"] = logged
     if r["kind"] == "agent":
         reply["agent"] = {"id": r["task_id"], "files": r["files"], "tools": r["tools"],
                           "steps": r.get("steps", 0), "recent": []}
@@ -5846,6 +6036,9 @@ class Asks:
         plans = sched_propose(r.get("schedules"), r.get("model") or "")
         if plans:
             reply["schedOps"] = plans
+        logged = health_log_apply(r.get("health"), target["id"] if target else EVERYTHING_ID, reply["id"])
+        if logged:
+            reply["healthOps"] = logged
         ops = mem_apply(r["content"], r.get("model") or "") if r.get("memory") else []
         filed = None
         if target:
@@ -5950,6 +6143,8 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             body["effort"] = effort
         if system:
             body["system"] = system
+        if wants_health:
+            body["health"] = health_for_agent()
         if a.get("upload") or hist:
             body["files"] = list(a.get("upload") or []) + hist
         st, v = http("POST", base + "/tasks/v1/agent/tasks", key, body, timeout=180)
@@ -5964,7 +6159,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
             return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory, "copy": copy,
-                    "schedules": res.get("schedules"),
+                    "schedules": res.get("schedules"), "health": res.get("health"),
                     "usage": {"completion_tokens": (res.get("tokens") or {}).get("output") or 0},
                     "agent": {"id": tid, "files": res.get("files") or [], "recent": [],
                               "tools": [{"tool": x.get("tool"), "input": x.get("input"), "status": x.get("status")}
@@ -8787,7 +8982,7 @@ def make_handler(home: Home):
             mine = me()
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
-                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range",
+                         "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range", "health-log",
                          "ask-files", "push-app", "push-replies"]
                 try:
                     friend_lib()
@@ -8833,6 +9028,23 @@ def make_handler(home: Home):
             if p == ["health", "snapshots"] and method == "POST":
                 # The route is already authenticated and `as_person` selects this person's files.
                 return self.send(200, health_save(self.body()))
+            if p == ["health", "log"] and method == "GET":
+                try:
+                    since = max(0, int((q.get("since") or ["0"])[0]))
+                except ValueError:
+                    raise Fail("since is a whole number")
+                return self.send(200, health_log_view(since))
+            if p == ["health", "log"] and method == "POST":
+                b = self.body()
+                changes = health_log_apply(b.get("ops"), one_line(b.get("chat"), 80), one_line(b.get("msg"), 80), strict=True)
+                return self.send(200, dict(health_log_view(0), entries=[], ops=changes))
+            if p == ["health", "log", "done"] and method == "POST":
+                return self.send(200, health_log_done(self.body()))
+            if p == ["health", "agent"] and method == "POST":
+                # the chat page asks before it starts a task: what goes along, or null when that chat isn't about health
+                b = self.body()
+                conv = {"title": str(b.get("title") or ""), "health": b.get("health")}
+                return self.send(200, {"health": health_for_agent() if health_request(conv, str(b.get("text") or "")[:20000]) else None})
             if p[:1] == ["memory"]:
                 return self.memory(method, p[1:], q)
             if p[:1] == ["chats"]:
@@ -10574,7 +10786,7 @@ for line in sys.stdin:
 
 def selftest() -> int:
     """Offline: a fake host, a temp ~/.local_ai and the real home base server on a spare port."""
-    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, FRIENDS, STATE, HB_CONF, HB_KEY, LOGS
+    global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, HEALTH_LOG, FRIENDS, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
     global OC_SERVICE, APNS_FILE, APNS_AT, REPLY_CALM, REPLY_LOST_S, ASK_CALM, OC_FOLLOW_EVERY
     tmp = Path(tempfile.mkdtemp(prefix="local-ai-assist-test-"))
@@ -10584,7 +10796,7 @@ def selftest() -> int:
     HOME, MEM = tmp, tmp / "memory"
     NOTES, PROFILE, CHATS = MEM / "notes", MEM / "profile.md", tmp / "chats"
     SCHEDULES, RESULTS, STATE = tmp / "schedules.json", tmp / "schedules" / "results", tmp / "client-state.json"
-    HEALTH_FILE = tmp / "health" / "snapshots.json"
+    HEALTH_FILE, HEALTH_LOG = tmp / "health" / "snapshots.json", tmp / "health" / "log.json"
     FRIENDS = tmp / "friends"
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
@@ -10680,7 +10892,7 @@ def selftest() -> int:
                                                   {"path": "../escape.txt", "size": 1}] +
                                         ([{"path": "notes.md", "size": 4, "new": False}] if seen.get("carried_file") else []),
                                         "tools": [{"tool": "websearch", "input": "x", "status": "done"}],
-                                        "schedules": seen.get("agent_sched", []),
+                                        "schedules": seen.get("agent_sched", []), "health": seen.get("agent_health", []),
                                         "tokens": {"output": 9}, "steps": 2})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/files/out/report.txt":
                 return self.reply(200, None, b"hello")
@@ -12951,6 +13163,18 @@ def selftest() -> int:
             ok(inner["title"] == "⏰ Rubbish day" and inner["body"].startswith("已完成") and len(got) == n + 1,
                "app notifications: the app and a browser get the same news, each in its language")
 
+            n = len(apple["got"])
+            health_log_apply([{"op": "log", "date": "2026-12-01", "name": "Wake", "values": {"calories": 5}, "at": int(now() * 1000)}])
+            for _ in range(60):
+                if len(apple["got"]) > n:
+                    break
+                time.sleep(0.05)
+            g = apple["got"][-1]
+            ok(len(apple["got"]) == n + 1 and g["h"]["apns-push-type"] == "background" and g["h"]["apns-priority"] == "5"
+               and g["h"]["apns-topic"] == APNS_APP and json.loads(g["body"]) == {"aps": {"content-available": 1}, "wake": 1},
+               "app notifications: the app is woken without a word when there is something for Apple Health")
+            HEALTH_LOG.unlink()
+
             # --- a reply that finishes while nobody is looking
             def news(what, wait=3.0):
                 """The next message to the app, or None within `wait`."""
@@ -13326,6 +13550,77 @@ def selftest() -> int:
                    "health: %s run into the chat %r %s the snapshot" % ("an agent" if tools else "a plain", title, "gets" if want else "doesn't get"))
                 remove_schedule(one["id"])
 
+        # --- what an agent logs for Apple Health: into the log, to the iPhone, and back how it went
+        hget = lambda since=0: http("GET", hb + "/api/health/log?since=%d" % since, H)[1]
+        day, yday = dt.date.today().isoformat(), (dt.date.today() - dt.timedelta(days=1)).isoformat()
+        t0 = int(now() * 1000)
+        meal = {"op": "log", "date": day, "name": "Lunch", "time": "12:40", "what": "quinoa ptarmigan bowl",
+                "values": {"calories": 640, "protein_g": 45, "gold_g": 5, "fat_g": -1}, "at": t0}
+        ok("health-log" in http("GET", hb + "/api/info", H)[1]["features"] and hget() == {"rev": 0, "write": False, "entries": []},
+           "health log: nothing yet, and no iPhone that writes")
+        st, v = http("POST", hb + "/api/health/log", H, {"ops": [meal], "chat": "conv-hlth0001", "msg": "m9"})
+        e = hget()["entries"][0]
+        ok(st == 200 and v["ops"][0]["values"] == {"calories": 640, "protein_g": 45} and e["name"] == "Lunch" and e["state"] == "waiting"
+           and e["gone"] is False and e["chat"] == "conv-hlth0001" and e["rev"] == 1, "health log: a meal waits for the iPhone: %s" % e)
+        for bad in (dict(meal, date="2026-02-30"), dict(meal, name=""), dict(meal, op="drop"), dict(meal, at=5), dict(meal, at=t0 * 2),
+                    dict(meal, values={}), "x"):
+            ok(http("POST", hb + "/api/health/log", H, {"ops": [bad]})[0] == 400, "health log: refused: %s" % (bad,))
+        http("POST", hb + "/api/health/log", H, {"ops": [meal]})
+        http("POST", hb + "/api/health/log", H, {"ops": [dict(meal, name="LUNCH", at=t0 - 5, values={"calories": 1})]})
+        ok(hget()["rev"] == 1, "health log: the same again, or an older one, changes nothing")
+        tell = lambda items, **a: http("POST", hb + "/api/health/log/done", H, dict({"id": "phone1", "label": "iPhone", "can": True, "items": items}, **a))
+        ok(tell([{"date": day, "name": "Lunch", "at": t0 - 1, "state": "done"}])[1]["rev"] == 1 and hget()["entries"][0]["state"] == "waiting"
+           and hget()["write"] is True, "health log: what the iPhone says about another version doesn't count; it is known to write now")
+        tell([{"date": day, "name": "lunch", "at": t0, "state": "done"}])
+        tell([{"date": day, "name": "lunch", "at": t0, "state": "failed", "why": "an iPad"}])
+        e = hget(1)["entries"][0]
+        ok(e["state"] == "done" and hget(2)["entries"] == [], "health log: in Apple Health, and another device's trouble doesn't undo that")
+        http("POST", hb + "/api/health/log", H, {"ops": [dict(meal, at=t0 + 5, values={"calories": 700}), {"op": "remove", "date": yday, "name": "Snack", "at": t0 + 6}]})
+        got_ = hget(2)["entries"]
+        ok([(x["name"], x["state"], x["gone"]) for x in got_] == [("Lunch", "waiting", False), ("Snack", "waiting", True)],
+           "health log: a correction and a removal wait again")
+        http("POST", hb + "/api/health/snapshots", H, {"snapshots": [
+            dict(health, date="2026-12-%02d" % d, at=2100000000 + d, steps=d, more={"sleep_h": 7.5, "BAD": 1, "protein_g": "x", "resting_bpm": 55}) for d in (3, 4)]})
+        a = health_for_agent()
+        ok(a["write"] and [x["name"] for x in a["entries"]] == ["Lunch"] and a["entries"][0]["values"] == {"calories": 700}
+           and a["today"] == day and all("date" in x and "steps" in x for x in a["days"]), "health log: what an agent is given: %s" % a["entries"])
+        kept_ = health_items(pread_json(HEALTH_FILE, {}))
+        ok(all(x.get("more") == {"sleep_h": 7.5, "resting_bpm": 55} for x in kept_ if x["date"] in ("2026-12-03", "2026-12-04")),
+           "health: a month at once, with the other numbers under their own names")
+        hv = lambda **b: http("POST", hb + "/api/health/agent", H, b)[1]["health"]
+        ok(hv(title="health", text="hi")["write"] is True and hv(title="day-trading", text="hi") is None and hv(title="health", health=False, text="hi") is None
+           and hv(title="", text="how many calories did I eat")["entries"], "health log: the chat page asks what goes along")
+        # through a request filed in the health chat, and through a schedule there
+        seen["agent_health"] = [dict(meal, name="Dinner", at=t0 + 20), {"op": "log"}]
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "I had soup for dinner", "chat": "health"})
+        v = ask_done(a["id"])
+        g = http("GET", hb + "/api/chats/conv-hlth0001", H)[1]["messages"][-1]
+        ev = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]["messages"][-1]
+        ok(v["status"] == "done" and seen["tasks"][-1]["health"]["entries"][0]["name"] == "Lunch"
+           and [o["name"] for o in g["healthOps"]] == [o["name"] for o in ev["healthOps"]] == ["Dinner"]
+           and next(x for x in hget()["entries"] if x["name"] == "Dinner")["msg"] == g["id"], "health log: a request filed in the health chat logs its meal")
+        st, a = http("POST", hb + "/api/everything/asks", H, {"message": "Buy more", "chat": "day-trading"})
+        ask_done(a["id"])
+        ok("health" not in seen["tasks"][-1], "health log: a trading chat's agent gets none of it")
+        seen["agent_health"] = [dict(meal, name="Day total", date=yday, at=t0 + 30)]
+        one = add_schedule(new_schedule("daily 08:00", "Log yesterday", chat="conv-hlth0001", tools=True))
+        run_schedule(one["id"])
+        g = http("GET", hb + "/api/chats/conv-hlth0001", H)[1]["messages"][-1]
+        ok(seen["tasks"][-1]["health"]["today"] == day and g["healthOps"][0]["name"] == "Day total"
+           and any(x["name"] == "Day total" and x["chat"] == "conv-hlth0001" for x in hget()["entries"]), "health log: a schedule can log too")
+        remove_schedule(one["id"])
+        seen["agent_health"] = []
+        ok(tell([], can=False)[0] == 200 and hget()["write"] is False and health_for_agent()["write"] is False,
+           "health log: an iPhone that may no longer write says so, and the agent is told")
+        with Locked(HEALTH_LOG):
+            v = json.loads(HEALTH_LOG.read_text())
+            v["entries"] += [dict(v["entries"][0], date="2020-01-01", name="Old"), dict(v["entries"][0], name="Gone", gone=True, state="done", at=t0 - 40 * 86400000)]
+            HEALTH_LOG.write_text(json.dumps(v))
+        http("POST", hb + "/api/health/log", H, {"ops": [dict(meal, name="Tea", at=t0 + 40)]})
+        ok({"Old", "Gone"}.isdisjoint(x["name"] for x in hget()["entries"]) and "Tea" in [x["name"] for x in hget()["entries"]],
+           "health log: old entries, and removals long done, are dropped")
+        ok(http("GET", hb + "/api/health/log", "")[0] == 401 and http("GET", hb + "/api/health/log?since=x", H)[0] == 400, "health log: needs the key")
+
         # chosen by the person, for a chat and for a schedule
         def in_schedule(one: dict) -> bool:
             n = len(seen["jobs"])
@@ -13638,6 +13933,9 @@ def selftest() -> int:
                "sharing: once shared, the owner's memory and chats are sealed on disk")
             ok(read_bytes(HEALTH_FILE).startswith(SEAL_MAGIC) and not everywhere(b"Health secret workout"),
                "sharing: health snapshots are sealed too")
+            ok(read_bytes(HEALTH_LOG).startswith(SEAL_MAGIC) and not everywhere(b"ptarmigan"), "sharing: and what was logged")
+            ok(http("GET", hb + "/api/health/log", G)[1]["entries"] == [] and http("GET", hb + "/api/health/log", H)[1]["entries"],
+               "sharing: each person has their own log")
             ok(not (NOTES / "garden-secret.md").exists() and any(SEALED_NOTE.match(f.name) for f in NOTES.glob("*.md")),
                "sharing: a note's name is sealed too")
             ok(read_json(STATE, {}).get("homeBase") == "http://127.0.0.1:%d" % box["port"],
