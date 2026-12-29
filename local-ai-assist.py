@@ -5406,9 +5406,9 @@ class Asks:
         if looked_since(aid, t) or looked_since(EVERYTHING_ID, t):
             return
         done, title = a.get("status") == "done", str(dict_or_empty(a.get("chat")).get("title") or EVERYTHING_TITLE)
-        who = one_line(a.get("via"), 30) if a.get("agent") else ""
+        who, mid = one_line(a.get("via"), 30) if a.get("agent") else "", str(dict_or_empty(a.get("reply")).get("id") or "")
         push_each(lambda zh: {
-            "title": ("💭 " + title)[:80], "tag": "ask-" + aid, "url": "/chat.html#chat=" + EVERYTHING_ID,
+            "title": ("💭 " + title)[:80], "tag": "ask-" + aid, "url": "/chat.html#chat=" + EVERYTHING_ID + ("&msg=" + mid if mid else ""),
             "body": (("%s 的请求做完了。" % who if zh else "%s's request is done." % who) if who else
                      "回答写好了。" if zh else "Your answer is ready.") if done else
             ("请求没能完成，打开 Everything 查看原因。" if zh else "The request didn't finish. Open Everything to see why.")})
@@ -12641,13 +12641,13 @@ def selftest() -> int:
 
             # --- Everything's answers
             n, a0 = len(apple["got"]), asks()
-            for k, x in (("ask_00000000000000a1", {}), ("ask_00000000000000a2", {}), ("ask_00000000000000a3", {"agent": True, "via": "Claude"}),
+            for k, x in (("ask_00000000000000a1", {"reply": {"id": "r1"}}), ("ask_00000000000000a2", {}), ("ask_00000000000000a3", {"agent": True, "via": "Claude"}),
                          ("ask_00000000000000a4", {"agent": True, "via": "Claude"})):
                 a0.items[k] = dict({"id": k, "status": "done", "started": now(), "ended": now(), "via": "", "agent": False,
                                     "chat": {"id": EVERYTHING_ID, "title": "Everything"}}, **x)
             a0.tell("ask_00000000000000a1")
             m = news(n)
-            ok(m and m["body"] == "Your answer is ready." and m["url"] == "/chat.html#chat=everything", "Everything: an answer nobody came for: %s" % m)
+            ok(m and m["body"] == "Your answer is ready." and m["url"] == "/chat.html#chat=everything&msg=r1", "Everything: an answer nobody came for: %s" % m)
             t = threading.Timer(0.1, lambda: http("GET", hb + "/api/chats/everything?part=1", H))
             a0.items["ask_00000000000000a2"]["ended"] = now()
             t.start()
