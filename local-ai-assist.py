@@ -2883,7 +2883,7 @@ APNS_AT = {"sandbox": "https://api.sandbox.push.apple.com",     # an app put on 
            "production": "https://api.push.apple.com"}          # TestFlight and the App Store
 if os.environ.get("LOCAL_AI_APNS"):                             # the testkit's stand-in for Apple
     APNS_AT = {e: os.environ["LOCAL_AI_APNS"] for e in APNS_AT}
-APNS_APP = "com.luckysourdough.localai"
+APNS_APP = "ai.local.LocalAI"
 APNS_DEVICE = re.compile(r"^[0-9a-f]{64,400}$")
 APNS_BUNDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,150}$")
 APNS_ID = re.compile(r"^[A-Z0-9]{10}$")                         # a team's id and a key's id look alike
