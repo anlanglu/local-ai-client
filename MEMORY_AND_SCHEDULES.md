@@ -133,7 +133,9 @@ the chat page, requests through Everything and schedules alike. For the devices:
     POST /api/health/agent             {title, health, text} -> {health: what an agent task gets, or null}
 
 An entry is known by its day and name, and `at` (milliseconds) says which of two is the later, so sending
-the same thing twice changes nothing. `write` says whether an iPhone has said it may write (`can`); when
+the same thing twice changes nothing. A past day that already has food from another app is held back on the
+iPhone (`state: "held"`) until the person chooses: `over: "override"` makes the day come to these amounts (iOS
+lets no app delete another's entries, so only the difference is added), `over: "add"` adds them on top. `write` says whether an iPhone has said it may write (`can`); when
 none has, the agent is told it can only read.
 
 The home base keeps about a month of snapshots for each person, one a day, and gives the newest

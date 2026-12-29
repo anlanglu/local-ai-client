@@ -4339,6 +4339,9 @@ def health_op(o) -> dict:
                what=one_line(o.get("what"), 120), values={k: vals[k] for k, most in HEALTH_AMOUNTS.items() if good(vals.get(k), most)})
     if good(o.get("kg"), 500) and o["kg"] >= 2:
         out["kg"] = o["kg"]
+    # on a day another app has food for: come to these amounts ("override"), or add them on top ("add"); else the iPhone asks
+    if o.get("over") in ("override", "add"):
+        out["over"] = o["over"]
     if not any(out["values"].values()) and "kg" not in out:
         raise Fail("nothing to log for %s" % name)
     return out
@@ -13498,6 +13501,8 @@ def selftest() -> int:
         hv = lambda **b: http("POST", hb + "/api/health/agent", H, b)[1]["health"]
         ok(hv(title="health", text="hi")["write"] is True and hv(title="day-trading", text="hi") is None and hv(title="health", health=False, text="hi") is None
            and hv(title="", text="how many calories did I eat")["entries"], "health log: the chat page asks what goes along")
+        ok(health_op(dict(meal, over="override"))["over"] == "override" and "over" not in health_op(dict(meal, over="x")) and "over" not in health_op(meal),
+           "health log: what to do about another app's food goes along")
         # through a request filed in the health chat, and through a schedule there
         seen["agent_health"] = [dict(meal, name="Dinner", at=t0 + 20), {"op": "log"}]
         st, a = http("POST", hb + "/api/everything/asks", H, {"message": "I had soup for dinner", "chat": "health"})
