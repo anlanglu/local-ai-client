@@ -13360,13 +13360,13 @@ def selftest() -> int:
 
             # --- Everything's answers
             n, a0 = len(apple["got"]), asks()
-            for k, x in (("ask_00000000000000a1", {}), ("ask_00000000000000a2", {}), ("ask_00000000000000a3", {"agent": True, "via": "Claude"}),
+            for k, x in (("ask_00000000000000a1", {"reply": {"id": "r1"}}), ("ask_00000000000000a2", {}), ("ask_00000000000000a3", {"agent": True, "via": "Claude"}),
                          ("ask_00000000000000a4", {"agent": True, "via": "Claude"})):
                 a0.items[k] = dict({"id": k, "status": "done", "started": now(), "ended": now(), "via": "", "agent": False,
                                     "chat": {"id": EVERYTHING_ID, "title": "Everything"}}, **x)
             a0.tell("ask_00000000000000a1")
             m = news(n)
-            ok(m and m["body"] == "Your answer is ready." and m["url"] == "/chat.html#chat=everything", "Everything: an answer nobody came for: %s" % m)
+            ok(m and m["body"] == "Your answer is ready." and m["url"] == "/chat.html#chat=everything&msg=r1", "Everything: an answer nobody came for: %s" % m)
             t = threading.Timer(0.1, lambda: http("GET", hb + "/api/chats/everything?part=1", H))
             a0.items["ask_00000000000000a2"]["ended"] = now()
             t.start()
