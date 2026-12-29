@@ -3087,7 +3087,7 @@ VAPID_SUB = "https://luckysourdough.com"         # the contact address push serv
 PUSH_HOSTS = (".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com")
 PUSH_ALLOW_LOCAL = False                          # the selftest's fake push service only
 PUSH_MAX = 20                                     # devices per home base
-APNS_BUNDLES = {"ai.local.LocalAI"}               # the app's APNs topic
+APNS_BUNDLES = {"ai.local.LocalAI", "com.luckysourdough.localai"}  # old and paid-team app topics
 APNS_TOKEN = re.compile(r"^[0-9a-fA-F]{32,256}$")
 _push_lib = {}
 
