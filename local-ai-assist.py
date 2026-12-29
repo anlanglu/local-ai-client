@@ -2958,7 +2958,7 @@ def apns_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
     """One notification to the app. As push_send: 200 means Apple took it, 410 that the app is gone from that device."""
     zh = sub.get("lang") == "zh"
     box = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
-    body = json.dumps({"aps": {"alert": {"title": "Local AI", "body": APNS_LINE["zh" if zh else "en"]}, "sound": "default",
+    body = json.dumps({"aps": {"alert": {"title": "L&S", "body": APNS_LINE["zh" if zh else "en"]}, "sound": "default",
                                "mutable-content": 1}, "m": base64.b64encode(box).decode("ascii")})
     head = {"apns-push-type": "alert", "apns-priority": "10", "apns-expiration": str(int(now()) + ttl)}
     if msg.get("tag"):      # a newer one takes the older one's place; Apple gets a hash, not the tag (it can name a chat)
@@ -3007,7 +3007,7 @@ def push_add_app(b: dict) -> dict:
         old = next((s for s in had if s.get("id") == pid), {})
         subs = [s for s in had if s.get("id") != pid and (s.get("apns") or {}).get("token") != token]
         subs.append({"id": pid, "apns": {"token": token, "env": env, "bundle": bundle}, "keys": {"p256dh": p256dh, "auth": auth},
-                     "label": re.sub(r"[\x00-\x1f]", "", str(b.get("label") or ""))[:60] or "Local AI app",
+                     "label": re.sub(r"[\x00-\x1f]", "", str(b.get("label") or ""))[:60] or "L&S app",
                      "lang": "zh" if b.get("lang") == "zh" else "en", "added": old.get("added") or now(), "seen": now()})
         push_save(subs[-PUSH_MAX:])
     return {"ok": True, "id": pid, "ready": env in apns_conf()["keys"]}
@@ -9357,7 +9357,7 @@ def make_handler(home: Home):
                 if not sub:
                     return self.send(404, {"error": "this device is not getting notifications"})
                 zh = sub.get("lang") == "zh"
-                r = push_to([sub], lambda s: {"title": "Local AI" if s.get("apns") else "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
+                r = push_to([sub], lambda s: {"title": "L&S" if s.get("apns") else "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
                                               "body": "这台设备可以收到通知了。" if zh else "Notifications work on this device."})
                 return self.send(200, {"ok": r["sent"] == 1, "status": r["codes"][0], "gone": r["gone"] == 1})
             if len(p) == 1 and method == "DELETE":
@@ -12700,7 +12700,7 @@ def selftest() -> int:
                     return str(e)
                 return ""
             dev = {"token": "ab" * 32, "env": "sandbox", "bundle": APNS_APP, "p256dh": b64u(ua_pub), "auth": b64u(ua_auth),
-                   "label": "iPhone · Local AI", "lang": "en"}
+                   "label": "iPhone · L&S", "lang": "en"}
             ok(http("GET", hb + "/api/push", H)[1]["app"] == [] and "push-app" in http("GET", hb + "/api/info", H)[1]["features"],
                "app notifications: the home base can take a device, and says it has no key from Apple yet")
             st, v = http("POST", hb + "/api/push/device", H, dev)
