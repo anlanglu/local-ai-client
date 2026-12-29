@@ -120,7 +120,7 @@ and lasting facts it learns on its own, and tells you in one line each time it s
 client installer adds only this plugin, and it does nothing until you turn it on.
 
 An always-on Mac or Windows PC of yours can also be a **home base** that keeps your memory,
-chats and schedules for all your devices, and can notify your phone when a schedule finishes.
+chats and schedules for all your devices, and can notify your phone when a schedule or a reply finishes.
 It has a separate installer, `local-ai-homebase-install.sh` (Mac) or `local-ai-homebase-install.ps1`
 (Windows), that you run on that one computer only. None of this is stored on the shared host.
 A home base on a Mac can also give the agent a web browser for bookings, which asks you before

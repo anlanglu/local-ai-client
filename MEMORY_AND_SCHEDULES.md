@@ -360,29 +360,52 @@ earlier messages.
 With Tools off the model can't schedule: it tells you to turn Tools on. Without a home base it
 tells you it can't schedule anything, instead of pretending.
 
-### Notifications when a schedule finishes
+### Notifications
 
-A home base can notify your phone or computer when a schedule finishes, even with the chat
-page closed. Tap the notification and the chat page opens that result.
+A home base can notify your phone or computer, even with the chat page closed, when:
+- a schedule has run;
+- a reply, an answer from Everything or an OpenCode session you wrote to from the page finishes
+  while you're away (home base version 2026-12-29-0100 or later). If you still have it on the
+  screen, nothing is sent; if you stopped it, neither;
+- an OpenCode session needs your answer, or the browser needs your OK;
+- a friend writes to you.
+
+Tap the notification to open it.
 
 1. **iPhone or iPad only:** open the chat page in Safari, tap Share → **Add to Home Screen**,
    then open the chat from that new icon. Apple allows notifications only there. That copy
    has its own storage, so sign in and connect your home base again in it.
-2. In the chat page: Settings → **Home base** → tick **Notify this device when a schedule
-   finishes**, and allow notifications when the browser asks.
+2. In the chat page: Settings → **Home base** → turn on **Notifications**, and allow them when the
+   browser asks.
 3. **Send a test notification** checks it.
 
 Do this on each device you want notified. Settings lists the other devices that get them, with
 a button to remove each one. Signing out turns them off on that device.
 
-What a notification shows: the schedule's name and whether it worked ("⏰ Card statements ·
-Done. Tap to read the result."), never the result itself. It goes through your browser's push
+What a notification shows: the name of the schedule, chat or friend, and what happened ("⏰ Card
+statements · Done. Tap to read the result."), never the result or the message itself. It goes through your browser's push
 service (Apple, Google or Mozilla). The home base encrypts it for your device, so that service
 can't read it.
 
 The home base installer adds what this needs: Python's `cryptography` package, from PyPI,
 in `~/.local_ai/pylib`. A home base set up before 2026-12-10 needs the installer run again. If
 the download fails, notifications stay off; everything else works.
+
+**The iPhone app** gets the same notifications, through Apple's own service for apps. That takes a
+signing key of the app's developer team, which only a paid Apple Developer membership can make:
+1. On developer.apple.com, go to Certificates, Identifiers & Profiles → **Keys** → **+**. Name it, tick
+   **Apple Push Notifications service (APNs)**, choose **Configure**: environment **Sandbox** for an app that
+   Xcode puts on the phone (**Production** for TestFlight and the App Store), type **Team Scoped**.
+   Download the `AuthKey_….p8` file. Apple gives it out only once.
+2. On the home base: `~/.local_ai/bin/local-ai-assist push key ~/Downloads/AuthKey_XXXXXXXXXX.p8 --team TEAMID`
+   (the Team ID is under Membership details). It asks Apple whether the key works, then keeps it in
+   `~/.local_ai/apns.json`, readable by your account only. Everyone who shares the home base gets
+   notifications with it. `push` lists the devices, `push key off` removes the key.
+3. Open the app: it asks once whether it may send notifications. Settings → **Notifications** has the switch
+   and a test.
+
+Apple passes these on and could read them, so the home base encrypts them for the app too: Apple sees
+that this app got something, and the line "Something new for you."
 
 Live chats never pass through the home base: they go straight to the shared host and
 stream word by word, as before. A reply being written on your laptop can be followed live

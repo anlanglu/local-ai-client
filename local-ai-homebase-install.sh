@@ -66,7 +66,7 @@ warn() { printf '%s\n' "${O}  ! ${*}${C}"; }
 err()  { printf '%s\n' "${R}  ✗ ${*}${C}" >&2; }
 step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 
-HOMEBASE_INSTALLER_VERSION="2026-12-28-1530"
+HOMEBASE_INSTALLER_VERSION="2026-12-29-0100"
 
 LAPTOP=0 PORT=8765 NO_SERVE=0 YES=0 UNINSTALL=0 PUBLIC="" NO_BROWSER=0 ACCOUNT=0
 usage() { sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -343,6 +343,9 @@ Commands
                                              in the account of someone a home base is shared with, on the
                                              home base's own computer: their own OpenCode and browser, from
                                              their phone (the installer does it when run in that account)
+  push                                       the devices that get notifications, and Apple's key for the iPhone app
+  push key FILE.p8 --team TEAMID [--env sandbox|production] | push key off
+                                             the key that lets this home base send notifications to the iPhone app
   check                                      is the key here accepted by the host?
   uninstall                                  stop the home base and every schedule job
                                              (your files stay; the installer runs this)
@@ -365,7 +368,7 @@ Your key comes from the OpenCode config the Local AI client installer wrote, or 
 ~/.local_ai/homebase.key (mode 600; the home base installer asks for it). The home base itself
 is opened with a SHA-256 hash of your key, so the key is never sent anywhere but the
 shared host. Runs on Python 3.9 or later (a Mac's system Python) with the standard library, except notifications
-to your phone or computer when a schedule finishes (Web Push): they need Python's
+to your phone or computer (Web Push; Apple's service for the iPhone app): they need Python's
 `cryptography` package, which the home base installer puts in ~/.local_ai/pylib (on Linux it uses the
 system's own copy, e.g. Ubuntu's python3-cryptography, when there is one).
 """
@@ -2979,6 +2982,7 @@ def notify(title: str, text: str) -> None:
 # the home base encrypts a short message with those keys (RFC 8291) and signs the request with
 # its own key (VAPID, RFC 8292). The push service only passes the message on and cannot read it.
 # The message holds the schedule's name and whether it worked, never the result itself.
+# The iPhone app gets the same messages through Apple's own service: see "the iPhone app (APNs)".
 
 PUSH_SUBS = HOME / "push.json"
 VAPID_FILE = HOME / "vapid.json"
@@ -3126,6 +3130,8 @@ def push_remove(pid: str) -> bool:
 
 def push_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
     """One push. Returns the push service's HTTP status (201 means it took it), or 0 if unreachable."""
+    if sub.get("apns"):
+        return apns_send(sub, msg, ttl)
     if not push_endpoint_ok(sub.get("endpoint")):
         return 0
     body = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
@@ -3164,6 +3170,183 @@ def push_to(subs: list, build) -> dict:
     return {"sent": sent, "gone": len(gone), "codes": codes}
 
 
+# --- the iPhone app (APNs)
+#
+# Web Push reaches web pages only. An app's notifications go through Apple's push service (APNs), which takes them only
+# from someone with a signing key of the app's developer team: a .p8 file from developer.apple.com, for members of the paid
+# Developer Program. `push key FILE --team ID` keeps that key here (apns.json), for everyone who uses this home base: they
+# have the same app. Apple reads what it passes on, so the app gives the home base two keys, as a browser does, and
+# the message goes inside encrypted (`m`, RFC 8291 again). Apple sees that this app gets something, and the line
+# in APNS_LINE; on the phone, the app's own extension opens the message and shows that instead.
+#
+# APNs speaks HTTP/2 only and Python's library doesn't; curl does, and every Mac has it. What to send goes in through its
+# standard input, never as an argument: every account on this computer can read those.
+
+APNS_FILE = HOME / "apns.json"
+APNS_AT = {"sandbox": "https://api.sandbox.push.apple.com",     # an app put on the phone by Xcode
+           "production": "https://api.push.apple.com"}          # TestFlight and the App Store
+if os.environ.get("LOCAL_AI_APNS"):                             # the testkit's stand-in for Apple
+    APNS_AT = {e: os.environ["LOCAL_AI_APNS"] for e in APNS_AT}
+APNS_APP = "com.luckysourdough.localai"
+APNS_DEVICE = re.compile(r"^[0-9a-f]{64,400}$")
+APNS_BUNDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{2,150}$")
+APNS_ID = re.compile(r"^[A-Z0-9]{10}$")                         # a team's id and a key's id look alike
+APNS_FRESH = 40 * 60        # Apple wants a new sign-in every 20 to 60 minutes
+APNS_LINE = {"en": "Something new for you. Open the app to see it.", "zh": "有新内容，打开 App 查看。"}
+_apns_signed = {}           # a key's id -> (its sign-in for Apple, when it was made)
+
+
+def apns_conf() -> dict:
+    v = read_json(APNS_FILE, {})
+    v = v if isinstance(v, dict) else {}
+    keys = v.get("keys") if isinstance(v.get("keys"), dict) else {}
+    return {"team": str(v.get("team") or ""), "keys": {e: k for e, k in keys.items() if e in APNS_AT and isinstance(k, dict)}}
+
+
+def apns_private(pem: str):
+    c = push_lib()
+    try:
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+        key = load_pem_private_key(pem.encode("ascii"), None)
+    except (ValueError, TypeError, UnicodeError):
+        raise Fail("that is not one of Apple's keys (a .p8 file that starts with BEGIN PRIVATE KEY)")
+    if not isinstance(key, c["ec"].EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        raise Fail("that is not one of Apple's keys for notifications")
+    return key
+
+
+def apns_auth(team: str, k: dict, fresh: bool = False) -> str:
+    had = _apns_signed.get(k["id"])
+    if had and not fresh and 0 <= now() - had[1] < APNS_FRESH:
+        return had[0]
+    c, t = push_lib(), now()
+    enc = lambda o: b64u(json.dumps(o, separators=(",", ":")).encode("utf-8"))
+    signed = enc({"alg": "ES256", "kid": k["id"]}) + "." + enc({"iss": team, "iat": int(t)})
+    r, s = c["dss"](apns_private(k["pem"]).sign(signed.encode("ascii"), c["ec"].ECDSA(c["hashes"].SHA256())))
+    token = "%s.%s" % (signed, b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big")))
+    _apns_signed[k["id"]] = (token, t)
+    return token
+
+
+def apns_post(env: str, device: str, headers: dict, body: str) -> tuple:
+    """(status, Apple's reason) for one notification; status 0 when Apple can't be reached."""
+    quote = lambda x: '"' + str(x).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    conf = ["url = " + quote("%s/3/device/%s" % (APNS_AT[env], device)), 'request = "POST"', "http2", "silent",
+            "max-time = 20", 'write-out = "\\n%{http_code}"', "data-binary = " + quote(body)]
+    conf += ["header = " + quote("%s: %s" % kv) for kv in headers.items()]
+    exe = shutil.which("curl") or "/usr/bin/curl"
+    try:
+        # -q: not this account's ~/.curlrc
+        r = subprocess.run([exe, "-q", "--config", "-"], input="\n".join(conf).encode("utf-8"), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("notifications: curl didn't run (%s)" % type(e).__name__)
+        return 0, "NoCurl"
+    out, _, code = r.stdout.decode("utf-8", "replace").rpartition("\n")
+    if r.returncode or not code.strip().isdigit():
+        return 0, "Unreachable (curl %d)" % r.returncode
+    try:
+        why = str(json.loads(out).get("reason") or "") if out.strip() else ""
+    except (ValueError, AttributeError):
+        why = ""
+    return int(code), re.sub(r"[^A-Za-z]", "", why)[:60]
+
+
+def apns_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
+    """One notification to the app. As push_send: 200 means Apple took it, 410 that the app is gone from that device."""
+    a, conf = sub["apns"], apns_conf()
+    k = conf["keys"].get(a.get("env"))
+    if not k:
+        raise Fail("no Apple key for the app's notifications (%s) on this home base" % a.get("env"))
+    zh = sub.get("lang") == "zh"
+    box = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
+    body = json.dumps({"aps": {"alert": {"title": "Local AI", "body": APNS_LINE["zh" if zh else "en"]}, "sound": "default",
+                               "mutable-content": 1}, "m": base64.b64encode(box).decode("ascii")})
+    head = {"apns-topic": a["bundle"], "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": str(int(now()) + ttl)}
+    if msg.get("tag"):      # a newer one takes the older one's place; Apple gets a hash, not the tag (it can name a chat)
+        head["apns-collapse-id"] = hashlib.sha256((sub["keys"]["auth"] + "|" + str(msg["tag"])).encode("utf-8")).hexdigest()[:32]
+    st, why = 0, ""
+    for fresh in (False, True):
+        st, why = apns_post(a["env"], a["token"], dict(head, authorization="bearer " + apns_auth(conf["team"], k, fresh)), body)
+        if why != "ExpiredProviderToken":
+            break
+    if st != 200:
+        log("notifications: Apple answered %s %s" % (st or "nothing", why))
+    return 410 if why in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic") else st
+
+
+def push_add_app(b: dict) -> dict:
+    """The app on one phone or iPad: its address at Apple (`token`; iOS can give it a new one) and the keys its messages are
+    locked with, which stay the same: they say which device it is."""
+    token, env, bundle = str(b.get("token") or "").lower(), str(b.get("env") or ""), str(b.get("bundle") or "")
+    p256dh, auth = str(b.get("p256dh") or ""), str(b.get("auth") or "")
+    if not APNS_DEVICE.match(token) or env not in APNS_AT or not APNS_BUNDLE.match(bundle):
+        raise Fail("bad device")
+    try:
+        ok = len(unb64u(p256dh)) == 65 and len(unb64u(auth)) >= 16
+    except ValueError:
+        ok = False
+    if not ok:
+        raise Fail("bad device keys")
+    pid = push_id("app:" + p256dh)
+    with Locked(me().push):
+        had = push_list()
+        old = next((s for s in had if s.get("id") == pid), {})
+        subs = [s for s in had if s.get("id") != pid and (s.get("apns") or {}).get("token") != token]
+        subs.append({"id": pid, "apns": {"token": token, "env": env, "bundle": bundle}, "keys": {"p256dh": p256dh, "auth": auth},
+                     "label": re.sub(r"[\x00-\x1f]", "", str(b.get("label") or ""))[:60] or "Local AI app",
+                     "lang": "zh" if b.get("lang") == "zh" else "en", "added": old.get("added") or now(), "seen": now()})
+        push_save(subs[-PUSH_MAX:])
+    return {"ok": True, "id": pid, "ready": env in apns_conf()["keys"]}
+
+
+def apns_set(path: str, team: str, env: str = "sandbox", kid: str = "") -> str:
+    """Keep Apple's key for the app's notifications, after asking Apple whether it takes it. Returns what it said."""
+    f = Path(path).expanduser()
+    kid = (kid or (re.match(r"^AuthKey_([A-Z0-9]{10})", f.name) or ["", ""])[1]).strip().upper()
+    team = team.strip().upper()
+    if env not in APNS_AT:
+        raise Fail("--env is sandbox (the app put on the phone by Xcode) or production (TestFlight, the App Store)")
+    if not APNS_ID.match(team):
+        raise Fail("--team is the 10-character Team ID on developer.apple.com, under Membership details")
+    if not APNS_ID.match(kid):
+        raise Fail("which key is it? Its 10-character Key ID is in the file's name as Apple gave it (AuthKey_XXXXXXXXXX.p8), or give --id")
+    try:
+        pem = read_text(f)
+    except OSError as e:
+        raise Fail("can't read %s (%s)" % (f, e.strerror or type(e).__name__))
+    k = {"id": kid, "pem": pem.strip() + "\n", "added": int(now())}
+    said = apns_check(team, env, k)
+    with Locked(APNS_FILE):
+        conf = apns_conf()
+        if conf["team"] != team:
+            conf = {"team": team, "keys": {}}       # another team's keys don't open this one's app
+        conf["keys"][env] = k
+        atomic_write(APNS_FILE, json.dumps(conf, indent=1) + "\n")
+    return said
+
+
+def apns_check(team: str, env: str, k: dict) -> str:
+    """Whether Apple takes the key: a notification to a device that doesn't exist. A good key gets "no such device"."""
+    st, why = apns_post(env, "0" * 64, {"apns-topic": APNS_APP, "apns-push-type": "alert",
+                                        "authorization": "bearer " + apns_auth(team, k, True)}, '{"aps":{"alert":"-"}}')
+    if why in ("BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"):
+        return "Apple takes this key."
+    if not st:
+        return "Apple couldn't be asked about it (%s)." % why
+    raise Fail("Apple doesn't take this key (%s %s): check the Team ID, and that the key is for %s" % (st, why, env))
+
+
+def push_each(build) -> None:
+    """Sends build(zh) to every device this person gets notifications on. It must never break the work it tells of."""
+    try:
+        subs = push_list()
+        if subs:
+            push_to(subs, lambda sub: build(sub.get("lang") == "zh"))
+    except Exception as e:              # noqa: BLE001
+        log("notifications: %s" % log_why(e))
+
+
 def push_schedule_done(s: dict, status: str, error: str, chat_id: str, message_id: str = "") -> None:
     subs = push_list()
     if not subs:
@@ -3184,6 +3367,199 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str, message_i
         push_to(subs, build)
     except Exception as e:                  # a notification must never break the run
         log("notifications: %s" % log_why(e))
+
+
+# --- a reply that finishes while nobody is looking
+#
+# A chat's replies come straight from the host, and a phone that is locked hears nothing of them (owner, 2026-12-28: "we are
+# not really getting push notifications on the phone"). Each device saves a chat here when a message is sent (`live` says which reply is
+# being written) and again when the reply is there. So: from the first save on, the home base asks the host about that reply,
+# and when it has finished and no device has saved it a few seconds later, everyone's devices are told. A device
+# that saved it had it on the screen; a page in a tab nobody sees says so (`away=1`) and counts as nobody looking.
+# Everything's answers and OpenCode sessions are told of the same way: not when a device asks for them right after
+# they finished. A reply the person stopped is not told of. The message names the chat, never what the reply says.
+
+REPLY_KEEP_S = 4 * 3600 + 600       # the longest an agent's reply can take: 2 h of work and 2 h in line on the host
+REPLY_LOST_S = 120                  # the host knows no such reply by then: it never got there
+REPLY_CALM = 8                      # a device that is looking saves a finished reply, or asks for an answer, within this
+ASK_CALM = 90                       # another agent that asked Everything gets longer to come back for the answer
+OC_FOLLOW_S = 6 * 3600
+OC_FOLLOW_EVERY = 2.0
+REPLIES = {}                        # (person, chat) -> the ReplyWatch of the reply being written there
+LOOKED = {}                         # (person, what) -> when a device last asked for it
+LOOK_LOCK = threading.Lock()
+
+
+def looked(what: str) -> None:
+    with LOOK_LOCK:
+        if len(LOOKED) > 2000:
+            for k in sorted(LOOKED, key=LOOKED.get)[:1000]:
+                del LOOKED[k]
+        LOOKED[(me().id, what)] = now()
+
+
+def looked_since(what: str, t: float) -> bool:
+    with LOOK_LOCK:
+        return LOOKED.get((me().id, what), 0) >= t
+
+
+class ReplyWatch:
+    """One reply another device is waiting for, asked about at the host until it has finished."""
+
+    def __init__(self, cid: str, live: dict, task: str, agent: bool):
+        self.cid, self.msg, self.resume, self.agent, self.task = cid, live["msg"], str(live.get("resume") or ""), agent, task
+        self.started = live["started"] / 1000.0
+        self.over, self.error = threading.Event(), ""
+
+    def run(self) -> None:
+        how = ""
+        try:
+            how = self.follow()
+            if how:
+                self.over.wait(REPLY_CALM)
+        except Exception as e:          # noqa: BLE001
+            log("notifications: a reply couldn't be followed (%s)" % log_why(e))
+        k = (me().id, self.cid)
+        with LOOK_LOCK:
+            mine = REPLIES.get(k) is self       # no device has saved it finished meanwhile
+            if mine:
+                del REPLIES[k]
+        if mine and how:
+            push_reply(self.cid, self.msg, how == "done")
+
+    def follow(self) -> str:
+        """"done", "failed", or "" for a reply that was stopped, that the host doesn't know, or that a device has already."""
+        base, key = credentials()
+        lost, job = now() + REPLY_LOST_S, ""
+        while now() < self.started + REPLY_KEEP_S and not self.over.is_set():
+            try:
+                if not self.agent and not job:
+                    st, v = http("GET", base + "/v1/chat/jobs", key, timeout=30)
+                    job = next((str(j.get("id")) for j in (v.get("data") or []) if isinstance(j, dict)
+                                and self.resume and j.get("resume") == self.resume), "") if st == 200 else ""
+                path = "/tasks/v1/agent/tasks/%s?wait=20" % self.task if self.agent and self.task else \
+                    "/v1/chat/jobs/%s?wait=25" % job if job else ""
+                if not path:
+                    if now() > lost:
+                        return ""
+                    self.over.wait(min(3, REPLY_LOST_S / 10))
+                    continue
+                st, v = http("GET", base + path, key, timeout=60)
+            except (OSError, ValueError, HTTPException):
+                self.over.wait(15)
+                continue
+            status = str(v.get("status") or "") if st == 200 and isinstance(v, dict) else ""
+            if status in ("done", "failed", "cancelled"):
+                return "" if status == "cancelled" else status
+            if st in (401, 403, 404):
+                return ""
+            self.over.wait(0.5 if st == 200 else 15)
+        return ""
+
+
+def reply_saved(cid: str, conv: dict, away: bool = False) -> None:
+    """A device saved this chat: a reply in it begins, goes on, or is there."""
+    live, msgs = dict_or_empty(conv.get("live")), msgs_of(conv)
+    last, start = msgs[-1] if msgs else {}, live.get("started")
+    writing = bool(isinstance(live.get("msg"), str) and live["msg"] and last.get("id") == live["msg"]
+                   and last.get("status") not in ("done", "error", "stopped") and isinstance(start, (int, float))
+                   and not isinstance(start, bool) and now() < start / 1000.0 + REPLY_KEEP_S)
+    task = str(dict_or_empty(last.get("agent")).get("id") or "")
+    task = task if TASK_ID.match(task) else ""
+    k, new, over = (me().id, cid), None, None
+    if writing and k not in REPLIES and not push_list():
+        return                          # no device to tell
+    with LOOK_LOCK:
+        w = REPLIES.get(k)
+        if w and not (writing and w.msg == live["msg"]):
+            over = REPLIES.pop(k)
+            w = None
+        if writing and w:
+            w.task = w.task or task
+        elif writing:
+            new = REPLIES[k] = ReplyWatch(cid, live, task, last.get("kind") == "agent")
+    if over:
+        over.over.set()
+        m = next((m for m in msgs if m.get("id") == over.msg), {})
+        if away and m.get("status") in ("done", "error"):
+            spawn(push_reply, cid, over.msg, m["status"] == "done")
+    if new:
+        spawn(new.run)
+
+
+def replies_recover() -> None:
+    """At start: the replies that were being written when the home base stopped."""
+    for row in chat_list()["chats"]:
+        c = chat_get(row["id"]) if row.get("live") and CHAT_ID.match(str(row.get("id"))) else None
+        if c:
+            reply_saved(row["id"], c)
+
+
+def push_reply(cid: str, mid: str, done: bool) -> None:
+    title = next((chat_title(c) for c in chat_list()["chats"] if c.get("id") == cid), "")
+    if not title:
+        return                          # the chat was deleted meanwhile
+    push_each(lambda zh: {
+        "title": ("💭 " + title)[:80], "tag": "reply-" + cid, "url": "/chat.html#chat=%s&msg=%s" % (cid, mid),
+        "body": ("回复写好了。" if zh else "Your reply is ready.") if done else
+        ("回复没能完成，打开对话重试。" if zh else "The reply didn't finish. Open the chat to try again.")})
+
+
+def oc_follow(sid: str) -> None:
+    """After a message to an OpenCode session from a device: tell of its end, or that it needs an answer."""
+    k = (me().id, "oc:" + sid)
+    with LOOK_LOCK:
+        if k in REPLIES:
+            return
+        REPLIES[k] = None
+    try:
+        if push_list():
+            _oc_follow(sid)
+    except Exception as e:              # noqa: BLE001
+        log("notifications: an OpenCode session couldn't be followed (%s)" % log_why(e))
+    finally:
+        with LOOK_LOCK:
+            REPLIES.pop(k, None)
+
+
+def _oc_follow(sid: str) -> None:
+    what, told, idle, end = "oc:" + sid, set(), 0, now() + OC_FOLLOW_S
+    ran = now()                         # when it was last seen running
+    while now() < end:
+        time.sleep(OC_FOLLOW_EVERY)
+        if sid in oc_active():
+            ran, idle, asks_ = now(), 0, []
+            for kind in ("permission", "form"):
+                st, v = oc("GET", "/api/session/%s/%s" % (sid, kind), timeout=10)
+                asks_ += [str(x.get("id")) for x in ((v or {}).get("data") or []) if isinstance(x, dict)] if st == 200 else []
+            new = [x for x in asks_ if x not in told]
+            if new:
+                told.update(new)
+                time.sleep(REPLY_CALM)
+                if not looked_since(what, ran - OC_FOLLOW_EVERY):
+                    push_oc(sid, False)
+            continue
+        idle += 1
+        if idle < 2:                    # between two steps it can look finished for a moment
+            continue
+        time.sleep(REPLY_CALM)
+        if sid not in oc_active():
+            if not looked_since(what, ran):
+                push_oc(sid, True)
+            return
+        idle = 0
+
+
+def push_oc(sid: str, done: bool) -> None:
+    st, v = oc("GET", "/api/session/%s" % sid, timeout=10)
+    if st != 200:
+        return                          # deleted meanwhile
+    s = dict_or_empty(dict_or_empty(v).get("data")) or dict_or_empty(v)
+    title = one_line(s.get("title"), 70) or "OpenCode"
+    push_each(lambda zh: {
+        "title": ("⌨️ " + title)[:80], "tag": "oc-" + sid, "url": "/chat.html#oc=" + sid,
+        "body": ("OpenCode 做完了。" if zh else "OpenCode has finished.") if done else
+        ("OpenCode 在等你回答。" if zh else "OpenCode is waiting for your answer.")})
 
 
 # ---------------------------------------------------------------------- messages between friends
@@ -3366,22 +3742,13 @@ class FriendsKeeper:
 
 
 def push_friend(fid: str, name: str) -> None:
-    friends_push(lambda zh: {"title": ("💬 " + name)[:80], "body": "给你发来了消息。" if zh else "Sent you a message.",
+    push_each(lambda zh: {"title": ("💬 " + name)[:80], "body": "给你发来了消息。" if zh else "Sent you a message.",
                              "tag": "friend-" + fid, "url": "/chat.html#with=" + fid})
 
 
 def push_device(label: str) -> None:
-    friends_push(lambda zh: {"title": "新设备" if zh else "New Device", "tag": "friends-device", "url": "/chat.html",
+    push_each(lambda zh: {"title": "新设备" if zh else "New Device", "tag": "friends-device", "url": "/chat.html",
                              "body": ("“%s”想显示你和朋友的消息。是你吗？" if zh else "“%s” asks to show your messages with friends. Is it you?") % label[:60]})
-
-
-def friends_push(build) -> None:
-    try:
-        subs = push_list()
-        if subs:
-            push_to(subs, lambda sub: build(sub.get("lang") == "zh"))
-    except Exception as e:              # noqa: BLE001
-        log("notifications: %s" % log_why(e))
 
 
 # --- the copy of the person's secret, and giving it to a new device (PROTOCOL.md "Adding a device")
@@ -5330,6 +5697,25 @@ class Asks:
                 finally:
                     a.pop("health_context", None)
                     self.set(aid, status="error", error=err, ended=now(), upload=[])
+        if not a.get("cancel"):
+            spawn(self.tell, aid)
+
+    def tell(self, aid: str) -> None:
+        """A notification for an answer nobody has come for (see "a reply that finishes while nobody is looking")."""
+        a = self.get(aid) or {}
+        t = a.get("ended") or now()
+        if not push_list():
+            return
+        time.sleep(ASK_CALM if a.get("agent") else REPLY_CALM)
+        if looked_since(aid, t) or looked_since(EVERYTHING_ID, t):
+            return
+        done, title = a.get("status") == "done", str(dict_or_empty(a.get("chat")).get("title") or EVERYTHING_TITLE)
+        who = one_line(a.get("via"), 30) if a.get("agent") else ""
+        push_each(lambda zh: {
+            "title": ("💭 " + title)[:80], "tag": "ask-" + aid, "url": "/chat.html#chat=" + EVERYTHING_ID,
+            "body": (("%s 的请求做完了。" % who if zh else "%s's request is done." % who) if who else
+                     "回答写好了。" if zh else "Your answer is ready.") if done else
+            ("请求没能完成，打开 Everything 查看原因。" if zh else "The request didn't finish. Open Everything to see why.")})
 
     def stopped(self, a: dict) -> None:
         if a.get("cancel"):
@@ -5680,6 +6066,13 @@ class EverythingMCP:
         self.lock = threading.Lock()
         self.sessions = {}                  # Mcp-Session-Id -> the caller's name
 
+    @staticmethod
+    def got(a: Optional[dict]) -> Optional[dict]:
+        """The agent that asked has its answer: no notification for it."""
+        if a and a.get("ended"):
+            looked(a["id"])
+        return a
+
     def handle(self, msg, session: str, app: str = ""):
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, ""
@@ -5735,9 +6128,9 @@ class EverythingMCP:
             a = asks().start(str(args.get("message") or ""), str(args.get("chat") or ""), None, via,
                              model=str(args.get("model") or ""), minutes=args.get("max_minutes"),
                              files=args.get("files"), context=str(args.get("context") or ""), agent=True)
-            return ask_reply(asks().wait(a["id"], wait))
+            return ask_reply(self.got(asks().wait(a["id"], wait)))
         if name == "check_ask":
-            return ask_reply(asks().wait(str(args.get("id") or ""), wait))
+            return ask_reply(self.got(asks().wait(str(args.get("id") or ""), wait)))
         if name == "cancel_ask":
             a = asks().cancel(str(args.get("id") or ""), via)
             if a and a.get("status") not in ("done", "error"):
@@ -8303,7 +8696,7 @@ def make_handler(home: Home):
             if p == ["info"] and method == "GET":
                 feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
                          "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range",
-                         "ask-files"]
+                         "ask-files", "push-app", "push-replies"]
                 try:
                     friend_lib()
                     feats += ["friends"]
@@ -8634,6 +9027,8 @@ def make_handler(home: Home):
                 except ValueError:
                     wait = 0.0
                 a = asks().wait(p[1], min(wait, 25.0)) if ASK_ID.match(p[1]) else None
+                if a and a.get("ended"):
+                    looked(p[1])
                 return self.send(200, asks().public(a)) if a else self.send(404, {"error": "no such request"})
             return self.send(404, {"error": "not found"})
 
@@ -8658,8 +9053,9 @@ def make_handler(home: Home):
                 return self.send(200, oc_models())
             if p == ["sessions"] and method == "POST":
                 b = self.body()
-                return self.send(200, {"id": oc_new(str(b.get("directory") or ""), str(b.get("text") or ""),
-                                                    b.get("images"), b.get("model"))})
+                sid = oc_new(str(b.get("directory") or ""), str(b.get("text") or ""), b.get("images"), b.get("model"))
+                spawn(oc_follow, sid)
+                return self.send(200, {"id": sid})
             if len(p) < 2 or p[0] != "sessions" or not OC_SID.match(p[1]):
                 return self.send(404, {"error": "not found"})
             sid = p[1]
@@ -8675,6 +9071,8 @@ def make_handler(home: Home):
                 except ValueError:
                     wait = 0.0
                 end = now() + wait
+                if (q.get("away") or [""])[0] != "1":
+                    looked("oc:" + sid)
                 while True:
                     view = oc_view(sid)
                     stamp = oc_stamp(view)
@@ -8688,6 +9086,7 @@ def make_handler(home: Home):
             if p[2:] == ["prompt"] and method == "POST":
                 b = self.body()
                 oc_prompt(sid, str(b.get("text") or ""), b.get("images"))
+                spawn(oc_follow, sid)
                 return self.send(200, {"ok": True})
             if p[2:] == ["earlier"] and method == "GET":
                 cursor = (q.get("cursor") or [""])[0]
@@ -9030,19 +9429,24 @@ def make_handler(home: Home):
                     _, key = vapid_key()
                 except Fail as e:
                     return self.send(200, {"ok": False, "error": str(e), "key": "", "devices": []})
-                return self.send(200, {"ok": True, "key": key, "devices": [
-                    {"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)} for s in push_list()]})
+                return self.send(200, {"ok": True, "key": key, "app": sorted(apns_conf()["keys"]), "devices": [
+                    dict({"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)}, **({"app": True} if s.get("apns") else {}))
+                    for s in push_list()]})
             if p == ["subscribe"] and method == "POST":
                 b = self.body()
                 push_lib()
                 return self.send(200, push_add(b.get("subscription"), b.get("label", ""), b.get("lang", "en")))
+            if p == ["device"] and method == "POST":        # the iPhone app (APNs)
+                b = self.body()
+                push_lib()
+                return self.send(200, push_add_app(b))
             if p == ["test"] and method == "POST":
                 pid = str(self.body().get("id") or "")
                 sub = next((s for s in push_list() if s.get("id") == pid), None)
                 if not sub:
                     return self.send(404, {"error": "this device is not getting notifications"})
                 zh = sub.get("lang") == "zh"
-                r = push_to([sub], lambda s: {"title": "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
+                r = push_to([sub], lambda s: {"title": "Local AI" if s.get("apns") else "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
                                               "body": "这台设备可以收到通知了。" if zh else "Notifications work on this device."})
                 return self.send(200, {"ok": r["sent"] == 1, "status": r["codes"][0], "gone": r["gone"] == 1})
             if len(p) == 1 and method == "DELETE":
@@ -9105,6 +9509,8 @@ def make_handler(home: Home):
                 return self.send(200, chat_list())
             if len(p) == 1 and method == "GET":
                 c = chat_get(p[0])
+                if p[0] == EVERYTHING_ID:
+                    looked(EVERYTHING_ID)
                 if c and (q.get("part") or [""])[0] == "1":
                     c = part_chat(c, self.num(q, "since", 0), int(self.num(q, "least", 0)),
                                   (q.get("ctx") or [""])[0] == "1", (q.get("from") or [""])[0])
@@ -9121,7 +9527,10 @@ def make_handler(home: Home):
                 got = chat_pic(c, p[2], int(p[3])) if c else None
                 return self.send_file(got[0], got[1]) if got else self.send(404, {"error": "no such picture"})
             if len(p) == 1 and method == "PUT":
-                r = chat_put(p[0], self.body())
+                b = self.body()
+                r = chat_put(p[0], b)
+                if r["ok"] and b.get("stub") is not True:
+                    reply_saved(p[0], b, (q.get("away") or [""])[0] == "1")
                 return self.send(200 if r["ok"] else 409, r)
             if len(p) == 1 and method == "DELETE":
                 chat_delete(p[0])
@@ -9243,6 +9652,12 @@ def serve(port: Optional[int] = None, ready=None) -> None:
             except Exception as e:  # noqa: BLE001 — never keep the home base from starting
                 log("everything: %s" % log_why(e))
     SERVING[0] = True                   # from now on, work that says no person is a bug (see me())
+    for p in people_all():
+        with as_person(p):
+            try:
+                replies_recover()
+            except Exception as e:  # noqa: BLE001 — never keep the home base from starting
+                log("notifications: %s" % log_why(e))
     threading.Thread(target=home.scheduler, daemon=True).start()
     log("home base listening on 127.0.0.1:%d" % srv.server_address[1])
     if ready:
@@ -9912,6 +10327,33 @@ def main(argv: list) -> int:
                                                   "on" if b.get("on") else "off", ", ".join(browser_sites())))
             return 0
         raise Fail("usage: browser setup | status")
+    if cmd == "push":
+        if rest[:2] == ["key", "off"] and len(rest) == 2:
+            had = APNS_FILE.exists()
+            APNS_FILE.unlink(missing_ok=True)
+            print("Apple's key is gone from this computer: the iPhone app gets no notifications." if had else "There was none.")
+            return 0
+        if rest[:1] == ["key"]:
+            args, opt = rest[1:], {}
+            while len(args) > 1:
+                if args[-2] not in ("--team", "--env", "--id") or args[-2] in opt:
+                    break
+                opt[args[-2]] = args[-1]
+                args = args[:-2]
+            if len(args) != 1 or args[0].startswith("-") or "--team" not in opt:
+                raise Fail("usage: push key FILE.p8 --team TEAMID [--env sandbox|production] [--id KEYID] | push key off")
+            print(apns_set(args[0], opt["--team"], opt.get("--env", "sandbox"), opt.get("--id", "")))
+            print("Saved in %s. The home base uses it from now on; the app turns notifications on the next time it opens." % APNS_FILE)
+            return 0
+        if rest:
+            raise Fail("usage: push | push key FILE.p8 --team TEAMID [--env sandbox|production] | push key off")
+        c = apns_conf()
+        print("Apple's key for the iPhone app: %s" % (", ".join("%s (key %s, team %s)" % (e, k["id"], c["team"]) for e, k in sorted(c["keys"].items()))
+                                                       or "none"))
+        for x in push_list():
+            print("  %s%s, since %s" % (x.get("label") or "?", " (the app, %s)" % x["apns"]["env"] if x.get("apns") else "",
+                                        dt.datetime.fromtimestamp(x.get("added") or 0).strftime("%Y-%m-%d")))
+        return 0
     if cmd == "uninstall":
         uninstall()
         return 0
@@ -10042,7 +10484,7 @@ def selftest() -> int:
     """Offline: a fake host, a temp ~/.local_ai and the real home base server on a spare port."""
     global HOME, MEM, NOTES, PROFILE, CHATS, SCHEDULES, RESULTS, HEALTH_FILE, FRIENDS, STATE, HB_CONF, HB_KEY, LOGS
     global PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL, BROWSER_DIR, OPENCODE_CONFIG, HB_NEXT_KEY, KEYREQ_SEEN, ASKS
-    global OC_SERVICE
+    global OC_SERVICE, APNS_FILE, APNS_AT, REPLY_CALM, REPLY_LOST_S, ASK_CALM, OC_FOLLOW_EVERY
     tmp = Path(tempfile.mkdtemp(prefix="local-ai-assist-test-"))
     OPENCODE_CONFIG = tmp / "opencode" / "opencode.jsonc"     # never the real one
     OC_SERVICE = tmp / "opencode-service.json"                 # nor the real OpenCode service
@@ -10054,6 +10496,8 @@ def selftest() -> int:
     FRIENDS = tmp / "friends"
     HB_CONF, HB_KEY, LOGS = tmp / "homebase.json", tmp / "homebase.key", tmp / "logs"
     PUSH_SUBS, VAPID_FILE, PUSH_ALLOW_LOCAL = tmp / "push.json", tmp / "vapid.json", True
+    APNS_FILE, APNS_AT = tmp / "apns.json", {"sandbox": "http://127.0.0.1:9", "production": "http://127.0.0.1:9"}   # never Apple's
+    REPLY_CALM, REPLY_LOST_S, ASK_CALM, OC_FOLLOW_EVERY = 0.8, 1.5, 0.9, 0.1
     BROWSER_DIR = tmp / "browser"
     ASKS = tmp / "everything" / "asks.json"
     os.environ["LOCAL_AI_NO_LAUNCHD"] = "1"
@@ -10109,6 +10553,9 @@ def selftest() -> int:
                 return self.reply(200, {"requests": seen.get("reqs", [])})
             if p == "/v1/models":
                 return self.reply(200, {"data": [{"id": "local-ai-mistral-5-nano-95b-a7b-openuncensored"}, {"id": "other"}]})
+            if p in seen.get("states", ()):           # a reply that is followed for its notification
+                time.sleep(0.05)
+                return self.reply(200, {"status": seen["states"][p]})
             if p == "/v1/chat/jobs":                  # live_chat looks for its job here
                 return self.reply(200, {"object": "list", "data": [{"id": "cj1", "resume": seen.get("resume", "")}]})
             if p == "/v1/chat/jobs/cj1":
@@ -12015,7 +12462,6 @@ def selftest() -> int:
         atomic_write(OC_SERVICE, json.dumps({"url": "http://192.0.2.9:4000", "password": "oc-pass"}))
         ok(not http("GET", hb + "/api/opencode", H)[1]["running"], "opencode: only a service on this computer is used")
         atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "oc-pass"}))
-        fakeoc.shutdown()
 
         # --- the browser: a stand-in for Playwright MCP behind the real guard
         stub, did = tmp / "browserstub.py", tmp / "browserstub.log"
@@ -12305,7 +12751,276 @@ def selftest() -> int:
             ok([d["label"] for d in http("GET", hb + "/api/push", H)[1]["devices"]] == ["iPhone"],
                "a device whose browser dropped it (410) is forgotten")
             ok(http("DELETE", hb + "/api/push/" + pid, H)[1]["ok"] and not push_list(), "a device turns it off")
+            # --- the iPhone app: the same messages through Apple (APNs), locked with the app's own keys
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+            apple = {"got": [], "say": (200, "")}
+
+            class Apns(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *a):
+                    pass
+
+                def do_POST(self):
+                    body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    apple["got"].append({"path": self.path, "h": {k.lower(): x for k, x in self.headers.items()}, "body": body})
+                    st, why = apple["say"].pop(0) if isinstance(apple["say"], list) else apple["say"]
+                    if self.path.endswith("0" * 64):
+                        st, why = apple.get("check", (400, "BadDeviceToken"))
+                    data = json.dumps({"reason": why}).encode() if why else b""
+                    self.send_response(st)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            asvc = ThreadingHTTPServer(("127.0.0.1", 0), Apns)
+            threading.Thread(target=asvc.serve_forever, daemon=True).start()
+            APNS_AT = {"sandbox": "http://127.0.0.1:%d" % asvc.server_address[1], "production": "http://127.0.0.1:9"}
+            from cryptography.hazmat.primitives import serialization as _ser
+            teamkey = c["ec"].generate_private_key(c["ec"].SECP256R1())
+            pem = teamkey.private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption()).decode()
+            p8 = tmp / "AuthKey_ABCDE12345.p8"
+            p8.write_text(pem)
+
+            def refused(fn, *a):
+                try:
+                    fn(*a)
+                except Fail as e:
+                    return str(e)
+                return ""
+            dev = {"token": "ab" * 32, "env": "sandbox", "bundle": APNS_APP, "p256dh": b64u(ua_pub), "auth": b64u(ua_auth),
+                   "label": "iPhone · Local AI", "lang": "en"}
+            ok(http("GET", hb + "/api/push", H)[1]["app"] == [] and "push-app" in http("GET", hb + "/api/info", H)[1]["features"],
+               "app notifications: the home base can take a device, and says it has no key from Apple yet")
+            st, v = http("POST", hb + "/api/push/device", H, dev)
+            ok(st == 200 and v["ok"] and not v["ready"], "app notifications: a device before there is a key is kept, and told")
+            ok(http("POST", hb + "/api/push/test", H, {"id": v["id"]})[1]["ok"] is False and not apple["got"],
+               "app notifications: nothing goes out without a key")
+            for bad in (dict(dev, token="xyz"), dict(dev, env="elsewhere"), dict(dev, bundle="a b"), dict(dev, p256dh="AAAA"),
+                        dict(dev, token="../" + "ab" * 32)):
+                ok(http("POST", hb + "/api/push/device", H, bad)[0] == 400, "app notifications: refused: %s" % bad)
+            ok("--team" in refused(apns_set, str(p8), "nope"), "app notifications: the team's id is asked for by name")
+            plain = tmp / "key.p8"
+            plain.write_text(pem)
+            ok("which key" in refused(apns_set, str(plain), "TEAM123456"), "app notifications: a renamed file needs the key's id")
+            (tmp / "AuthKey_ZZZZZ12345.p8").write_text("not a key")
+            ok("not one of Apple's" in refused(apns_set, str(tmp / "AuthKey_ZZZZZ12345.p8"), "TEAM123456"), "app notifications: not a key")
+            apple["check"] = (403, "InvalidProviderToken")
+            ok("doesn't take" in refused(apns_set, str(p8), "TEAM123456") and not APNS_FILE.exists(),
+               "app notifications: a key Apple refuses isn't kept")
+            apple.pop("check")
+            ran, real_run = [], subprocess.run
+
+            def spy(cmd, *a, **k):
+                ran.append((cmd, k.get("input") or b""))
+                return real_run(cmd, *a, **k)
+            subprocess.run = spy
+            try:
+                ok(apns_set(str(p8), "team123456") == "Apple takes this key." and APNS_FILE.stat().st_mode & 0o77 == 0
+                   and http("GET", hb + "/api/push", H)[1]["app"] == ["sandbox"], "app notifications: Apple's key, checked and kept")
+                st, v = http("POST", hb + "/api/push/device", H, dev)
+                n, g = len(apple["got"]), {}
+                r = http("POST", hb + "/api/push/test", H, {"id": v["id"]})[1]
+            finally:
+                subprocess.run = real_run
+            g = apple["got"][-1]
+            ok(v["ready"] and r["ok"] and len(apple["got"]) == n + 1 and g["path"] == "/3/device/" + "ab" * 32
+               and g["h"]["apns-topic"] == APNS_APP and g["h"]["apns-push-type"] == "alert"
+               and int(g["h"]["apns-expiration"]) > now(), "app notifications: the test reaches Apple: %s" % r)
+            ok(all(cmd[1:] == ["-q", "--config", "-"] for cmd, _ in ran) and any(b"bearer" in x for _, x in ran),
+               "app notifications: nothing secret in a command's arguments, which every account can read")
+            hd, cl, sig = g["h"]["authorization"][7:].split(".")
+            raw = unb64u(sig)
+            teamkey.public_key().verify(encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
+                                        (hd + "." + cl).encode(), c["ec"].ECDSA(c["hashes"].SHA256()))
+            ok(json.loads(unb64u(hd)) == {"alg": "ES256", "kid": "ABCDE12345"} and json.loads(unb64u(cl))["iss"] == "TEAM123456",
+               "app notifications: signed for Apple as its documents say")
+            body = json.loads(g["body"])
+            inner = open_push(base64.b64decode(body["m"]))
+            ok(inner["body"] == "Notifications work on this device." and body["aps"]["mutable-content"] == 1
+               and body["aps"]["alert"]["body"] == APNS_LINE["en"] and b"work on this device" not in g["body"]
+               and len(g["body"]) < 4096, "app notifications: Apple gets a neutral line; the app can open the message")
+            ok("test" not in g["h"]["apns-collapse-id"] and re.fullmatch(r"[0-9a-f]{32}", g["h"]["apns-collapse-id"]),
+               "app notifications: not even the message's kind is readable")
+            first = g["h"]["authorization"]
+            http("POST", hb + "/api/push/test", H, {"id": v["id"]})
+            ok(apple["got"][-1]["h"]["authorization"] == first, "app notifications: one sign-in for a while, as Apple wants")
+            apple["say"] = [(403, "ExpiredProviderToken"), (200, "")]
+            ok(http("POST", hb + "/api/push/test", H, {"id": v["id"]})[1]["ok"]
+               and apple["got"][-1]["h"]["authorization"] != first, "app notifications: a new sign-in when Apple says it is too old")
+            apple["say"] = (200, "")
+            st, v2 = http("POST", hb + "/api/push/device", H, dict(dev, token="cd" * 32, lang="zh"))
+            ok(v2["id"] == v["id"] and [x["apns"]["token"] for x in push_list() if x.get("apns")] == ["cd" * 32],
+               "app notifications: a new address for the same app takes the old one's place")
+            http("POST", hb + "/api/push/subscribe", H, {"subscription": sub, "label": "Mac", "lang": "en"})
+            n = len(got)
+            push_schedule_done({"id": "s1", "name": "Rubbish day"}, "done", "", "sched-x")
+            inner = open_push(base64.b64decode(json.loads(apple["got"][-1]["body"])["m"]))
+            ok(inner["title"] == "⏰ Rubbish day" and inner["body"].startswith("已完成") and len(got) == n + 1,
+               "app notifications: the app and a browser get the same news, each in its language")
+
+            # --- a reply that finishes while nobody is looking
+            def news(what, wait=3.0):
+                """The next message to the app, or None within `wait`."""
+                end = now() + wait
+                while now() < end:
+                    if len(apple["got"]) > what:
+                        return open_push(base64.b64decode(json.loads(apple["got"][what]["body"])["m"]))
+                    time.sleep(0.03)
+                return None
+
+            def saved(cid, mid, status, kind="chat", live=True, task="", q="", at=None, title="Garden"):
+                t = ms(now())
+                m = {"id": mid, "role": "assistant", "content": "", "status": status, "kind": kind}
+                if task:
+                    m["agent"] = {"id": task}
+                saved.t = max(t, getattr(saved, "t", 0) + 1)
+                b = {"id": cid, "title": title, "updated": saved.t, "messages": [{"id": "u" + mid, "role": "user", "content": "hi"}, m]}
+                if live:
+                    b["live"] = {"msg": mid, "device": "phone", "started": t if at is None else at, "resume": "ios-" + mid}
+                st, v = http("PUT", hb + "/api/chats/" + cid + q, H, b)
+                ok(st == 200, "saved: %s" % v)
+            jobp, taskp = "/v1/chat/jobs/cj1", "/tasks/v1/agent/tasks/agent_push0001"
+            seen["states"] = {jobp: "running", taskp: "running"}
+            http("POST", hb + "/api/push/device", H, dev)
+            n, seen["resume"] = len(apple["got"]), "ios-m1"
+            saved("chat-push01", "m1", "waiting")
+            ok(news(n, 0.6) is None, "a reply being written: nothing yet")
+            seen["states"][jobp] = "done"
+            m = news(n)
+            ok(m and "Garden" in m["title"] and m["body"] == "Your reply is ready." and m["url"] == "/chat.html#chat=chat-push01&msg=m1",
+               "a reply finished on the host while the phone slept: told: %s" % m)
+            ok(news(n + 1, 1.6) is None, "once")
+            seen["states"][jobp], seen["resume"] = "running", "ios-m2"
+            n = len(apple["got"])
+            saved("chat-push01", "m2", "waiting")
+            time.sleep(0.2)
+            seen["states"][jobp] = "done"
+            time.sleep(0.65)            # the home base has seen that it is done and waits for a device to save it
+            saved("chat-push01", "m2", "done", live=False)
+            ok(news(n, 1.0) is None, "a device that has the finished reply already: nobody is told")
+            seen["states"][jobp], seen["resume"] = "running", "ios-m3"
+            saved("chat-push01", "m3", "waiting")
+            saved("chat-push01", "m3", "done", live=False, q="?away=1")
+            m = news(n)
+            ok(m and m["url"].endswith("msg=m3"), "a page in a tab nobody sees has it: told")
+            ok(news(n + 1, 1.6) is None, "and once")
+            n, seen["states"][jobp], seen["resume"] = len(apple["got"]), "running", "ios-m4"
+            saved("chat-push01", "m4", "waiting")
+            saved("chat-push01", "m4", "stopped", live=False, q="?away=1")
+            ok(news(n, 1.6) is None, "a reply the person stopped: nothing")
+            seen["resume"] = "ios-m5"
+            saved("chat-push01", "m5", "waiting")
+            seen["states"][jobp] = "cancelled"
+            ok(news(n, 1.6) is None, "nor one stopped on the host")
+            seen["resume"] = "someone-else"
+            saved("chat-push01", "m6", "waiting")
+            ok(news(n, 2.6) is None and (OWNER.id, "chat-push01") not in REPLIES, "one that never reached the host is given up")
+            saved("chat-push01", "m7", "waiting", at=ms(now()) - 6 * 3600000)
+            ok((OWNER.id, "chat-push01") not in REPLIES, "one from six hours ago isn't followed")
+            saved("chat-push02", "a1", "waiting", kind="agent", title="Trips")
+            ok(news(n, 0.4) is None, "an agent's task: followed before its device knows its name")
+            saved("chat-push02", "a1", "streaming", kind="agent", task="agent_push0001", title="Trips")
+            seen["states"][taskp] = "failed"
+            m = news(n)
+            ok(m and "Trips" in m["title"] and "didn't finish" in m["body"], "an agent's task that failed: told as that: %s" % m)
+            n = len(apple["got"])
+            seen["states"][taskp] = "running"
+            saved("chat-push02", "a2", "streaming", kind="agent", task="agent_push0001", title="Trips")
+            with LOOK_LOCK:
+                w = REPLIES.pop((OWNER.id, "chat-push02"))      # as after a restart
+            w.over.set()
+            seen["states"][taskp] = "done"
+            replies_recover()
+            ok((news(n) or {}).get("url", "").endswith("msg=a2"), "a restart of the home base: the reply is found again and told")
+            n = len(apple["got"])
+            chat_delete("chat-push02")
+            push_reply("chat-push02", "a2", True)
+            ok(news(n, 0.3) is None, "a chat deleted meanwhile: nothing")
+            hold = push_list()
+            push_save([])
+            saved("chat-push01", "m8", "waiting")
+            ok((OWNER.id, "chat-push01") not in REPLIES, "with no device to tell, the host isn't asked")
+            push_save(hold)
+
+            # --- Everything's answers
+            n, a0 = len(apple["got"]), asks()
+            for k, x in (("ask_00000000000000a1", {}), ("ask_00000000000000a2", {}), ("ask_00000000000000a3", {"agent": True, "via": "Claude"}),
+                         ("ask_00000000000000a4", {"agent": True, "via": "Claude"})):
+                a0.items[k] = dict({"id": k, "status": "done", "started": now(), "ended": now(), "via": "", "agent": False,
+                                    "chat": {"id": EVERYTHING_ID, "title": "Everything"}}, **x)
+            a0.tell("ask_00000000000000a1")
+            m = news(n)
+            ok(m and m["body"] == "Your answer is ready." and m["url"] == "/chat.html#chat=everything", "Everything: an answer nobody came for: %s" % m)
+            t = threading.Timer(0.1, lambda: http("GET", hb + "/api/chats/everything?part=1", H))
+            a0.items["ask_00000000000000a2"]["ended"] = now()
+            t.start()
+            a0.tell("ask_00000000000000a2")
+            ok(news(n + 1, 0.3) is None, "Everything: a page that shows it: nothing")
+            a0.items["ask_00000000000000a4"]["ended"] = now()
+            EVERYTHING_MCP.got(a0.items["ask_00000000000000a4"])
+            a0.tell("ask_00000000000000a4")
+            ok(news(n + 1, 0.3) is None, "Everything: the agent that asked has its answer: nothing")
+            a0.items["ask_00000000000000a3"]["ended"] = now()
+            a0.tell("ask_00000000000000a3")
+            ok((news(n + 1) or {}).get("body") == "Claude's request is done.", "Everything: an agent that never came back: told whose it was")
+            for k in list(a0.items):
+                if k.startswith("ask_00000000000000a"):
+                    del a0.items[k]
+
+            # --- OpenCode sessions
+            opencode_save(on=True)
+            atomic_write(OC_SERVICE, json.dumps({"url": "http://127.0.0.1:%d" % fakeoc.server_address[1], "password": "oc-pass"}))
+            n = len(apple["got"])
+            ocs.update(busy=True, perm=False, form=False)
+            op = hb + "/api/opencode/sessions/ses_garden0001"
+            ok(http("POST", op + "/prompt", H, {"text": "water it"})[0] == 200, "opencode: a message")
+            ok(news(n, 0.5) is None, "opencode: working: nothing yet")
+            ocs["perm"] = True
+            m = news(n)
+            ok(m and "watering timer" in m["title"] and "waiting for your answer" in m["body"] and m["url"] == "/chat.html#oc=ses_garden0001",
+               "opencode: it needs an OK: %s" % m)
+            ok(news(n + 1, 1.6) is None, "opencode: asked once")
+            ocs.update(perm=False, busy=False)
+            ok((news(n + 1) or {}).get("body") == "OpenCode has finished.", "opencode: finished: told")
+            end = now() + 3
+            while (OWNER.id, "oc:ses_garden0001") in REPLIES and now() < end:
+                time.sleep(0.02)
+            n = len(apple["got"])
+            ocs["busy"] = True
+            http("POST", op + "/prompt", H, {"text": "again"})
+            time.sleep(0.3)
+            ocs["busy"] = False
+            for _ in range(16):
+                http("GET", op, H)
+                time.sleep(0.08)
+            ok(news(n, 1.6) is None, "opencode: a page that shows the session: nothing")
+            ocs["busy"] = True
+            http("POST", op + "/prompt", H, {"text": "once more"})
+            time.sleep(0.3)
+            ocs["busy"] = False
+            for _ in range(16):
+                http("GET", op + "?away=1", H)
+                time.sleep(0.08)
+            ok((news(n) or {}).get("body") == "OpenCode has finished.", "opencode: a page in a tab nobody sees: told")
+            opencode_save(on=False)
+
+            # --- what Apple says of a device that is gone
+            apple["say"] = (410, "Unregistered")
+            pid = next(x["id"] for x in push_list() if x.get("apns"))
+            ok(http("POST", hb + "/api/push/test", H, {"id": pid})[1]["gone"] and not [x for x in push_list() if x.get("apns")],
+               "app notifications: a deleted app's device is forgotten")
+            apple["say"] = (200, "")
+            seen.pop("states", None)
+            seen["resume"] = ""
+            for x in push_list():
+                push_remove(x["id"])
+            for cid in ("chat-push01",):
+                chat_delete(cid)
+            APNS_FILE.unlink()
+            asvc.shutdown()
             psvc.shutdown()
+        fakeoc.shutdown()
         # --- key requests: an approver's home base announces each new one, once
         sent, real = [], (push_list, push_to)
         globals()["push_list"] = lambda: [{"endpoint": "https://push.example/x", "lang": "en"}]
