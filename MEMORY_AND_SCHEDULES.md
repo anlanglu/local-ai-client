@@ -364,13 +364,14 @@ tells you it can't schedule anything, instead of pretending.
 
 A home base can notify your phone or computer, even with the chat page closed, when:
 - a schedule has run;
-- a reply, an answer from Everything or an OpenCode session you wrote to from the page finishes
-  while you're away (home base version 2026-12-29-0100 or later). If you still have it on the
-  screen, nothing is sent; if you stopped it, neither;
+- a chat reply, agent task, Everything answer or an OpenCode session you wrote to from the page
+  finishes while you're away (home base version 2026-12-29-0100 or later). If you still have it
+  on the screen, nothing is sent; if you stopped it, neither;
 - an OpenCode session needs your answer, or the browser needs your OK;
 - a friend writes to you.
 
-Tap the notification to open it.
+Tap the notification to open the result. Chat and agent links name the exact message, so a newer
+reply in the same chat does not hide it.
 
 1. **iPhone or iPad only:** open the chat page in Safari, tap Share → **Add to Home Screen**,
    then open the chat from that new icon. Apple allows notifications only there. That copy
@@ -383,13 +384,28 @@ Do this on each device you want notified. Settings lists the other devices that 
 a button to remove each one. Signing out turns them off on that device.
 
 What a notification shows: the name of the schedule, chat or friend, and what happened ("⏰ Card
-statements · Done. Tap to read the result."), never the result or the message itself. It goes through your browser's push
-service (Apple, Google or Mozilla). The home base encrypts it for your device, so that service
-can't read it.
+statements · Done. Tap to read the result."), never the result or the message itself. Browser
+notifications go through your browser's push service (Apple, Google or Mozilla). The home base
+encrypts them for your device, so that service can't read them.
 
-The home base installer adds what this needs: Python's `cryptography` package, from PyPI,
-in `~/.local_ai/pylib`. A home base set up before 2026-12-10 needs the installer run again. If
-the download fails, notifications stay off; everything else works.
+The native iOS app uses APNs instead. A paid Apple Developer account is needed for APNs; the
+free-account app still works with foreground updates, the daily Health upload and Web Push.
+Create an APNs key (`.p8`) with push notifications capability, then run on the home base:
+
+```sh
+~/.local_ai/bin/local-ai-assist home apns set TEAM_ID KEY_ID /path/AuthKey_KEYID.p8
+~/.local_ai/bin/local-ai-assist home apns status
+```
+
+The command saves the provider in the same per-person, sealed `push.json` as browser devices;
+the private key is never returned by the API. Production is the default; add `--sandbox` for
+a sandbox provisioning profile. The installer also adds the optional `httpx[http2]` package
+that APNs needs. If that download fails, APNs stays off and the existing notification and
+Health paths continue to work.
+
+The home base installer adds what browser notifications need: Python's `cryptography` package,
+from PyPI, in `~/.local_ai/pylib`. A home base set up before 2026-12-10 needs the installer run
+again. If the download fails, notifications stay off; everything else works.
 
 **The iPhone app** gets the same notifications, through Apple's own service for apps. That takes a
 signing key of the app's developer team, which only a paid Apple Developer membership can make:
@@ -952,11 +968,13 @@ see "A Windows PC as your home base" above.
   had those ids (it was busy in the chat) gets them merged back in, not dropped; the reply
   says `"merged": true` and the page fetches the merged copy. A copy that had them and
   removed them keeps them removed.
-- Notifications are Web Push: RFC 8291 encryption (checked against the RFC's own example)
-  and VAPID (RFC 8292). The signing key is `~/.local_ai/vapid.json` (600) and devices are in
-  `~/.local_ai/push.json`; the home base sends only to Apple's, Google's, Mozilla's and
-  Microsoft's push services. A device its browser dropped (404/410) is forgotten. The chat
-  page side is `timeshare-website/chat.js` (search "notifications") and `chat-sw.js`.
+- Notifications are Web Push for browsers (RFC 8291 encryption, checked against the RFC's own
+  example, and VAPID, RFC 8292) and APNs for the native app. The signing key is
+  `~/.local_ai/vapid.json` (600) and devices/provider are in the per-person sealed
+  `~/.local_ai/push.json`; browser sends go only to Apple's, Google's, Mozilla's and Microsoft's
+  push services. A device its service dropped (404/410) is forgotten. The chat page side is
+  `timeshare-website/chat.js` (search "notifications") and `chat-sw.js`; the app registers its
+  token with `POST /api/push/device`.
 - Test the home base installer without touching launchd or Tailscale:
   `HOME=<scratch> LOCAL_AI_NO_LAUNCHD=1 ./local-ai-homebase-install.sh --no-serve`.
 - Devices open the home base with `SHA-256("mtplx-home:" + key)` (`home_token` in
