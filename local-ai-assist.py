@@ -5461,10 +5461,10 @@ def everything_change(fn) -> dict:
                    "model": "", "system": "", "created": t, "updated": t, "active": t, "messages": []}
         fn(cur)
         cur["updated"] = max(t, (cur.get("updated") or 0) + 1)
-        title = str(cur.get("title") or EVERYTHING_TITLE)
-        messages = cur.get("messages") or []
         pwrite(chat_path(EVERYTHING_ID), json.dumps(cur, ensure_ascii=False))
-    push_chat_result(EVERYTHING_ID, title, messages)
+    # Everything has its own away-only notification in Asks.tell. Saving a stage
+    # here must not tell every device about every answer, including one that is
+    # already open on the screen.
     return cur
 
 
@@ -5881,7 +5881,7 @@ class Asks:
         reply = dict_or_empty(a.get("reply"))
         mid = str(reply.get("id") or "")
         if mid and mid in push_seen_ids():
-            return                          # everything_change already sent the exact-message alert
+            return                          # another notification path already sent this exact message
         done, title = a.get("status") == "done", str(dict_or_empty(a.get("chat")).get("title") or EVERYTHING_TITLE)
         who = one_line(a.get("via"), 30) if a.get("agent") else ""
         url = "/chat.html#chat=" + EVERYTHING_ID + ("&msg=" + mid if mid else "")
@@ -13331,6 +13331,13 @@ def selftest() -> int:
                 ok(len(sent) == 2 and sent[-1]["chat"] == EVERYTHING_ID
                    and sent[-1]["msg"] == "everything-push-3",
                    "an Everything answer notifies with its exact message")
+                # Saving the Everything chat is not itself a notification: Asks.tell
+                # sends only when nobody has come for the answer.
+                everything_reply = dict(reply, id="everything-push-4")
+                def add_everything(cur):
+                    cur["messages"] = list(cur.get("messages") or []) + [everything_reply]
+                everything_change(add_everything)
+                ok(len(sent) == 2, "saving Everything does not notify for every answer")
             finally:
                 globals()["push_list"], globals()["push_to"] = real_push_list, real_push_to
             psvc.shutdown()
