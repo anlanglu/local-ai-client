@@ -339,6 +339,8 @@ Commands
                                              things, sealed with their own key (see "people")
   home device                                a new device waits to show your messages with friends: pick its
                                              pictures here (a computer with a screen shows the question itself)
+  home apns set TEAM KEY_ID PATH [--sandbox] save the paid Apple Developer APNs provider (.p8 key)
+  home apns status                           show whether APNs is configured
   account setup | run | off [http://127.0.0.1:PORT]
                                              in the account of someone a home base is shared with, on the
                                              home base's own computer: their own OpenCode and browser, from
@@ -359,6 +361,9 @@ or a window: "weekdays 06:00-19:00 every 15m" (06:00, 06:15, ... 19:00 on weekda
 plus the MCP servers you connected in the chat page's Settings for that model). Without
 it the task is one plain chat reply. Either way it runs in the host's background queue,
 so it never makes a live chat wait.
+
+APNs (native iPhone notifications with a paid Apple Developer account) uses the optional
+`httpx[http2]` package as well; without it, Web Push and foreground updates continue as before.
 
 --quiet makes it a quiet check: a run that finds nothing to tell answers one "NOTHING TO REPORT"
 line, which is only recorded (when it checked, and what); only a run that found something or did
@@ -1238,8 +1243,8 @@ def person_revoke(why: str) -> None:
     e = everything_conf()
     if e.get("key") or e.get("agents") or e.get("apps"):
         everything_save(key="", agents=False, apps=[])
-    if push_list():
-        push_save([])
+    if push_list() or apns_list():
+        push_clear()
     if opencode_conf().get("on"):
         opencode_save(on=False)
     b = browser_conf()
@@ -2996,6 +3001,8 @@ VAPID_SUB = "https://luckysourdough.com"         # the contact address push serv
 PUSH_HOSTS = (".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com")
 PUSH_ALLOW_LOCAL = False                          # the selftest's fake push service only
 PUSH_MAX = 20                                     # devices per home base
+APNS_BUNDLES = {"ai.local.LocalAI", "com.luckysourdough.localai"}  # old and paid-team app topics
+APNS_TOKEN = re.compile(r"^[0-9a-fA-F]{32,256}$")
 _push_lib = {}
 
 
@@ -3023,6 +3030,7 @@ def push_lib() -> dict:
     except ImportError:
         raise Fail("notifications need the home base's latest update: run local-ai-homebase-install.sh on it again")
     _push_lib.update(ec=ec, hashes=hashes, AESGCM=AESGCM, dss=decode_dss_signature,
+                     serialization=serialization,
                      point=lambda key: key.public_bytes(serialization.Encoding.X962,
                                                         serialization.PublicFormat.UncompressedPoint))
     return _push_lib
@@ -3098,7 +3106,23 @@ def push_list() -> list:
 
 
 def push_save(subs: list) -> None:
-    pwrite(me().push, json.dumps({"subs": subs}, ensure_ascii=False, indent=1) + "\n")
+    # APNs devices and the optional provider live beside Web Push subscriptions.
+    # Reading the old object keeps them when a browser subscription changes.
+    v = pread_json(me().push, {})
+    if not isinstance(v, dict):
+        v = {}
+    v["subs"] = subs
+    pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
+
+
+def push_clear() -> None:
+    """Remove Web Push and APNs devices after a key replacement, keeping the provider."""
+    with Locked(me().push):
+        v = pread_json(me().push, {})
+        if not isinstance(v, dict):
+            v = {}
+        v["subs"], v["apns"] = [], []
+        pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
 
 
 def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
@@ -3127,17 +3151,145 @@ def push_add(sub: dict, label: str = "", lang: str = "en") -> dict:
 
 def push_remove(pid: str) -> bool:
     with Locked(me().push):
-        subs = push_list()
+        v = pread_json(me().push, {})
+        if not isinstance(v, dict):
+            v = {}
+        subs = [s for s in (v.get("subs") or []) if isinstance(s, dict)]
+        devices = [s for s in (v.get("apns") or []) if isinstance(s, dict)]
         keep = [s for s in subs if s.get("id") != pid]
-        if len(keep) != len(subs):
-            push_save(keep)
-        return len(keep) != len(subs)
+        keep_devices = [s for s in devices if s.get("id") != pid]
+        changed = len(keep) != len(subs) or len(keep_devices) != len(devices)
+        if changed:
+            v["subs"], v["apns"] = keep, keep_devices
+            pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
+        return changed
+
+
+def apns_provider() -> dict:
+    """The optional APNs provider. The per-person sealed file is preferred; the older
+    `push key` file remains a fallback so either setup command can send to either app."""
+    v = pread_json(me().push, {})
+    p = v.get("apns_provider") if isinstance(v, dict) else None
+    if isinstance(p, dict) and all(str(p.get(k) or "").strip() for k in ("team", "key_id", "private_key")):
+        return p
+    c = apns_conf()
+    keys = c.get("keys") if isinstance(c.get("keys"), dict) else {}
+    if c.get("team") and keys:
+        env = "production" if "production" in keys else next(iter(keys))
+        k = keys[env]
+        if isinstance(k, dict) and k.get("pem"):
+            return {"team": c["team"], "key_id": k.get("id") or "", "private_key": k["pem"],
+                    "production": env == "production"}
+    return p if isinstance(p, dict) else {}
+
+
+def apns_list() -> list:
+    v = pread_json(me().push, {})
+    return [s for s in (v.get("apns") if isinstance(v, dict) else None) or []
+            if isinstance(s, dict)]
+
+
+def apns_configured() -> bool:
+    p = apns_provider()
+    return all(str(p.get(k) or "").strip() for k in ("team", "key_id", "private_key"))
+
+
+def apns_add(token: str, bundle: str, label: str = "", lang: str = "en") -> dict:
+    token = str(token or "").strip().lower()
+    bundle = str(bundle or "")
+    if not APNS_TOKEN.fullmatch(token):
+        raise Fail("an APNs device token must be hexadecimal")
+    if bundle not in APNS_BUNDLES:
+        raise Fail("this app's APNs topic is not allowed")
+    pid = hashlib.sha256(("apns:" + token).encode("utf-8")).hexdigest()[:16]
+    with Locked(me().push):
+        v = pread_json(me().push, {})
+        if not isinstance(v, dict):
+            v = {}
+        devices = [s for s in (v.get("apns") or []) if isinstance(s, dict) and s.get("id") != pid]
+        old = next((s for s in (v.get("apns") or []) if isinstance(s, dict) and s.get("id") == pid), {})
+        devices.append({"id": pid, "token": token, "bundle": bundle,
+                        "label": re.sub(r"[\x00-\x1f]", "", str(label or ""))[:60] or "this iPhone",
+                        "lang": "zh" if lang == "zh" else "en",
+                        "added": old.get("added") or now(), "seen": now()})
+        v["apns"] = devices[-PUSH_MAX:]
+        pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
+        configured = all(str((v.get("apns_provider") or {}).get(k) or "").strip()
+                         for k in ("team", "key_id", "private_key"))
+    return {"ok": True, "id": pid, "configured": configured}
+
+
+def apns_configure(team: str, key_id: str, private_key: str, production: bool = False) -> dict:
+    """Save the paid Apple Developer provider. The private key stays in the sealed
+    per-person push file and is never returned by the API."""
+    team, key_id = str(team or "").strip(), str(key_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{1,64}", team) or not re.fullmatch(r"[A-Za-z0-9]{1,64}", key_id):
+        raise Fail("APNs team and key ids must be letters and numbers")
+    c = push_lib()                 # also validates the PEM with cryptography
+    try:
+        key = c["serialization"].load_pem_private_key(str(private_key or "").encode("utf-8"), password=None)
+    except (TypeError, ValueError) as e:
+        raise Fail("APNs needs a valid PEM private key: %s" % e)
+    if not isinstance(key, c["ec"].EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+        raise Fail("APNs needs an elliptic-curve P-256 private key")
+    provider = {"team": team, "key_id": key_id, "private_key": str(private_key),
+                "production": bool(production)}
+    with Locked(me().push):
+        v = pread_json(me().push, {})
+        if not isinstance(v, dict):
+            v = {}
+        v["apns_provider"] = provider
+        pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
+    return {"ok": True, "configured": True}
+
+
+def apns_auth() -> str:
+    """Token-based APNs authentication: an ES256 JWT with the provider's key id."""
+    p = apns_provider()
+    if not all(str(p.get(k) or "").strip() for k in ("team", "key_id", "private_key")):
+        raise Fail("APNs is not configured")
+    c = push_lib()
+    key = c["serialization"].load_pem_private_key(str(p["private_key"]).encode("utf-8"), password=None)
+    enc = lambda o: b64u(json.dumps(o, separators=(",", ":")).encode("utf-8"))
+    signed = enc({"alg": "ES256", "kid": p["key_id"]}) + "." + enc({"iss": p["team"], "iat": int(now())})
+    r, s = c["dss"](key.sign(signed.encode("ascii"), c["ec"].ECDSA(c["hashes"].SHA256())))
+    return signed + "." + b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+def apns_send(token: str, bundle: str, msg: dict, ttl: int = 86400) -> int:
+    """One APNs alert. APNs requires HTTP/2; httpx[http2] is installed by the
+    home-base installer. Without a paid provider or that package, return 0 and
+    leave the existing Web Push and foreground paths untouched."""
+    if not apns_configured():
+        return 0
+    push_lib()                 # also puts the installer's pylib on sys.path for httpx
+    try:
+        import httpx
+    except ImportError:
+        return 0
+    p = apns_provider()
+    host = "api.push.apple.com" if p.get("production") else "api.sandbox.push.apple.com"
+    payload = {"aps": {"alert": {"title": str(msg.get("title") or ""),
+                                  "body": str(msg.get("body") or "")}, "sound": "default"}}
+    for k in ("url", "tag", "chat", "msg"):
+        if msg.get(k):
+            payload[k] = str(msg[k])
+    try:
+        with httpx.Client(http2=True, timeout=15) as client:
+            r = client.post("https://%s/3/device/%s" % (host, token), json=payload, headers={
+                "authorization": "bearer " + apns_auth(), "apns-topic": bundle,
+                "apns-push-type": "alert", "apns-priority": "10", "apns-expiration": str(int(now()) + ttl)})
+            return r.status_code
+    except Exception:
+        return 0                 # a push service must never break a schedule or a chat
 
 
 def push_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
-    """One push. Returns the push service's HTTP status (201 means it took it), or 0 if unreachable."""
+    """One push. Returns the push service's HTTP status (201/200 means it took it), or 0 if unreachable."""
     if sub.get("apns"):
-        return apns_send(sub, msg, ttl)
+        return apns_encrypted_send(sub, msg, ttl)
+    if sub.get("token"):
+        return apns_send(str(sub["token"]), str(sub.get("bundle") or "ai.local.LocalAI"), msg, ttl)
     if not push_endpoint_ok(sub.get("endpoint")):
         return 0
     body = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
@@ -3155,10 +3307,15 @@ def push_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
 
 
 def push_to(subs: list, build) -> dict:
-    """Sends build(sub) to each device. A device whose browser dropped the subscription (404/410)
-    is forgotten; it can turn notifications on again. Other refusals are only logged."""
+    """Sends build(sub) to each Web Push or APNs device. A device whose service dropped
+    the subscription (404/410) is forgotten; it can turn notifications on again.
+    Other refusals are only logged."""
     sent, gone, codes = 0, [], []
-    for s in subs:
+    targets = list(subs)
+    if apns_configured():
+        have = {s.get("id") for s in targets}
+        targets += [s for s in apns_list() if s.get("id") not in have]
+    for s in targets:
         try:
             st = push_send(s, build(s))
         except Fail as e:
@@ -3221,7 +3378,7 @@ def apns_private(pem: str):
     return key
 
 
-def apns_auth(team: str, k: dict, fresh: bool = False) -> str:
+def apns_encrypted_auth(team: str, k: dict, fresh: bool = False) -> str:
     had = _apns_signed.get(k["id"])
     if had and not fresh and 0 <= now() - had[1] < APNS_FRESH:
         return had[0]
@@ -3258,7 +3415,7 @@ def apns_post(env: str, device: str, headers: dict, body: str) -> tuple:
     return int(code), re.sub(r"[^A-Za-z]", "", why)[:60]
 
 
-def apns_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
+def apns_encrypted_send(sub: dict, msg: dict, ttl: int = 86400) -> int:
     """One notification to the app. As push_send: 200 means Apple took it, 410 that the app is gone from that device."""
     zh = sub.get("lang") == "zh"
     box = push_encrypt(sub["keys"]["p256dh"], sub["keys"]["auth"], json.dumps(msg, ensure_ascii=False).encode("utf-8"))
@@ -3278,13 +3435,17 @@ def apns_wake(sub: dict) -> int:
 
 def apns_out(a: dict, head: dict, body: str) -> int:
     conf = apns_conf()
-    k = conf["keys"].get(a.get("env"))
-    if not k:
+    k, team, env = conf["keys"].get(a.get("env")), conf["team"], a.get("env")
+    if not k and apns_configured():
+        p = apns_provider()
+        k = {"id": p.get("key_id") or "", "pem": p.get("private_key") or ""}
+        team, env = p.get("team") or "", "production" if p.get("production") else "sandbox"
+    if not k or not team:
         raise Fail("no Apple key for the app's notifications (%s) on this home base" % a.get("env"))
     head = dict(head, **{"apns-topic": a["bundle"]})
     st, why = 0, ""
     for fresh in (False, True):
-        st, why = apns_post(a["env"], a["token"], dict(head, authorization="bearer " + apns_auth(conf["team"], k, fresh)), body)
+        st, why = apns_post(env, a["token"], dict(head, authorization="bearer " + apns_encrypted_auth(team, k, fresh)), body)
         if why != "ExpiredProviderToken":
             break
     if st != 200:
@@ -3314,7 +3475,8 @@ def push_add_app(b: dict) -> dict:
                      "label": re.sub(r"[\x00-\x1f]", "", str(b.get("label") or ""))[:60] or "L&S app",
                      "lang": "zh" if b.get("lang") == "zh" else "en", "added": old.get("added") or now(), "seen": now()})
         push_save(subs[-PUSH_MAX:])
-    return {"ok": True, "id": pid, "ready": env in apns_conf()["keys"]}
+    provider_env = "production" if apns_provider().get("production") else "sandbox"
+    return {"ok": True, "id": pid, "ready": env in apns_conf()["keys"] or (apns_configured() and env == provider_env)}
 
 
 def apns_set(path: str, team: str, env: str = "sandbox", kid: str = "") -> str:
@@ -3346,7 +3508,7 @@ def apns_set(path: str, team: str, env: str = "sandbox", kid: str = "") -> str:
 def apns_check(team: str, env: str, k: dict) -> str:
     """Whether Apple takes the key: a notification to a device that doesn't exist. A good key gets "no such device"."""
     st, why = apns_post(env, "0" * 64, {"apns-topic": APNS_APP, "apns-push-type": "alert",
-                                        "authorization": "bearer " + apns_auth(team, k, True)}, '{"aps":{"alert":"-"}}')
+                                        "authorization": "bearer " + apns_encrypted_auth(team, k, True)}, '{"aps":{"alert":"-"}}')
     if why in ("BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"):
         return "Apple takes this key."
     if not st:
@@ -3358,7 +3520,7 @@ def push_each(build) -> None:
     """Sends build(zh) to every device this person gets notifications on. It must never break the work it tells of."""
     try:
         subs = push_list()
-        if subs:
+        if subs or apns_list():
             push_to(subs, lambda sub: build(sub.get("lang") == "zh"))
     except Exception as e:              # noqa: BLE001
         log("notifications: %s" % log_why(e))
@@ -3366,7 +3528,7 @@ def push_each(build) -> None:
 
 def push_schedule_done(s: dict, status: str, error: str, chat_id: str, message_id: str = "") -> None:
     subs = push_list()
-    if not subs:
+    if not subs and not apns_list():
         return
 
     def build(sub):
@@ -3378,8 +3540,11 @@ def push_schedule_done(s: dict, status: str, error: str, chat_id: str, message_i
         # The chat can have newer messages by the time its notification is tapped. Name the
         # result itself, so the page can reveal it instead of merely opening at the newest end.
         url = "/chat.html#chat=" + chat_id + ("&msg=" + message_id if message_id else "")
-        return {"title": ("⏰ " + s["name"])[:80], "body": body, "tag": "sched-" + s["id"],
-                "url": url}
+        out = {"title": ("⏰ " + s["name"])[:80], "body": body, "tag": "sched-" + s["id"],
+               "url": url}
+        if message_id:
+            out["msg"] = message_id
+        return out
     try:
         push_to(subs, build)
     except Exception as e:                  # a notification must never break the run
@@ -3484,7 +3649,7 @@ def reply_saved(cid: str, conv: dict, away: bool = False) -> None:
     task = str(dict_or_empty(last.get("agent")).get("id") or "")
     task = task if TASK_ID.match(task) else ""
     k, new, over = (me().id, cid), None, None
-    if writing and k not in REPLIES and not push_list():
+    if writing and k not in REPLIES and not push_list() and not apns_list():
         return                          # no device to tell
     with LOOK_LOCK:
         w = REPLIES.get(k)
@@ -3498,7 +3663,7 @@ def reply_saved(cid: str, conv: dict, away: bool = False) -> None:
     if over:
         over.over.set()
         m = next((m for m in msgs if m.get("id") == over.msg), {})
-        if away and m.get("status") in ("done", "error"):
+        if away and m.get("status") in ("done", "error") and over.msg not in push_seen_ids():
             spawn(push_reply, cid, over.msg, m["status"] == "done")
     if new:
         spawn(new.run)
@@ -3516,8 +3681,15 @@ def push_reply(cid: str, mid: str, done: bool) -> None:
     title = next((chat_title(c) for c in chat_list()["chats"] if c.get("id") == cid), "")
     if not title:
         return                          # the chat was deleted meanwhile
+    try:
+        if mid in push_seen_ids():
+            return
+        push_mark_seen(push_seen_ids() | {mid})       # before sending: a sync cannot send it twice
+    except Exception as e:              # noqa: BLE001 — a push file must not undo the reply
+        log("notifications: %s" % log_why(e))
     push_each(lambda zh: {
         "title": ("💭 " + title)[:80], "tag": "reply-" + cid, "url": "/chat.html#chat=%s&msg=%s" % (cid, mid),
+        "chat": cid, "msg": mid,
         "body": ("回复写好了。" if zh else "Your reply is ready.") if done else
         ("回复没能完成，打开对话重试。" if zh else "The reply didn't finish. Open the chat to try again.")})
 
@@ -3530,7 +3702,7 @@ def oc_follow(sid: str) -> None:
             return
         REPLIES[k] = None
     try:
-        if push_list():
+        if push_list() or apns_list():
             _oc_follow(sid)
     except Exception as e:              # noqa: BLE001
         log("notifications: an OpenCode session couldn't be followed (%s)" % log_why(e))
@@ -3577,6 +3749,88 @@ def push_oc(sid: str, done: bool) -> None:
         "title": ("⌨️ " + title)[:80], "tag": "oc-" + sid, "url": "/chat.html#oc=" + sid,
         "body": ("OpenCode 做完了。" if zh else "OpenCode has finished.") if done else
         ("OpenCode 在等你回答。" if zh else "OpenCode is waiting for your answer.")})
+def push_seen_ids() -> set:
+    try:
+        v = pread_json(me().push, {})
+    except (OSError, Fail, ValueError):
+        return set()
+    return set(x for x in (v.get("chatSeen") if isinstance(v, dict) else None) or [] if isinstance(x, str))
+
+
+def push_mark_seen(ids: set) -> None:
+    with Locked(me().push):
+        v = pread_json(me().push, {})
+        if not isinstance(v, dict):
+            v = {}
+        v["chatSeen"] = list(ids)[-2000:]
+        pwrite(me().push, json.dumps(v, ensure_ascii=False, indent=1) + "\n")
+
+
+def push_chat_result(cid: str, title: str, msgs: list, scheduled: bool = False) -> None:
+    """A notification is an extra: a sealed or locked push file never undoes a chat save."""
+    if scheduled or not msgs:
+        return
+    try:
+        _push_chat_result(cid, title, msgs, scheduled=scheduled)
+    except Exception as e:                  # noqa: BLE001 — the chat is already saved
+        log("notifications: %s" % log_why(e))
+
+
+def _push_chat_result(cid: str, title: str, msgs: list, scheduled: bool = False) -> None:
+    """Tell devices about a finished reply, once. Scheduled runs already call
+    push_schedule_done; their messages carry `sched` or a scheduled chat marker."""
+    if scheduled or not msgs:
+        return
+    seen = push_seen_ids()
+    fresh = []
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict) or m.get("role") != "assistant" or m.get("status") not in ("done", "error"):
+            continue
+        previous = msgs[i - 1] if i else None
+        if m.get("sched") or (isinstance(previous, dict) and previous.get("sched")):
+            continue                 # save_result_chat already sent its schedule notification
+        mid = str(m.get("id") or "")
+        link_cid, link_title = cid, str(title or "Local AI")[:80]
+        # An Everything answer filed into another chat already notified that chat through
+        # chat_append. Its Everything copy carries the destination, so use the same link
+        # and let the de-duplication below suppress the second alert.
+        desk = dict_or_empty(m.get("desk"))
+        filed = dict_or_empty(desk.get("chat"))
+        if desk.get("stage") == "done" and filed.get("id") and filed.get("msg"):
+            link_cid = str(filed["id"])
+            link_title = str(filed.get("title") or link_title)[:80]
+            mid = str(filed["msg"])
+        if not mid or mid in seen:
+            continue
+        stamp = msg_time(m)
+        if stamp and int(now() * 1000) - stamp > 24 * 3600 * 1000:
+            continue                 # an old chat imported from another home base is not a new reply
+        if stamp and (looked_since(link_cid, stamp / 1000.0) or looked_since(EVERYTHING_ID, stamp / 1000.0)):
+            continue                 # somebody has the result on screen already
+        fresh.append((m, link_cid, link_title, mid))
+        seen.add(mid)
+    if not fresh:
+        return
+    push_mark_seen(seen)              # before sending: a sync cannot send it twice
+    # One alert for the newest finished reply in a sync; the link names that message.
+    m, cid, chat_title, mid = fresh[-1]
+    kind = "agent" if m.get("kind") == "agent" or m.get("agent") else "reply"
+
+    def build(sub):
+        zh = sub.get("lang") == "zh"
+        if m.get("status") == "error":
+            body = ("失败：" if zh else "Failed: ") + str(m.get("error") or "?")[:160]
+        elif kind == "agent":
+            body = "智能体任务已完成，点开查看结果。" if zh else "Agent task finished. Tap to read the result."
+        else:
+            body = "新的回复，点开查看。" if zh else "New reply. Tap to read it."
+        return {"title": (("🤖 " if kind == "agent" else "💬 ") + chat_title)[:80],
+                "body": body, "tag": "chat-" + mid,
+                "url": "/chat.html#chat=" + cid + "&msg=" + mid, "chat": cid, "msg": mid}
+    try:
+        push_to(push_list(), build)
+    except Exception as e:                  # a notification must never break a chat save
+        log("notifications: %s" % log_why(e))
 
 
 # ---------------------------------------------------------------------- messages between friends
@@ -3766,6 +4020,15 @@ def push_friend(fid: str, name: str) -> None:
 def push_device(label: str) -> None:
     push_each(lambda zh: {"title": "新设备" if zh else "New Device", "tag": "friends-device", "url": "/chat.html",
                              "body": ("“%s”想显示你和朋友的消息。是你吗？" if zh else "“%s” asks to show your messages with friends. Is it you?") % label[:60]})
+
+
+def friends_push(build) -> None:
+    try:
+        subs = push_list()
+        if subs or apns_list():
+            push_to(subs, lambda sub: build(sub.get("lang") == "zh"))
+    except Exception as e:              # noqa: BLE001
+        log("notifications: %s" % log_why(e))
 
 
 # --- the copy of the person's secret, and giving it to a new device (PROTOCOL.md "Adding a device")
@@ -4816,7 +5079,7 @@ def chat_pic(conv: dict, mid: str, k: int) -> Optional[tuple]:
         return None
 
 
-def chat_put(cid: str, conv: dict) -> dict:
+def chat_put(cid: str, conv: dict, away: bool = False) -> dict:
     """Last writer wins by `updated`; an older copy is refused so the device fetches the newer one.
     One exception: a scheduled result the home base added to this chat (listed in `schedIds`) that
     the device's copy has never had, because the device was busy in the chat when it arrived. It is
@@ -4871,7 +5134,19 @@ def chat_put(cid: str, conv: dict) -> dict:
                 conv = dict(conv, messages=fixed, updated=max(conv.get("updated") or 0, cur.get("updated") or 0) + 1)
                 merged = True
             conv, kept = keep_pictures(conv, cur)
+        title = str(conv.get("title") or "")
+        scheduled = bool(conv.get("scheduled"))
         pwrite(chat_path(cid), json.dumps(conv, ensure_ascii=False))
+    watched = False
+    with LOOK_LOCK:
+        watch = REPLIES.get((me().id, cid))
+        watched = bool(watch and any(isinstance(m, dict) and m.get("id") == getattr(watch, "msg", "")
+                                     for m in conv.get("messages") or []))
+    if away and not conv.get("live") and not watched:
+        # A watched reply is followed by reply_saved below: it knows whether the device was looking
+        # and keeps the branch's "reply is ready" wording. A plain sync can use this exact-result
+        # hook directly.
+        push_chat_result(cid, title, conv.get("messages") or [], scheduled=scheduled)
     return {"ok": True, "updated": conv.get("updated"), "merged": merged, "kept": kept if isinstance(cur, dict) else 0}
 
 
@@ -5490,8 +5765,11 @@ def everything_change(fn) -> dict:
                    "model": "", "system": "", "created": t, "updated": t, "active": t, "messages": []}
         fn(cur)
         cur["updated"] = max(t, (cur.get("updated") or 0) + 1)
+        title = str(cur.get("title") or EVERYTHING_TITLE)
+        messages = cur.get("messages") or []
         pwrite(chat_path(EVERYTHING_ID), json.dumps(cur, ensure_ascii=False))
-        return cur
+    push_chat_result(EVERYTHING_ID, title, messages)
+    return cur
 
 
 def everything_add(msgs: list) -> dict:
@@ -5535,8 +5813,10 @@ def chat_append(cid: str, msgs: list, model: str = "", memory: Optional[dict] = 
         cur["schedIds"] = (list(cur.get("schedIds") or []) + [m["id"] for m in msgs])[-SCHED_IDS_MAX:]
         cur["updated"] = max(ms(now()), (cur.get("updated") or 0) + 1)
         cur["active"] = cur["updated"]
+        title = str(cur.get("title") or "")
         pwrite(chat_path(cid), json.dumps(cur, ensure_ascii=False))
-        return True
+    push_chat_result(cid, title, msgs)
+    return True
 
 
 def everything_conf() -> dict:
@@ -5897,15 +6177,25 @@ class Asks:
         """A notification for an answer nobody has come for (see "a reply that finishes while nobody is looking")."""
         a = self.get(aid) or {}
         t = a.get("ended") or now()
-        if not push_list():
+        if not push_list() and not apns_list():
             return
         time.sleep(ASK_CALM if a.get("agent") else REPLY_CALM)
         if looked_since(aid, t) or looked_since(EVERYTHING_ID, t):
             return
+        reply = dict_or_empty(a.get("reply"))
+        mid = str(reply.get("id") or "")
+        if mid and mid in push_seen_ids():
+            return                          # everything_change already sent the exact-message alert
         done, title = a.get("status") == "done", str(dict_or_empty(a.get("chat")).get("title") or EVERYTHING_TITLE)
-        who, mid = one_line(a.get("via"), 30) if a.get("agent") else "", str(dict_or_empty(a.get("reply")).get("id") or "")
+        who = one_line(a.get("via"), 30) if a.get("agent") else ""
+        url = "/chat.html#chat=" + EVERYTHING_ID + ("&msg=" + mid if mid else "")
+        if mid:
+            try:
+                push_mark_seen(push_seen_ids() | {mid})
+            except Exception as e:          # noqa: BLE001
+                log("notifications: %s" % log_why(e))
         push_each(lambda zh: {
-            "title": ("💭 " + title)[:80], "tag": "ask-" + aid, "url": "/chat.html#chat=" + EVERYTHING_ID + ("&msg=" + mid if mid else ""),
+            "title": ("💭 " + title)[:80], "tag": "ask-" + aid, "url": url, "chat": EVERYTHING_ID, "msg": mid,
             "body": (("%s 的请求做完了。" % who if zh else "%s's request is done." % who) if who else
                      "回答写好了。" if zh else "Your answer is ready.") if done else
             ("请求没能完成，打开 Everything 查看原因。" if zh else "The request didn't finish. Open Everything to see why.")})
@@ -8311,7 +8601,7 @@ def push_browser_ok(person: Person, p: dict) -> None:
 
 def push_browser_ok_to(p: dict) -> None:
     subs = push_list()
-    if not subs:
+    if not subs and not apns_list():
         return
 
     def build(sub):
@@ -8616,7 +8906,7 @@ class Home:
 
     def approver_one(self) -> None:
         subs = push_list()
-        if not subs:
+        if not subs and not apns_list():
             return
         try:
             base, key = credentials()
@@ -8892,7 +9182,7 @@ def make_handler(home: Home):
         def api(self, method: str, p: list, q: dict) -> None:
             mine = me()
             if p == ["info"] and method == "GET":
-                feats = ["memory", "chats", "schedules", "push", "sched-chat", "sched-quiet", "sched-window", "sched-model",
+                feats = ["memory", "chats", "schedules", "push", "apns", "sched-chat", "sched-quiet", "sched-window", "sched-model",
                          "everything", "prefs", "chat-slim", "chat-part", "effort", "health", "health-pick", "health-range", "health-log",
                          "ask-files", "push-app", "push-replies"]
                 try:
@@ -9643,25 +9933,39 @@ def make_handler(home: Home):
                 try:
                     _, key = vapid_key()
                 except Fail as e:
-                    return self.send(200, {"ok": False, "error": str(e), "key": "", "devices": []})
-                return self.send(200, {"ok": True, "key": key, "app": sorted(apns_conf()["keys"]), "devices": [
-                    dict({"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)}, **({"app": True} if s.get("apns") else {}))
-                    for s in push_list()]})
+                    return self.send(200, {"ok": False, "error": str(e), "key": "", "app": [], "devices": [],
+                                           "apns_configured": apns_configured(),
+                                           "apns_devices": [{"id": s["id"], "label": s.get("label", ""),
+                                                             "added": s.get("added", 0)} for s in apns_list()]})
+                app_envs = set(apns_conf()["keys"])
+                if apns_configured():
+                    app_envs.add("production" if apns_provider().get("production") else "sandbox")
+                devices = [dict({"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)},
+                                **({"app": True} if s.get("apns") or s.get("token") else {}))
+                           for s in push_list() + apns_list()]
+                return self.send(200, {"ok": True, "key": key, "app": sorted(app_envs), "devices": devices,
+                                       "apns_configured": apns_configured(), "apns_devices": [
+                                           {"id": s["id"], "label": s.get("label", ""), "added": s.get("added", 0)}
+                                           for s in apns_list()]})
+            if p == ["device"] and method == "POST":
+                b = self.body()
+                try:
+                    if b.get("p256dh") or b.get("auth") or b.get("env"):
+                        return self.send(200, push_add_app(b))
+                    return self.send(200, apns_add(b.get("token"), b.get("bundle"), b.get("label", ""), b.get("lang", "en")))
+                except Fail as e:
+                    return self.send(400, {"error": str(e)})
             if p == ["subscribe"] and method == "POST":
                 b = self.body()
                 push_lib()
                 return self.send(200, push_add(b.get("subscription"), b.get("label", ""), b.get("lang", "en")))
-            if p == ["device"] and method == "POST":        # the iPhone app (APNs)
-                b = self.body()
-                push_lib()
-                return self.send(200, push_add_app(b))
             if p == ["test"] and method == "POST":
                 pid = str(self.body().get("id") or "")
-                sub = next((s for s in push_list() if s.get("id") == pid), None)
+                sub = next((s for s in push_list() + apns_list() if s.get("id") == pid), None)
                 if not sub:
                     return self.send(404, {"error": "this device is not getting notifications"})
                 zh = sub.get("lang") == "zh"
-                r = push_to([sub], lambda s: {"title": "L&S" if s.get("apns") else "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
+                r = push_to([sub], lambda s: {"title": "L&S" if s.get("apns") or s.get("token") else "Lucky & Sourdough", "tag": "test", "url": "/chat.html",
                                               "body": "这台设备可以收到通知了。" if zh else "Notifications work on this device."})
                 return self.send(200, {"ok": r["sent"] == 1, "status": r["codes"][0], "gone": r["gone"] == 1})
             if len(p) == 1 and method == "DELETE":
@@ -9743,9 +10047,10 @@ def make_handler(home: Home):
                 return self.send_file(got[0], got[1]) if got else self.send(404, {"error": "no such picture"})
             if len(p) == 1 and method == "PUT":
                 b = self.body()
-                r = chat_put(p[0], b)
+                away = (q.get("away") or [""])[0] == "1"
+                r = chat_put(p[0], b, away=away)
                 if r["ok"] and b.get("stub") is not True:
-                    reply_saved(p[0], b, (q.get("away") or [""])[0] == "1")
+                    reply_saved(p[0], b, away)
                 return self.send(200 if r["ok"] else 409, r)
             if len(p) == 1 and method == "DELETE":
                 chat_delete(p[0])
@@ -10161,8 +10466,8 @@ def revoke_old_access(why: str) -> None:
             pass
     if everything_conf().get("key") or everything_conf().get("agents") or everything_conf().get("apps"):
         everything_save(key="", agents=False, apps=[])
-    if push_list():
-        push_save([])
+    if push_list() or apns_list():
+        push_clear()
     if opencode_conf().get("on"):
         opencode_save(on=False)
     log("home base: browser key, Everything key and sign-ins, OpenCode control and notification devices cleared (%s)"
@@ -10459,6 +10764,24 @@ def main(argv: list) -> int:
             print("%s" % ("Shared with %d %s; everyone's files are sealed." % (len(ps), "person" if len(ps) == 1 else "people")
                           if ps else "Only you use this home base. `home invite NAME` lets someone else join."))
             return 0
+        if sub == "apns":
+            if len(rest) == 2 and rest[1] == "status":
+                p = apns_provider()
+                if apns_configured():
+                    print("APNs: configured for team %s, key %s (%s)." %
+                          (p.get("team"), p.get("key_id"), "production" if p.get("production") else "sandbox"))
+                else:
+                    print("APNs: not configured. Web Push and foreground updates still work.")
+                return 0
+            if len(rest) >= 5 and rest[1] == "set":
+                try:
+                    private_key = read_text(Path(rest[4]).expanduser())
+                except (OSError, UnicodeError) as e:
+                    raise Fail("could not read the APNs .p8 file: %s" % e)
+                apns_configure(rest[2], rest[3], private_key, production="--sandbox" not in rest[5:])
+                print("APNs provider saved for team %s. The private key was not printed." % rest[2])
+                return 0
+            raise Fail("usage: home apns set TEAM KEY_ID PATH [--sandbox] | status")
         if sub == "device":
             conf = read_json(HB_CONF, None)
             if not conf:
@@ -10513,7 +10836,7 @@ def main(argv: list) -> int:
             print("Home base on 127.0.0.1:%d: %s. Data in %s." % (conf["port"], "running" if up else "NOT running",
                                                                   HOME))
             return 0
-        raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID | device")
+        raise Fail("usage: home setup | serve | use URL|off | status | stop | people | invite NAME | remove ID | device | apns set TEAM KEY_ID PATH [--sandbox] | apns status")
     if cmd == "account":
         if rest[:1] == ["off"] and len(rest) == 1:
             print("Off: this account's OpenCode and browser are no longer on the home base." if account_off()
@@ -13246,6 +13569,74 @@ def selftest() -> int:
                 chat_delete(cid)
             APNS_FILE.unlink()
             asvc.shutdown()
+
+            # APNs: the app's existing /api/push/device call registers a native token.
+            # The provider is optional; a fake sender checks the payload without network.
+            token = "ab" * 32
+            st, v = http("POST", hb + "/api/push/device", H,
+                         {"token": token, "bundle": "ai.local.LocalAI", "label": "Test iPhone"})
+            ok(st == 200 and len(apns_list()) == 1 and not push_list(),
+               "an APNs device registers beside Web Push")
+            apid = apns_list()[0]["id"]
+            ok(http("POST", hb + "/api/push/device", H, {"token": "xyz", "bundle": "ai.local.LocalAI"})[0] == 400
+               and http("POST", hb + "/api/push/device", H, {"token": token, "bundle": "other.app"})[0] == 400,
+               "APNs refuses a bad token and an unknown topic")
+            apns_key = ec.generate_private_key(ec.SECP256R1())
+            pem = apns_key.private_bytes(c["serialization"].Encoding.PEM, c["serialization"].PrivateFormat.PKCS8,
+                                         c["serialization"].NoEncryption()).decode("utf-8")
+            ok(apns_configure("TEAM123456", "KEYID12345", pem)["ok"] and apns_configured(),
+               "a paid Apple Developer provider can be configured")
+            st, v = http("GET", hb + "/api/push", H)
+            ok(st == 200 and v["apns_configured"] and len(v["apns_devices"]) == 1
+               and "private_key" not in json.dumps(v), "APNs status lists the device, never the private key")
+            auth = apns_auth().split(".")
+            ok(len(auth) == 3 and json.loads(unb64u(auth[0]))["kid"] == "KEYID12345"
+               and json.loads(unb64u(auth[1]))["iss"] == "TEAM123456", "APNs authentication is an ES256 provider JWT")
+            old_apns_send = apns_send
+            calls = []
+            def fake_apns(token, bundle, msg, ttl=86400):
+                calls.append((token, bundle, msg))
+                return 200
+            globals()["apns_send"] = fake_apns
+            try:
+                r = push_to([], lambda s: {"title": "APNs test", "body": "hello", "url": "/chat.html#chat=x"})
+                ok(r["sent"] == 1 and len(calls) == 1 and calls[0][0] == token
+                   and calls[0][2]["url"] == "/chat.html#chat=x", "an APNs device gets the same notification payload")
+            finally:
+                globals()["apns_send"] = old_apns_send
+            ok(push_remove(apid) and not apns_list() and not push_list(),
+               "removing an APNs device leaves Web Push devices alone")
+
+            # A finished chat/agent/Everything reply notifies once, with its exact message.
+            sent = []
+            real_push_list, real_push_to = push_list, push_to
+            globals()["push_list"] = lambda: [{"endpoint": "https://push.example/x", "lang": "en"}]
+            globals()["push_to"] = lambda subs, build: sent.append(build(subs[0])) or {"sent": 1, "gone": 0, "codes": [200]}
+            try:
+                reply = {"id": "reply-push-1", "role": "assistant", "status": "done", "kind": "agent",
+                         "content": "answer", "ended": int(now() * 1000)}
+                push_chat_result("conv-pushtest0001", "Push test", [reply])
+                push_chat_result("conv-pushtest0001", "Push test", [reply])
+                ok(len(sent) == 1 and sent[0]["url"].endswith("&msg=reply-push-1")
+                   and sent[0]["chat"] == "conv-pushtest0001", "a finished reply notifies once with its exact message")
+                push_chat_result("sched-pushtest0001", "Scheduled", [reply], scheduled=True)
+                ok(len(sent) == 1, "scheduled results keep their own notification")
+                scheduled_reply = dict(reply, id="scheduled-reply-push")
+                push_chat_result("conv-pushtest0001", "Push test",
+                                 [{"id": "scheduled-ask-push", "role": "user", "sched": {"id": "s"}}, scheduled_reply])
+                ok(len(sent) == 1, "a scheduled result is not notified again when its chat syncs")
+                filed = dict(reply, id="everything-push-2",
+                             desk={"stage": "done", "chat": {"id": "conv-pushtest0001", "title": "Push test",
+                                                               "msg": "reply-push-1"}})
+                push_chat_result(EVERYTHING_ID, "Everything", [filed])
+                ok(len(sent) == 1, "an Everything answer filed into a chat does not notify twice")
+                everything_reply = dict(reply, id="everything-push-3")
+                push_chat_result(EVERYTHING_ID, "Everything", [everything_reply])
+                ok(len(sent) == 2 and sent[-1]["chat"] == EVERYTHING_ID
+                   and sent[-1]["msg"] == "everything-push-3",
+                   "an Everything answer notifies with its exact message")
+            finally:
+                globals()["push_list"], globals()["push_to"] = real_push_list, real_push_to
             psvc.shutdown()
         fakeoc.shutdown()
         # --- key requests: an approver's home base announces each new one, once
