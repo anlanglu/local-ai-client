@@ -621,8 +621,8 @@ Local AI key updates it there by itself; on your other computers, put the new ke
 
 | Tool | What it does |
 |---|---|
-| `ask` | Sends a request and waits up to 45 s for the answer; a slower one gives an id for `check_ask`. It always runs with Tools, so it can log, edit files, look things up and suggest schedules (you still press **Add** yourself; the agent is told so). `chat`: a chat's name, to skip the filing. `files` and `context`: material for the agent's folder (20 MB in all). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit in minutes of work (20 by default, 120 at most); time spent waiting in line for the host doesn't count. |
-| `check_ask` | The answer to a request `ask` gave an id for, or how far it has got. |
+| `ask` | Sends a request and waits up to 45 s for the answer. Most take longer (usually 5 to 10 minutes, 30 or more when the host is busy), so it nearly always gives an id for `check_ask` first. The agent is told that this is normal, not to send the request again, and to check back every few minutes. It always runs with Tools, so it can log, edit files, look things up and suggest schedules (you still press **Add** yourself; the agent is told so). `chat`: a chat's name, to skip the filing. `files` and `context`: material for the agent's folder (20 MB in all). `model`: a model instead of the chat's own. `max_minutes`: the agent's time limit in minutes of work (20 by default, 120 at most); time spent waiting in line for the host doesn't count. |
+| `check_ask` | The answer to a request `ask` gave an id for, or how far it has got: how long so far, and how much of that was waiting in line for the host. |
 | `cancel_ask` | Stops a request that is still working. Nothing is added to its chat; Everything shows it as stopped. |
 | `list_asks` | Recent requests: id, status, the chat each went to and who sent it. |
 | `list_chats` | Your chats: name, when each was last active, and what it is about. |

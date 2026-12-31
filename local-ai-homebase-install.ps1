@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-29-1000"
+$HOMEBASE_INSTALLER_VERSION = "2026-12-31-0400"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -3036,8 +3036,8 @@ def run_agent(base: str, key: str, s: dict, model: str, system: str, deadline: f
             http("DELETE", "%s/tasks/v1/agent/tasks/%s" % (base, tid), key, timeout=30)
 
 
-def wait_task(base: str, key: str, tid: str, deadline: float) -> dict:
-    """An agent task's result, once it has ended."""
+def wait_task(base: str, key: str, tid: str, deadline: float, heard=None) -> dict:
+    """An agent task's result, once it has ended. heard(view) is told how far it has got at every look."""
     started = now()
     while True:
         if now() > deadline:
@@ -3049,6 +3049,8 @@ def wait_task(base: str, key: str, tid: str, deadline: float) -> dict:
             time.sleep(15)
             continue
         if v.get("status") in ("starting", "running", "queued"):
+            if heard:
+                heard(v)
             continue
         st, res = http("GET", "%s/tasks/v1/agent/tasks/%s/result" % (base, tid), key, timeout=60)
         if st != 200:
@@ -6098,7 +6100,8 @@ class Asks:
                 # permanent Everything history entry. It stays in memory for
                 # this run and is never written into the 48-hour ask history.
                 pwrite(self.person.asks, json.dumps([{k: v for k, v in a.items()
-                                                      if k not in ("ask_msg", "reply", "upload", "health_context")}
+                                                      if k not in ("ask_msg", "reply", "upload", "health_context",
+                                                                   "going")}
                                                      for a in keep], ensure_ascii=False))
         except (OSError, Fail) as e:
             log("everything: could not save the requests: %s" % log_why(e))
@@ -6302,6 +6305,11 @@ class Asks:
         if a.get("cancel"):
             stop_job(job)
 
+    def heard(self, a: dict, v: dict) -> None:
+        """How far the host's task has got, for check_ask (only in memory: it changes every 20 seconds)."""
+        with self.lock:
+            a["going"] = {k: v[k] for k in ("waited", "tool_calls") if isinstance(v.get(k), int)}
+
     def cancel(self, aid: str, by: str) -> Optional[dict]:
         """Stop a request that has not finished. Its chat gets nothing; Everything shows it stopped."""
         self.load()
@@ -6448,7 +6456,7 @@ def answer_in(base: str, key: str, conv: dict, a: dict, ids: list, default: str,
         else:
             tid = v["id"]
             asks().started_job(a, "agent:" + tid)
-            res = wait_task(base, key, tid, now() + (minutes + 30) * 60 + HOST_WAIT_S)
+            res = wait_task(base, key, tid, now() + (minutes + 30) * 60 + HOST_WAIT_S, lambda v: asks().heard(a, v))
             if res.get("status") not in ("done", None):
                 raise Fail("the task ended as %s: %s" % (res.get("status"), res.get("error") or ""))
             return {"content": res.get("answer") or "", "kind": "agent", "model": model, "memory": memory, "copy": copy,
@@ -6481,6 +6489,13 @@ def asks() -> Asks:
             a = ASKS_BY[p.id] = Asks(p)
         return a
 
+# Agents took "no answer in 45 seconds" for "no answer", and told the person so (owner, 2026-12-30/31: "any agent
+# should know it could take a while"). A client may show its model only some of these texts, or the ones from when it
+# connected, so it is said in the server's rules, in the tools' descriptions and in every answer that isn't ready.
+# The numbers: 51 requests in the week before, half over 6 minutes, a quarter over 10, one in ten over 20, none under
+# 45 seconds.
+ASK_TAKES = "usually 5 to 10 minutes, and 30 or more when the host is busy with other people's work"
+
 EVERYTHING_RULES = (
     "This is the person's own assistant, \"Everything\", running on their home base. It knows all their chats, "
     "their saved memory and the files its agent made in those chats. Send it a request with ask, in plain words, "
@@ -6488,18 +6503,25 @@ EVERYTHING_RULES = (
     "fits) and answered there with that chat's history, so you get the answer they would get in that chat. The "
     "request and the answer are saved in that chat, where the person sees them. It answers as a full agent on the "
     "Local AI host (shell, files, web search, the person's connected servers), so it can do work as well as answer: "
-    "send material it needs with files or context. An answer can take minutes: ask waits up to 45 seconds, then "
-    "gives an id for check_ask.")
+    "send material it needs with files or context.\n\n"
+    "Answers are slow: " + ASK_TAKES + ". So ask nearly always comes back first with an id and no answer yet. That is "
+    "normal, not a failure: the request goes on by itself, and its answer is kept 48 hours. Don't send it again (it "
+    "would be done twice). Do other work, and call check_ask with the id every few minutes until it is done. If you "
+    "have to finish before that, tell the person it is still being worked on and that the answer will be in their "
+    "chat, never that no answer came.")
 
 
 def everything_tools() -> list:
     wait = {"type": "integer", "minimum": 0, "maximum": ASK_WAIT_MAX,
-            "description": "How long to wait for the answer, in seconds (default 45)."}
+            "description": "How long this call waits for the answer, in seconds (default 45). The request goes on "
+                           "after that."}
     return [
         {"name": "ask", "title": "Ask Everything",
          "description": "Send the person's assistant a request. It is filed into the right chat and answered there, "
-                        "with that chat's history, memory and files. Returns the answer, or an id for check_ask if "
-                        "it takes longer than wait_seconds.",
+                        "with that chat's history, memory and files. An answer takes a while: " + ASK_TAKES + ". So "
+                        "this nearly always returns an id first, with no answer yet. That is not a failure: the "
+                        "request goes on by itself. Don't send it again; collect the answer with check_ask, every "
+                        "few minutes until it is done.",
          "inputSchema": {"type": "object", "properties": {
              "message": {"type": "string", "description": "The request, as the person would write it."},
              "chat": {"type": "string", "description": "Optional: the title of the chat to use (see list_chats), "
@@ -6523,7 +6545,9 @@ def everything_tools() -> list:
              "wait_seconds": wait}, "required": ["message"]},
          "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}},
         {"name": "check_ask", "title": "Check a request",
-         "description": "The answer to a request that ask gave an id for, or how far it has got.",
+         "description": "The answer to a request that ask gave an id for, or how far it has got. A request takes " +
+                        ASK_TAKES + ": while it says still working, check again in a few minutes and don't send the "
+                        "request again. Answers are kept 48 hours.",
          "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "wait_seconds": wait},
                          "required": ["id"]},
          "annotations": {"readOnlyHint": True}},
@@ -6534,7 +6558,7 @@ def everything_tools() -> list:
          "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True}},
         {"name": "list_asks", "title": "List recent requests",
          "description": "Recent requests to Everything, newest first: id, status, the chat each went to and who "
-                        "sent it. Use it to find an id you lost.",
+                        "sent it. Use it to find an id you lost, or an answer that wasn't ready in an earlier conversation.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50,
                                                                     "description": "How many (default 10)."}}},
          "annotations": {"readOnlyHint": True}},
@@ -6572,8 +6596,18 @@ def ask_reply(a: Optional[dict]) -> dict:
         return text("Stopped by %s. Nothing was added to the person's chats." % a["cancel"])
     if a["status"] == "error":
         return text("The request failed: %s" % a.get("error"), True)
-    return text("Still working%s. Request id: %s. Call check_ask with it for the answer." % (
-        " " + where if where else " (choosing the chat)", a["id"]))
+    going = dict_or_empty(a.get("going"))
+    waited, calls = going.get("waited") or 0, going.get("tool_calls") or 0
+    return text(
+        "Still working%s: %s so far%s%s. Request id: %s.\n"
+        "This is normal, not a failure: a request takes %s. It goes on by itself, so don't send it again. Do other work "
+        "and call check_ask with this id in a few minutes, as often as it takes; the answer is kept 48 hours. If you "
+        "have to finish before it is done, tell the person it is still being worked on and that the answer will be %s, "
+        "not that no answer came." % (
+            " " + where if where else " (choosing the chat)", fmt_dur(now() - (a.get("started") or now())),
+            ", %s of it waiting in line for the host" % fmt_dur(waited) if waited >= 10 else "",
+            ", %d tool call%s" % (calls, "" if calls == 1 else "s") if calls else "", a["id"], ASK_TAKES,
+            where or "in Everything"))
 
 
 def everything_list() -> str:
@@ -11210,7 +11244,7 @@ def selftest() -> int:
                     return self.reply(404, {"error": "unknown task"})
                 if seen.get("agent_slow"):
                     time.sleep(0.2)
-                    return self.reply(200, {"status": "running"})
+                    return self.reply(200, dict({"status": "running"}, **seen.get("agent_going", {})))
                 return self.reply(200, {"status": "done"})
             if p == "/tasks/v1/agent/tasks/agent_abcdefgh/result":
                 return self.reply(200, {"status": "done", "answer": seen.get("agent_answer", "agent answer"),
@@ -12583,9 +12617,15 @@ def selftest() -> int:
         with urllib.request.urlopen(rq) as r:
             sid, iv = r.headers["Mcp-Session-Id"], json.loads(r.read())
         ok(sid and "Everything" in iv["result"]["instructions"], "everything mcp: initialize")
+        # an agent that isn't told takes "no answer in 45 seconds" for no answer (owner, 2026-12-31)
+        slow_words = lambda t: ASK_TAKES in t and "again" in t and "check_ask" in t and "failure" in t
+        ok(slow_words(iv["result"]["instructions"]), "everything mcp: its rules say an answer takes a while")
         st, v = emcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, EK, sid)
         ok([t["name"] for t in v["result"]["tools"]] == ["ask", "check_ask", "cancel_ask", "list_asks", "list_chats",
                                                          "get_file"], "everything mcp: its tools")
+        descr = {t["name"]: t["description"] for t in v["result"]["tools"]}
+        ok(slow_words(descr["ask"]) and ASK_TAKES in descr["check_ask"] and "don't send the request again"
+           in descr["check_ask"], "everything mcp: so do ask and check_ask, for a client that shows only the tools")
         st, v = emcp({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                       "params": {"name": "list_chats", "arguments": {}}}, EK, sid)
         lst = v["result"]["content"][0]["text"]
@@ -12676,6 +12716,22 @@ def selftest() -> int:
         seen["agent_slow"] = True
         txt, bad = etool("ask", {"message": "A long job", "chat": "Garden plan", "tools": True, "wait_seconds": 1})
         slow = re.search(r"(ask_[a-f0-9]{16})", txt).group(1)
+        ok(not bad and slow_words(txt) and txt.startswith("Still working in the chat “Garden plan”: ")
+           and "the answer will be in the chat “Garden plan”" in txt and "in line" not in txt and "tool call" not in txt,
+           "everything mcp: a request that isn't ready says that is normal, and what to do: %s" % txt)
+        seen["agent_going"] = {"waited": 540, "tool_calls": 1}
+        with asks().lock:
+            asks().items[slow]["started"] -= 720
+        time.sleep(1)
+        txt, bad = etool("check_ask", {"id": slow, "wait_seconds": 0})
+        ok(not bad and re.search(r"“Garden plan”: 12m \d+s so far, 9m 0s of it waiting in line for the host, 1 tool call\. "
+                                 r"Request id: " + slow, txt) and slow_words(txt),
+           "everything mcp: check_ask says how long, how much of it in line, and how far: %s" % txt)
+        with asks().lock:
+            asks().items[slow]["started"] += 720
+            asks().save()
+        ok('"going"' not in ASKS.read_text(), "everything mcp: how far a request has got isn't kept in its file")
+        seen.pop("agent_going")
         n_garden = len(http("GET", hb + "/api/chats/conv-garden01", H)[1]["messages"])
         txt, bad = etool("cancel_ask", {"id": slow})
         e = http("GET", hb + "/api/chats/" + EVERYTHING_ID, H)[1]
