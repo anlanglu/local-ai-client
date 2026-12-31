@@ -2812,6 +2812,13 @@ CONTEXT = {
     "local-ai-mistral5u": 458752,
 }
 
+# The longest reply per provider; any other model gets 16384. Mistral's thinking counts toward it, and
+# OpenCode's summaries of a long session ran into 16384 one time in five ("Compaction summary reached
+# the output token limit", 2026-12-31). The host takes 32768 for it (MAX_OUTPUT in model-config).
+OUTPUT = {
+    "local-ai-mistral5u": 32768,
+}
+
 # Providers of models removed from the host. Not offered any more; listed so that
 # --update deletes them from an old config (see the clean-up loop below).
 RETIRED_PROVIDERS = set(["local-ai", "local-ai-27b", "local-ai-35b", "local-ai-flashnext", "local-ai-sushi", "local-ai-qwen4u", "local-ai-qwen35u",
@@ -2846,7 +2853,7 @@ def provider(pid, name, mid, display):
                     "output": ["text"],
                     "reasoning": {"supported": True},
                 },
-                "limit": {"context": CONTEXT.get(pid, 65536), "output": 16384},
+                "limit": {"context": CONTEXT.get(pid, 65536), "output": OUTPUT.get(pid, 16384)},
             }
         },
     }

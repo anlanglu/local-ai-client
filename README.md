@@ -259,7 +259,7 @@ All providers share these settings:
 
 - **context**: per model, set by the installer to match the host (Mistral 5 Nano and Qwen4 458752, Muse Glimmer 131072)
 - **KV cache**: q8
-- **output**: 16384
+- **output**: 32768 for Mistral 5 Nano (its thinking counts toward it), 16384 for the others
 - **compaction**: `{ "auto": true, "buffer": "25%" }`
 
 ## Troubleshooting
