@@ -78,7 +78,7 @@ shares it.
 ## Schedules
 
 With a home base, add schedules in the chat page: ask in a chat with **Tools** on ("every weekday
-at 7, give me…"), or use Settings → Home base → Add a schedule. You can also use `local-ai-assist` on the home
+at 7, give me…"), or use Settings → Schedules → Add a Schedule. You can also use `local-ai-assist` on the home
 base itself (on Windows, in PowerShell: `python ~\.local_ai\bin\local-ai-assist schedule list`).
 Without one, on a Mac, run `local-ai-homebase-install.sh --laptop` first: it installs
 `local-ai-assist` but starts no home base. On Windows and Linux, schedules need a home base. If a Mac
@@ -271,7 +271,7 @@ devices. If your key leaks, ask the host admin for a new one and run the install
 
 With a home base, your memory, chat history and schedules live on it. Schedules run there
 at any hour, and each result shows up in the chat page. You can add schedules
-from the chat page too: ask for one in a chat with Tools on, or use Settings → Home base.
+from the chat page too: ask for one in a chat with Tools on, or use Settings → Schedules.
 
 ### Where results go
 
@@ -281,13 +281,13 @@ run adds a folded "⏰ Daily option ideas · scheduled run" message with the tas
 the result, so you can ask about it right there. The model sees those messages too, and knows
 the schedule ran them rather than you.
 
-- To change it: Settings → **Home base**, then **Results go to** under the schedule. The list
+- To change it: Settings → **Schedules**, then **Results go to** under the schedule. The list
   shows your pinned chats first, then recent ones.
 - A schedule you ask for in a chat sends its results to that chat, unless you ask for each
   result in a chat of its own.
 - A schedule that doesn't name a model runs on the model of the chat its results go to, else
-  on your default model (Settings → Chat). To give it a model of its own, or take it away: Settings →
-  **Home base**, then **Model** under the schedule ("Same as Its Chat" or "Default Model" is no model of
+  on your default model (Settings → Chats). To give it a model of its own, or take it away: Settings →
+  **Schedules**, then **Model** under the schedule ("Same as Its Chat" or "Default Model" is no model of
   its own).
 - If you delete that chat, the next result makes a new chat, and the schedule goes back to
   "a new chat each time".
@@ -305,8 +305,8 @@ the schedule ran them rather than you.
 ### How hard it thinks
 
 Each model has its own levels (Mistral: Low, High, Max). A schedule uses its chat's level, else your default
-(Settings → Chat → Default Thinking Effort), else the one recommended for its model. To give it its own:
-Settings → Home Base → Schedules → **Effort** (in the iPhone app: the schedule's **⋯** menu), or
+(Settings → Chats → Default Thinking Effort), else the one recommended for its model. To give it its own:
+Settings → Schedules → **Effort** (in the iPhone app: the schedule's **⋯** menu), or
 `schedule add … --effort low`.
 
 - **Low** is quick, and fine for look-ups and simple check-ins ("is lunch logged yet?").
@@ -392,7 +392,7 @@ reply in the same chat does not hide it.
 1. **iPhone or iPad only:** open the chat page in Safari, tap Share → **Add to Home Screen**,
    then open the chat from that new icon. Apple allows notifications only there. That copy
    has its own storage, so sign in and connect your home base again in it.
-2. In the chat page: Settings → **Home base** → turn on **Notifications**, and allow them when the
+2. In the chat page: Settings → **Notifications** → turn on **Notifications**, and allow them when the
    browser asks.
 3. **Send a test notification** checks it.
 
@@ -562,7 +562,7 @@ waits seconds for it, not the 15-35 minutes a video takes. Everything waits up t
 as the host keeps a waiting chat.
 
 **Which model answers.** Each chat keeps its own model: change it at the top of that chat, and only
-that chat changes. New chats start with the **Default Model for New Chats** (Settings → Chat). With a
+that chat changes. New chats start with the **Default Model for New Chats** (Settings → Chats). With a
 home base that default is kept there, so it is the same on every device, and Everything uses it
 for a chat that has no model yet, including Everything itself. A chat keeps the model it was first
 answered with, so changing the default later doesn't change it. An AI agent's request can still
