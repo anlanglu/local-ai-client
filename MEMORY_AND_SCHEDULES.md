@@ -700,9 +700,9 @@ Good to know:
 
 ## Your key, and a new one
 
-Keys are made in your own browser: on the chat page, **Request one** makes a key, shows it once
-for you to save, and sends the host only a fingerprint of it; Lucky or Sourdough approve the
-request without ever seeing the key. If your key was made for you before that (so someone else
+Keys come from the host's owner, as an invite link that works once. Opening it makes your key in your own
+browser or app, shows it once for you to save, and sends the host only a fingerprint of it, so the owner never
+sees it. If your key was made for you before that (so someone else
 has seen it), replace it: chat page → Settings → **Key** → **Replace my key**, from a device
 connected to your home base. What happens:
 

@@ -65,7 +65,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$HOMEBASE_INSTALLER_VERSION = "2026-12-31-1005"
+$HOMEBASE_INSTALLER_VERSION = "2027-01-01-1200"
 
 # Messages go to the console (Write-Host), never into a function's return value.
 function Say($text)  { Write-Host $text }
@@ -547,6 +547,7 @@ HEALTH_HISTORY_DAYS = 31             # daily uploads: keep about a month of snap
 HEALTH_HISTORY_MAX = 31              # also bound retries and other multiple uploads
 HEALTH_CONTEXT_MAX = 40000           # one request-specific range, not the daily history
 DEFAULT_PORT = 8765
+# a homebase.json from before the pages were kept in it (2026-12): the first host's. A new one asks its host (host_origins)
 DEFAULT_ORIGINS = ["https://luckysourdough.com", "https://www.luckysourdough.com",
                    "https://mtplx-host.taild96075.ts.net"]
 PREFERRED = ["local-ai-mistral-5-nano-95b-a7b-openuncensored",      # as the chat page's PREFERRED
@@ -2127,7 +2128,9 @@ def credentials(owner: bool = False) -> tuple:
     (tests), then the OpenCode config, then homebase.key. `owner` asks for the owner's whatever the
     work is."""
     if not owner and not me().owner:
-        base = os.environ.get("LOCAL_AI_BASE") or read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net"
+        base = os.environ.get("LOCAL_AI_BASE") or read_json(HB_CONF, {}).get("host") or ""
+        if not base:
+            raise Fail(NO_HOST)
         return base.rstrip("/"), me().key()
     if os.environ.get("LOCAL_AI_KEY") and os.environ.get("LOCAL_AI_BASE"):
         return os.environ["LOCAL_AI_BASE"].rstrip("/"), os.environ["LOCAL_AI_KEY"]
@@ -2148,11 +2151,68 @@ def credentials(owner: bool = False) -> tuple:
             key = HB_KEY.read_text("utf-8").strip()
         except OSError:
             pass
-        base = base or (read_json(HB_CONF, {}).get("host") or "https://mtplx-host.taild96075.ts.net")
+        base = base or read_json(HB_CONF, {}).get("host") or ""
     if not key.startswith("mtr_"):
         raise Fail("no Local AI key found: run the home base installer again (it asks for it), or put "
                    "your key alone in %s (readable by your account only)" % HB_KEY)
+    if not base:
+        raise Fail(NO_HOST)             # a key is never sent to a guess
     return base.rstrip("/"), key
+
+
+NO_HOST = ("no Local AI host found: run the home base installer again (it asks for the address), or "
+           "`local-ai-assist home host ADDRESS`")
+
+
+def host_look(url: str) -> Optional[dict]:
+    """What a host says about itself (GET /router/info; one from before it, by its model list), or None."""
+    try:
+        st, v = http("GET", url + "/router/info", timeout=15)
+        if st == 200 and isinstance(v, dict) and v.get("app") == "local-ai-host":
+            return v
+        st, v = http("GET", url + "/router/models", timeout=15)
+        return {} if st == 200 and isinstance(v, dict) and "providers" in v else None
+    except (OSError, ValueError):
+        return None
+
+
+def host_find(typed: str) -> tuple:
+    """(the host's address, what it says) for an address, or for a website that names its host in
+    /local-ai-host.json: what people type in the app's sign-in too."""
+    s = typed.strip().strip("<>\"'")
+    if "://" not in s:
+        s = "https://" + s
+    u = urllib.parse.urlsplit(s)
+    if u.scheme not in ("http", "https") or not u.hostname or "@" in u.netloc or ("." not in u.hostname and u.hostname != "localhost"):
+        raise Fail("that isn't an address. It looks like example.org or my-host.tailnet.ts.net")
+    if u.scheme == "http" and not re.match(r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)|\.local$", u.hostname):
+        raise Fail("use an address that starts with https://, so nobody on the way can read your key")
+    url = "%s://%s" % (u.scheme, u.netloc.lower())
+    v = host_look(url)
+    if v is not None:
+        return url, v
+    try:
+        st, named = http("GET", url + "/local-ai-host.json", timeout=15)
+    except (OSError, ValueError):
+        st, named = 0, None
+    there = named.get("host") if st == 200 and isinstance(named, dict) else None
+    if isinstance(there, str) and re.match(r"^https://[^\s/@]+$", there.rstrip("/")):
+        v = host_look(there.rstrip("/"))
+        if v is not None:
+            return there.rstrip("/"), v
+    raise Fail("there's no Local AI host at %s (or it can't be reached now)" % u.netloc)
+
+
+def host_origins(base: str) -> list:
+    """The web pages that may talk to this home base: the host's own copy of the chat page, and the website it
+    names, with and without www."""
+    out = {base.rstrip("/")}
+    web = (host_look(base) or {}).get("web")
+    u = urllib.parse.urlsplit(web) if isinstance(web, str) else None
+    if u is not None and u.scheme == "https" and u.hostname:
+        bare = u.netloc[4:] if u.netloc.startswith("www.") else u.netloc
+        out |= {"https://" + bare, "https://www." + bare}
+    return sorted(out)
 
 
 REKEY_WAIT = 3600          # a key swap the host never completed is dropped after this
@@ -9018,7 +9078,7 @@ class Home:
             self.rekey_cancel("the host no longer knows the old key")
 
     def approver_tick(self) -> None:
-        """For someone here who approves key requests: a notification for each new one."""
+        """For someone here who owns the host (approves key requests): a notification for each new one, and for each report."""
         t = now()
         if t - self.approver_at < APPROVER_EVERY:
             return
@@ -9045,6 +9105,10 @@ class Home:
         if st != 200:
             return
         waiting = [r for r in v.get("requests") or [] if isinstance(r, dict) and r.get("status") == "pending"]
+        st, v = http("GET", base + "/v1/keys", key, timeout=15)     # a host from before 2027 has none
+        reports = [dict(r, report=True) for r in (v.get("reports") if st == 200 and isinstance(v, dict) else None) or []
+                   if isinstance(r, dict) and r.get("id")]
+        waiting += reports
         with Locked(me().keyreq_seen):      # seal_all reseals it under this lock (review A2)
             seen = set(pread_json(me().keyreq_seen, {}).get("ids") or [])
             pwrite(me().keyreq_seen, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
@@ -9054,6 +9118,10 @@ class Home:
 
             def build(sub, r=r):
                 zh = sub.get("lang") == "zh"
+                if r.get("report"):
+                    return {"title": ("🚩 " + ("有人举报：" if zh else "Report about ") + str(r.get("about", "")))[:80],
+                            "body": ("来自 " if zh else "From ") + str(r.get("by", "")) + ("。打开查看。" if zh else ". Open it to decide."),
+                            "tag": "key-request-" + str(r["id"]), "url": "/chat.html#key-requests"}
                 return {"title": ("🔑 " + ("密钥申请：" if zh else "Key request: ") + str(r.get("name", "")))[:80],
                         "body": (("核对码 " if zh else "Check code ") + str(r.get("check", "")) +
                                  (" · 打开聊天页面同意或拒绝。" if zh else " · open the chat page to approve or decline.")),
@@ -9320,8 +9388,7 @@ def make_handler(home: Home):
                     feats += ["opencode", "opencode-model"]
                 if browser_here():
                     feats += ["browser"]
-                if mine.owner:
-                    feats += ["people"]
+                feats += ["people"] if mine.owner else ["leave"]
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
                                             "person": {"name": mine.name, "owner": mine.owner,
                                                        "shared": bool(people_list())},
@@ -9345,6 +9412,10 @@ def make_handler(home: Home):
                     with Locked(mine.opencode):
                         mine.opencode.unlink(missing_ok=True)
                 return self.send(200, {"ok": True})
+            if p == ["people", "me"] and method == "DELETE" and not mine.owner:
+                # someone invited leaves (they deleted their key, or just want to): everything of theirs here goes
+                self.body()
+                return self.send(200, {"ok": people_remove(mine.id)})
             if p[:1] == ["people"] and not mine.owner or p[:1] == ["opencode"] and not opencode_here() \
                     or p[:1] == ["browser"] and not mine.owner and not browser_here():
                 # the owner's browser and OpenCode run as the owner's account here, with the owner's sign-ins:
@@ -10613,8 +10684,10 @@ def home_setup(port: int, origins: list, quiet: bool = False) -> None:
     if conf.get("owner") and conf.get("owner") not in (home_token(key), host_hash(key)):
         revoke_old_access("set up again with a different key")
         conf = read_json(HB_CONF, {})   # as the revoke left it, or it would be written back (review B1)
+    # another host than last time brings its own pages
+    had = conf.get("origins") if conf.get("host") == base else None
     conf.update({"owner": home_token(key), "auth": 2, "port": port, "host": base,
-                 "origins": sorted(set(origins or conf.get("origins") or DEFAULT_ORIGINS)),
+                 "origins": sorted(set(origins or had or host_origins(base))),
                  "created": conf.get("created") or now()})
     atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
     # schedules now run inside the home base, not as separate launchd jobs
@@ -10834,6 +10907,14 @@ def main(argv: list) -> int:
                     quiet = True
                 i += 1
             home_setup(port, origins, quiet)
+            return 0
+        if sub == "host" and len(rest) == 2:
+            url, v = host_find(rest[1])
+            conf = read_json(HB_CONF, {})
+            if conf.get("host") != url:
+                conf.update(host=url, origins=host_origins(url))
+                atomic_write(HB_CONF, json.dumps(conf, indent=2) + "\n")
+            print("Host: %s (%s)" % (v.get("name") or url, url))
             return 0
         if sub == "serve":
             if WINDOWS:
@@ -11215,6 +11296,8 @@ def selftest() -> int:
                 return self.reply(200, {"name": "me", "approver": bool(seen.get("approver"))})
             if p == "/v1/key-requests":
                 return self.reply(200, {"requests": seen.get("reqs", [])})
+            if p == "/v1/keys" and "reports" in seen:
+                return self.reply(200, {"keys": [], "invites": [], "reports": seen["reports"]})
             if p == "/v1/models":
                 return self.reply(200, {"data": [{"id": "local-ai-mistral-5-nano-95b-a7b-openuncensored"}, {"id": "other"}]})
             if p in seen.get("states", ()):           # a reply that is followed for its notification
@@ -11407,6 +11490,54 @@ def selftest() -> int:
 
         # --- the installer's key check
         ok("accepts your key" in check_key(), "check: key accepted")
+        # --- which host: an address, or a website that names it; never a guess
+        class Hosts(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def do_GET(self):  # noqa: N802
+                here = "http://127.0.0.1:%d" % self.server.server_address[1]
+                v = {"/router/info": {"app": "local-ai-host", "name": "Garden", "web": "https://www.garden.example/chat.html"}} if self.server.kind == "host" else \
+                    {"/router/models": {"providers": []}} if self.server.kind == "old" else {"/local-ai-host.json": {"host": self.server.names}}
+                d = json.dumps(v.get(self.path) or {"here": here}).encode()
+                self.send_response(200 if self.path in v else 404)
+                self.send_header("Content-Length", str(len(d)))
+                self.end_headers()
+                self.wfile.write(d)
+        hs = {}
+        for kind in ("host", "old", "site"):
+            hs[kind] = ThreadingHTTPServer(("127.0.0.1", 0), Hosts)
+            hs[kind].kind = kind
+            threading.Thread(target=hs[kind].serve_forever, daemon=True).start()
+        at = {k: "http://127.0.0.1:%d" % v.server_address[1] for k, v in hs.items()}
+        hs["site"].names = at["host"]
+        ok(host_find(at["host"] + "/status/chat.html")[0] == at["host"] and host_find(" %s " % at["old"]) == (at["old"], {}), "which host: an address")
+        ok(host_origins(at["host"]) == sorted([at["host"], "https://garden.example", "https://www.garden.example"]) and host_origins(at["old"]) == [at["old"]],
+           "which host: its own pages may talk to the home base, nobody else's")
+        for bad in ("hello", "", "http://garden.example", "https://a@b.example", at["site"]):       # (a site names https:// hosts only)
+            try:
+                host_find(bad)
+                ok(False, "which host: refused " + bad)
+            except Fail:
+                ok(True, "which host: refused")
+        keep = {k: os.environ.pop(k) for k in ("LOCAL_AI_KEY", "LOCAL_AI_BASE")}
+        was = HB_CONF.read_text() if HB_CONF.exists() else None
+        HB_KEY.write_text(KEY + "\n")
+        HB_CONF.unlink(missing_ok=True) if was is not None else None
+        try:
+            try:
+                credentials()
+                ok(False, "a key without a host goes nowhere")
+            except Fail as e:
+                ok("no Local AI host found" in str(e), "a key without a host goes nowhere")
+            ok(main(["home", "host", at["host"]]) == 0 and credentials() == (at["host"], KEY) and "https://garden.example" in read_json(HB_CONF, {})["origins"],
+               "which host: kept, with its pages")
+        finally:
+            os.environ.update(keep)
+            HB_KEY.unlink()
+            HB_CONF.write_text(was) if was is not None else HB_CONF.unlink(missing_ok=True)
+            for v in hs.values():
+                v.shutdown()
+                v.server_close()
         os.environ["LOCAL_AI_KEY"] = "mtr_wrong_key_0123456789"
         try:
             check_key()
@@ -13812,9 +13943,17 @@ def selftest() -> int:
             seen["reqs"].append({"id": "kr_cccccccc3", "name": "Dana", "check": "111-222", "status": "pending"})
             hk.approver_tick()
             ok(len(sent) == 1, "key requests: at most every 5 minutes")
+            seen["reqs"].pop()
+            seen["reports"] = [{"id": "r_0011", "by": "Robin", "about": "Dana", "reason": "spam", "messages": []}]
+            hk.approver_at = 0
+            hk.approver_tick()
+            hk.approver_at = 0
+            hk.approver_tick()
+            ok(len(sent) == 2 and "Dana" in sent[1]["title"] and "Robin" in sent[1]["body"], "a report about a friend's message reaches the host's owner, once")
+            seen.pop("reports")
             seen["approver"], hk.approver_at = False, 0
             hk.approver_tick()
-            ok(len(sent) == 1, "key requests: nothing for someone who does not approve")
+            ok(len(sent) == 2, "key requests: nothing for someone who does not approve")
         finally:
             globals()["push_list"], globals()["push_to"] = real
 
@@ -14859,10 +14998,17 @@ def selftest() -> int:
             ok(not everywhere(GK2.encode()[4:]) or everywhere(GK2.encode()) == [str(GR.keyfile)],
                "sharing: her key is only in her key file")
 
-            ok(http("DELETE", hb + "/api/people/" + gid, G2)[0] == 403, "sharing: she can't remove anyone")
+            ok(http("DELETE", hb + "/api/people/" + gid, G2)[0] == 403 and "leave" in http("GET", hb + "/api/info", G2)[1]["features"]
+               and "leave" not in http("GET", hb + "/api/info", H)[1]["features"] and http("DELETE", hb + "/api/people/me", H)[1].get("ok") is not True,
+               "sharing: she can't remove anyone but herself")
             ok(http("DELETE", hb + "/api/people/" + gid, H)[1]["ok"] and not GR.root.exists()
                and http("GET", hb + "/api/info", G2)[0] == 401 and http("GET", hb + "/api/people", H)[1]["people"] == [],
                "sharing: the owner removes her: her place and every file of hers are gone")
+            code = http("POST", hb + "/api/people/invite", H, {"name": "Robin"})[1]["invite"]
+            st = http("POST", hb + "/api/join", "", {"invite": code, "key": GK2})[0]
+            again = read_json(HB_CONF, {})["people"][0]["id"]
+            ok(st == 200 and (HOME / "people" / again).exists() and http("DELETE", hb + "/api/people/me", G2)[1]["ok"]
+               and not (HOME / "people" / again).exists() and http("GET", hb + "/api/info", G2)[0] == 401, "sharing: she leaves by herself: the same")
             ok("zebra" in http("GET", hb + "/api/memory", H)[1]["profile"], "sharing: the owner's stay, sealed")
             box["home"].fails.clear()
 
@@ -15052,6 +15198,25 @@ if ($check -match "no Local AI key found") {
     Remove-Variable newKey
     if (Protect-Path $KEYFILE $false) { Ok "key saved in $KEYFILE (readable by your account only)" }
     else { Warn "key saved in $KEYFILE, but icacls could not limit it to your account" }
+    $check = Invoke-Py @($ASSIST, "check")
+}
+if ($check -match "no Local AI host found") {
+    if (-not (Test-Interactive)) {
+        Err "which host? Run local-ai-assist home host <its address or website>, then this again."
+        exit 1
+    }
+    foreach ($try in 1..3) {
+        $addr = (Read-Host "Your host's address or website (for example example.org)").Trim()
+        if ($addr) {
+            $o = Invoke-Py @($ASSIST, "home", "host", $addr)
+            if ($script:LastExit -eq 0) { Ok $o; break }
+            Warn ($o -replace '^local-ai-assist: ', '')
+        }
+        if ($try -eq 3) {
+            Err "no host found; ask whoever gave you your key for the address."
+            exit 1
+        }
+    }
     $check = Invoke-Py @($ASSIST, "check")
 }
 if ($check -match "accepts your key") {

@@ -137,10 +137,8 @@ How to:
 1. **Tailscale access** — your machine must be in the host's tailnet. The
    installer installs Tailscale and logs you in, but you need tailnet
    credentials from the network owner.
-2. **An API key** — request one on the chat page (https://luckysourdough.com/chat.html →
-   *Request one*). Your browser makes the key (`mtr_...`) and shows it once; the host admin
-   approves the request without ever seeing the key. (The admin can still make one with
-   `./local-ai-router.sh key add <Your Name>`, but then they have seen it.)
+2. **A key** — ask the host's owner for an invite link and open it. Your browser (or the L&S app) makes the
+   key (`mtr_...`) and shows it once; the owner never sees it. Each host has its own keys.
 
 ---
 
@@ -290,7 +288,7 @@ moment and retry.
 ### Key rejected (401)
 
 If you replaced your key in the chat page (Settings → Key), run the installer again with the
-new one. Otherwise the host admin may have revoked it: request a new key on the chat page.
+new one. Otherwise the host admin may have revoked it: ask the host's owner for a new invite.
 
 Then re-run the client installer with the new key.
 
