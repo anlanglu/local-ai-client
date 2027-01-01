@@ -8622,7 +8622,7 @@ class Home:
             self.rekey_cancel("the host no longer knows the old key")
 
     def approver_tick(self) -> None:
-        """For someone here who approves key requests: a notification for each new one."""
+        """For someone here who owns the host (approves key requests): a notification for each new one, and for each report."""
         t = now()
         if t - self.approver_at < APPROVER_EVERY:
             return
@@ -8649,6 +8649,10 @@ class Home:
         if st != 200:
             return
         waiting = [r for r in v.get("requests") or [] if isinstance(r, dict) and r.get("status") == "pending"]
+        st, v = http("GET", base + "/v1/keys", key, timeout=15)     # a host from before 2027 has none
+        reports = [dict(r, report=True) for r in (v.get("reports") if st == 200 and isinstance(v, dict) else None) or []
+                   if isinstance(r, dict) and r.get("id")]
+        waiting += reports
         with Locked(me().keyreq_seen):      # seal_all reseals it under this lock (review A2)
             seen = set(pread_json(me().keyreq_seen, {}).get("ids") or [])
             pwrite(me().keyreq_seen, json.dumps({"ids": [r["id"] for r in waiting]}) + "\n")
@@ -8658,6 +8662,10 @@ class Home:
 
             def build(sub, r=r):
                 zh = sub.get("lang") == "zh"
+                if r.get("report"):
+                    return {"title": ("🚩 " + ("有人举报：" if zh else "Report about ") + str(r.get("about", "")))[:80],
+                            "body": ("来自 " if zh else "From ") + str(r.get("by", "")) + ("。打开查看。" if zh else ". Open it to decide."),
+                            "tag": "key-request-" + str(r["id"]), "url": "/chat.html#key-requests"}
                 return {"title": ("🔑 " + ("密钥申请：" if zh else "Key request: ") + str(r.get("name", "")))[:80],
                         "body": (("核对码 " if zh else "Check code ") + str(r.get("check", "")) +
                                  (" · 打开聊天页面同意或拒绝。" if zh else " · open the chat page to approve or decline.")),
@@ -8924,8 +8932,7 @@ def make_handler(home: Home):
                     feats += ["opencode", "opencode-model"]
                 if browser_here():
                     feats += ["browser"]
-                if mine.owner:
-                    feats += ["people"]
+                feats += ["people"] if mine.owner else ["leave"]
                 return self.send(200, dict({"app": "mtplx-home", "version": VERSION, "features": feats,
                                             "person": {"name": mine.name, "owner": mine.owner,
                                                        "shared": bool(people_list())},
@@ -8949,6 +8956,10 @@ def make_handler(home: Home):
                     with Locked(mine.opencode):
                         mine.opencode.unlink(missing_ok=True)
                 return self.send(200, {"ok": True})
+            if p == ["people", "me"] and method == "DELETE" and not mine.owner:
+                # someone invited leaves (they deleted their key, or just want to): everything of theirs here goes
+                self.body()
+                return self.send(200, {"ok": people_remove(mine.id)})
             if p[:1] == ["people"] and not mine.owner or p[:1] == ["opencode"] and not opencode_here() \
                     or p[:1] == ["browser"] and not mine.owner and not browser_here():
                 # the owner's browser and OpenCode run as the owner's account here, with the owner's sign-ins:
@@ -10819,6 +10830,8 @@ def selftest() -> int:
                 return self.reply(200, {"name": "me", "approver": bool(seen.get("approver"))})
             if p == "/v1/key-requests":
                 return self.reply(200, {"requests": seen.get("reqs", [])})
+            if p == "/v1/keys" and "reports" in seen:
+                return self.reply(200, {"keys": [], "invites": [], "reports": seen["reports"]})
             if p == "/v1/models":
                 return self.reply(200, {"data": [{"id": "local-ai-mistral-5-nano-95b-a7b-openuncensored"}, {"id": "other"}]})
             if p in seen.get("states", ()):           # a reply that is followed for its notification
@@ -13416,9 +13429,17 @@ def selftest() -> int:
             seen["reqs"].append({"id": "kr_cccccccc3", "name": "Dana", "check": "111-222", "status": "pending"})
             hk.approver_tick()
             ok(len(sent) == 1, "key requests: at most every 5 minutes")
+            seen["reqs"].pop()
+            seen["reports"] = [{"id": "r_0011", "by": "Robin", "about": "Dana", "reason": "spam", "messages": []}]
+            hk.approver_at = 0
+            hk.approver_tick()
+            hk.approver_at = 0
+            hk.approver_tick()
+            ok(len(sent) == 2 and "Dana" in sent[1]["title"] and "Robin" in sent[1]["body"], "a report about a friend's message reaches the host's owner, once")
+            seen.pop("reports")
             seen["approver"], hk.approver_at = False, 0
             hk.approver_tick()
-            ok(len(sent) == 1, "key requests: nothing for someone who does not approve")
+            ok(len(sent) == 2, "key requests: nothing for someone who does not approve")
         finally:
             globals()["push_list"], globals()["push_to"] = real
 
@@ -14463,10 +14484,17 @@ def selftest() -> int:
             ok(not everywhere(GK2.encode()[4:]) or everywhere(GK2.encode()) == [str(GR.keyfile)],
                "sharing: her key is only in her key file")
 
-            ok(http("DELETE", hb + "/api/people/" + gid, G2)[0] == 403, "sharing: she can't remove anyone")
+            ok(http("DELETE", hb + "/api/people/" + gid, G2)[0] == 403 and "leave" in http("GET", hb + "/api/info", G2)[1]["features"]
+               and "leave" not in http("GET", hb + "/api/info", H)[1]["features"] and http("DELETE", hb + "/api/people/me", H)[1].get("ok") is not True,
+               "sharing: she can't remove anyone but herself")
             ok(http("DELETE", hb + "/api/people/" + gid, H)[1]["ok"] and not GR.root.exists()
                and http("GET", hb + "/api/info", G2)[0] == 401 and http("GET", hb + "/api/people", H)[1]["people"] == [],
                "sharing: the owner removes her: her place and every file of hers are gone")
+            code = http("POST", hb + "/api/people/invite", H, {"name": "Robin"})[1]["invite"]
+            st = http("POST", hb + "/api/join", "", {"invite": code, "key": GK2})[0]
+            again = read_json(HB_CONF, {})["people"][0]["id"]
+            ok(st == 200 and (HOME / "people" / again).exists() and http("DELETE", hb + "/api/people/me", G2)[1]["ok"]
+               and not (HOME / "people" / again).exists() and http("GET", hb + "/api/info", G2)[0] == 401, "sharing: she leaves by herself: the same")
             ok("zebra" in http("GET", hb + "/api/memory", H)[1]["profile"], "sharing: the owner's stay, sealed")
             box["home"].fails.clear()
 
