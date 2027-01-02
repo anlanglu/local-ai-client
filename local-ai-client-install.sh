@@ -2681,9 +2681,11 @@ CONTEXT = {
 
 # The longest reply per provider; any other model gets 16384. Mistral's thinking counts toward it, and
 # OpenCode's summaries of a long session ran into 16384 one time in five ("Compaction summary reached
-# the output token limit", 2026-12-31). The host takes 32768 for it (MAX_OUTPUT in model-config).
+# the output token limit", 2026-12-31). Glimmer thinks at length too, and a quarter of its window is what
+# OpenCode keeps free for a reply anyway. The host takes 32768 for both (MAX_OUTPUT in model-config).
 OUTPUT = {
     "local-ai-mistral5u": 32768,
+    "local-ai-glimmerou": 32768,
 }
 
 # Providers of models removed from the host. Not offered any more; listed so that
