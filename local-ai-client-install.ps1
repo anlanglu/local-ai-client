@@ -2767,7 +2767,7 @@ def load():
 provs = {}
 for prefix, name, display_key in [
     ("local-ai-qwen4ou8",  "Local AI (Qwen4 8-bit OU)","Qwen4 8-bit OU"),
-    ("local-ai-glimmerou", "Local AI (Glimmer 16-bit OU)","Glimmer 16-bit OU"),
+    ("local-ai-glimmerou", "Local AI (Glimmer 8-bit OU)","Glimmer 8-bit OU"),
     ("local-ai-mistral5u", "Local AI (Mistral 5 4-bit OU)","Mistral 5 4-bit OU"),
 ]:
     p = model_map.get(prefix)

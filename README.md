@@ -32,7 +32,7 @@ only prompts and token streams cross the wire (~1.2 MB/s upload).
 |---|---|---|---|
 | `local-ai-mistral5u` | Mistral 5 4-bit OU | Mistral 5 Nano 95B-A7B OpenUncensored (the default; MoE, experts in their native MXFP4) | restricted |
 | `local-ai-qwen4ou8` | Qwen4 8-bit OU | Qwen4 35B-A3B OpenUncensored 8-bit | restricted |
-| `local-ai-glimmerou` | Glimmer 16-bit OU | Muse Glimmer 1.5 30B OpenUncensored (full precision) | restricted |
+| `local-ai-glimmerou` | Glimmer 8-bit OU | Muse Glimmer 1.5 30B OpenUncensored 8-bit | restricted |
 
 The plain Qwen4 8-bit (`local-ai-qwen48`, the default until then) and Meta's own Muse Glimmer
 (`local-ai-glimmer`) were retired on 2026-12-26, when Mistral 5 Nano became the default. Re-run the

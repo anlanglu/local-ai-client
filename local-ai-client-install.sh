@@ -95,7 +95,7 @@ step() { printf '\n%s\n' "${B}== ${*} ==${C}"; }
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
-INSTALLER_VERSION="2027-01-01-1935"
+INSTALLER_VERSION="2027-01-02-0345"
 
 # ---------------------------------------------------------------------------
 # Arguments
@@ -2641,7 +2641,7 @@ def load():
 provs = {}
 for prefix, name, mid_key, display_key in [
     ("local-ai-qwen4ou8",  "Local AI (Qwen4 8-bit OU)","id",  "Qwen4 8-bit OU"),
-    ("local-ai-glimmerou", "Local AI (Glimmer 16-bit OU)","id",  "Glimmer 16-bit OU"),
+    ("local-ai-glimmerou", "Local AI (Glimmer 8-bit OU)","id",  "Glimmer 8-bit OU"),
     ("local-ai-mistral5u", "Local AI (Mistral 5 4-bit OU)","id",  "Mistral 5 4-bit OU"),
 ]:
     p = model_map.get(prefix)
